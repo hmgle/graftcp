@@ -12,6 +12,7 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#define _GNU_SOURCE
 #include <netinet/in.h>
 #include <stdio.h>
 #include <getopt.h>
@@ -563,6 +564,7 @@ static void install_seccomp()
 		UDP_FILTER_CONNECT,
 		UDP_FILTER_SENDTO,
 		UDP_FILTER_SENDMSG,
+		UDP_FILTER_SENDMMSG,
 		UDP_FILTER_SETSOCKOPT,
 		UDP_FILTER_CLONE,
 		UDP_FILTER_UNSHARE,
@@ -644,6 +646,9 @@ static void install_seccomp()
 					     UDP_FILTER_RET_TRACE), 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmsg,
 			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMSG,
+					     UDP_FILTER_RET_TRACE), 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmmsg,
+			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMMSG,
 					     UDP_FILTER_RET_TRACE), 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setsockopt,
 			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SETSOCKOPT,
@@ -903,6 +908,32 @@ void sendmsg_pre_handle(struct proc_info *pinfp)
 		return;
 	rewrite_udp_sockaddr(pinfp, (long)msg.msg_name, msg.msg_namelen,
 			     udp_send_may_retain_dest(pinfp, socket_fd, 2));
+}
+
+static void sendmmsg_pre_handle(struct proc_info *pinfp)
+{
+	int fd = get_syscall_arg(pinfp->pid, 0);
+	long addr = get_syscall_arg(pinfp->pid, 1);
+	unsigned long count = get_syscall_arg(pinfp->pid, 2);
+	struct mmsghdr msg;
+
+	if (!is_tracked_dgram_socket_fd(pinfp, fd) || addr == 0)
+		return;
+	/* One pending token cannot represent multiple corked destinations. */
+	if (udp_send_may_retain_dest(pinfp, fd, 3)) {
+		kill(pinfp->pid, SIGKILL);
+		return;
+	}
+	for (unsigned long i = 0; i < count && i < 1024; ++i) {
+		if (getdata(pinfp->pid, addr, &msg.msg_hdr, sizeof(msg.msg_hdr)) < 0)
+			return;
+		if (msg.msg_hdr.msg_name != NULL)
+			rewrite_udp_sockaddr(pinfp, (long)msg.msg_hdr.msg_name,
+					     msg.msg_hdr.msg_namelen, false);
+		/* The restore slot holds one address; leave batch addresses rewritten. */
+		clear_sockaddr_restore(pinfp);
+		addr += sizeof(msg);
+	}
 }
 
 static void setsockopt_pre_handle(struct proc_info *pinfp)
@@ -1282,6 +1313,9 @@ int trace_syscall_entering(struct proc_info *pinfp)
 		break;
 	case SYS_sendmsg:
 		sendmsg_pre_handle(pinfp);
+		break;
+	case SYS_sendmmsg:
+		sendmmsg_pre_handle(pinfp);
 		break;
 	case SYS_setsockopt:
 		setsockopt_pre_handle(pinfp);
