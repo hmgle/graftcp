@@ -12,6 +12,7 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#define _GNU_SOURCE
 #include <netinet/in.h>
 #include <stdio.h>
 #include <getopt.h>
@@ -563,6 +564,7 @@ static void install_seccomp()
 		UDP_FILTER_CONNECT,
 		UDP_FILTER_SENDTO,
 		UDP_FILTER_SENDMSG,
+		UDP_FILTER_SENDMMSG,
 		UDP_FILTER_SETSOCKOPT,
 		UDP_FILTER_CLONE,
 		UDP_FILTER_UNSHARE,
@@ -644,6 +646,9 @@ static void install_seccomp()
 					     UDP_FILTER_RET_TRACE), 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmsg,
 			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMSG,
+					     UDP_FILTER_RET_TRACE), 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmmsg,
+			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMMSG,
 					     UDP_FILTER_RET_TRACE), 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setsockopt,
 			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SETSOCKOPT,
@@ -893,16 +898,28 @@ void sendmsg_pre_handle(struct proc_info *pinfp)
 {
 	int socket_fd = get_syscall_arg(pinfp->pid, 0);
 	long msg_addr = get_syscall_arg(pinfp->pid, 1);
+	bool batch = pinfp->csn == SYS_sendmmsg;
+	unsigned long count = batch ? get_syscall_arg(pinfp->pid, 2) : 1;
 	struct msghdr msg;
 
 	if (!is_tracked_dgram_socket_fd(pinfp, socket_fd) || msg_addr == 0)
 		return;
-	if (getdata(pinfp->pid, msg_addr, &msg, sizeof(msg)) < 0)
+	/* One pending token cannot represent multiple corked destinations. */
+	if (batch && udp_send_may_retain_dest(pinfp, socket_fd, 3)) {
+		kill(pinfp->pid, SIGKILL);
 		return;
-	if (msg.msg_name == NULL)
-		return;
-	rewrite_udp_sockaddr(pinfp, (long)msg.msg_name, msg.msg_namelen,
-			     udp_send_may_retain_dest(pinfp, socket_fd, 2));
+	}
+	for (unsigned long i = 0; i < count && i < 1024; ++i) {
+		if (getdata(pinfp->pid, msg_addr, &msg, sizeof(msg)) < 0)
+			return;
+		if (msg.msg_name != NULL)
+			rewrite_udp_sockaddr(pinfp, (long)msg.msg_name, msg.msg_namelen,
+					     udp_send_may_retain_dest(pinfp, socket_fd, batch ? 3 : 2));
+		/* The restore slot holds one address; leave batch addresses rewritten. */
+		if (batch)
+			clear_sockaddr_restore(pinfp);
+		msg_addr += sizeof(struct mmsghdr);
+	}
 }
 
 static void setsockopt_pre_handle(struct proc_info *pinfp)
@@ -1281,6 +1298,7 @@ int trace_syscall_entering(struct proc_info *pinfp)
 		sendto_pre_handle(pinfp);
 		break;
 	case SYS_sendmsg:
+	case SYS_sendmmsg:
 		sendmsg_pre_handle(pinfp);
 		break;
 	case SYS_setsockopt:
