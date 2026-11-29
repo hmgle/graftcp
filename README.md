@@ -123,7 +123,7 @@ For IPv6 `connect(2)`, `graftcp` rewrites to an IPv4-mapped loopback address (`:
 
 When DNS proxying is enabled, `graftcp` also starts an embedded UDP DNS listener. UDP `connect()` and `sendto()` calls to port 53 are rewritten to that listener, and each DNS payload is forwarded to the configured upstream DNS server over TCP through the same proxy selection path. DNS sockaddr rewrites are intentionally left in place after the syscall returns so resolvers such as musl, which validate replies against the send-side sockaddr buffer, continue to see the embedded DNS proxy as the expected peer.
 
-When generic UDP proxying is enabled, `graftcp` starts a separate UDP listener. UDP `connect()`, `sendto()`, and `sendmsg()` targets are rewritten to loopback token endpoints; the embedded listener maps each token back to the original destination and forwards packets through SOCKS5 UDP ASSOCIATE when SOCKS5 is selected, or direct UDP in `direct` mode and fallback cases.
+When generic UDP proxying is enabled, `graftcp` starts a separate UDP listener. UDP `connect()`, `sendto()`, `sendmsg()`, and `sendmmsg()` targets are rewritten to loopback token endpoints; the embedded listener maps each token back to the original destination and forwards packets through SOCKS5 UDP ASSOCIATE when SOCKS5 is selected, or direct UDP in `direct` mode and fallback cases.
 
 ## Notes
 
@@ -140,7 +140,7 @@ When generic UDP proxying is enabled, `graftcp` starts a separate UDP listener. 
 - When neither `--socks5` nor `--http_proxy` is configured, graftcp falls back to SOCKS5 `127.0.0.1:1080`. Configuring any proxy disables this implicit default, so `--http_proxy` alone never dials a SOCKS5 endpoint.
 - DNS proxying has precedence over generic UDP for UDP/53 when both are enabled.
 - The proxy configuration file covers proxy endpoints and the common routing flags. CLI flags still override config values.
-- TCP and generic UDP syscall address buffers are restored after `connect()` / `sendto()` / `sendmsg()` returns on a best-effort basis; DNS proxy rewrites are kept in place for resolver source-address checks. Clients that require `recvfrom()` to report the original remote address may still not be fully transparent.
+- TCP and generic UDP syscall address buffers are restored after `connect()` / `sendto()` / `sendmsg()` / `sendmmsg()` returns on a best-effort basis; DNS proxy rewrites are kept in place for resolver source-address checks. Clients that require `recvfrom()` to report the original remote address may still not be fully transparent.
 - IPv6 is intentionally simplified to the IPv4-mapped loopback path; sockets that require `IPV6_V6ONLY=1` are out of scope by design.
 - Socket tracking uses the descriptor operations graftcp observes. It tracks aliases created by `dup*` and `fcntl(F_DUPFD*)`. A successful `unshare(CLONE_FILES)` separates the caller’s tracked table. When the build headers expose `close_range()`, graftcp handles successful range closes, including `CLOSE_RANGE_UNSHARE` and `CLOSE_RANGE_CLOEXEC`. Descriptors received via `SCM_RIGHTS` can go untracked.
 - Loopback-token registrations are reclaimed on accept or by idle cleanup, not on every failed or abandoned connect.
@@ -180,7 +180,6 @@ No. macOS's `ptrace(2)` is not capable enough for this. See [issue 12](https://g
 ## TODO
 
 - [ ] Virtualize `getpeername()` / `getsockname()` so traced programs observe the original remote address
-- [ ] Cover batched `sendmmsg()` for generic UDP proxying
 
 ## Acknowledgements
 

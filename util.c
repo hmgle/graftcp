@@ -316,5 +316,6 @@ void free_proc_info(struct proc_info *p)
 		return;
 	del_proc_info(p);
 	release_socket_table(p->files);
+	free(p->batch_restore);
 	free(p);
 }

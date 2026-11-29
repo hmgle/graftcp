@@ -152,6 +152,13 @@ int main(int argc, char **argv)
 			.msg_iov = &part, .msg_iovlen = 1,
 		};
 		sent = sendmsg(fd, &msg, MSG_MORE);
+	} else if (strcmp(argv[1], "sendmmsg") == 0) {
+		struct iovec part = {.iov_base = "first", .iov_len = 5};
+		struct mmsghdr msg = {.msg_hdr = {
+			.msg_name = &dest, .msg_namelen = sizeof(dest),
+			.msg_iov = &part, .msg_iovlen = 1,
+		}};
+		sent = sendmmsg(fd, &msg, 1, MSG_MORE) == 1 ? 5 : -1;
 	} else {
 		sent = sendto(fd, "first", 5, MSG_MORE, (struct sockaddr *)&dest, sizeof(dest));
 	}

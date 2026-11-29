@@ -910,29 +910,63 @@ void sendmsg_pre_handle(struct proc_info *pinfp)
 			     udp_send_may_retain_dest(pinfp, socket_fd, 2));
 }
 
+static void finish_udp_use(struct proc_info *pinfp, bool accepted);
+
 static void sendmmsg_pre_handle(struct proc_info *pinfp)
 {
 	int fd = get_syscall_arg(pinfp->pid, 0);
-	long addr = get_syscall_arg(pinfp->pid, 1);
-	unsigned long count = get_syscall_arg(pinfp->pid, 2);
+	unsigned long addr = get_syscall_arg(pinfp->pid, 1);
+	/* Like the kernel, use the low 32 bits of vlen and cap it at UIO_MAXIOV. */
+	unsigned int count = get_syscall_arg(pinfp->pid, 2);
+	struct saved_sockaddr *saved;
 	struct mmsghdr msg;
+	bool may_retain;
 
-	if (!is_tracked_dgram_socket_fd(pinfp, fd) || addr == 0)
+	pinfp->batch_restore_count = 0;
+	if (count > 1024)
+		count = 1024;
+	if (count == 0 || addr == 0 || !is_tracked_dgram_socket_fd(pinfp, fd))
 		return;
-	/* One pending token cannot represent multiple corked destinations. */
-	if (udp_send_may_retain_dest(pinfp, fd, 3)) {
-		kill(pinfp->pid, SIGKILL);
-		return;
-	}
-	for (unsigned long i = 0; i < count && i < 1024; ++i) {
+	may_retain = udp_send_may_retain_dest(pinfp, fd, 3);
+	for (; count > 0 && addr <= ULONG_MAX - sizeof(msg);
+	     --count, addr += sizeof(msg)) {
 		if (getdata(pinfp->pid, addr, &msg.msg_hdr, sizeof(msg.msg_hdr)) < 0)
-			return;
-		if (msg.msg_hdr.msg_name != NULL)
-			rewrite_udp_sockaddr(pinfp, (long)msg.msg_hdr.msg_name,
-					     msg.msg_hdr.msg_namelen, false);
-		/* The restore slot holds one address; leave batch addresses rewritten. */
+			break;
+		if (msg.msg_hdr.msg_name == NULL)
+			continue;
+		rewrite_udp_sockaddr(pinfp, (long)msg.msg_hdr.msg_name,
+				     msg.msg_hdr.msg_namelen, may_retain);
+		/* A cork can retain any destination in the batch; pin each now. */
+		finish_udp_use(pinfp, true);
+		if (!pinfp->pending_sockaddr_restore)
+			continue;
+		/* Move the saved address out of the single restore slot. A buffer
+		 * shared by later messages is already rewritten, so saved once. */
+		if (pinfp->batch_restore_count == 0) {
+			saved = realloc(pinfp->batch_restore, count * sizeof(*saved));
+			if (saved == NULL) {
+				perror("realloc");
+				exit(1);
+			}
+			pinfp->batch_restore = saved;
+		}
+		saved = &pinfp->batch_restore[pinfp->batch_restore_count++];
+		saved->addr = pinfp->sockaddr_restore_addr;
+		saved->len = pinfp->sockaddr_restore_len;
+		memcpy(saved->data, pinfp->sockaddr_restore, saved->len);
 		clear_sockaddr_restore(pinfp);
-		addr += sizeof(msg);
+	}
+}
+
+static void sendmmsg_exiting_handle(struct proc_info *pinfp)
+{
+	struct saved_sockaddr *saved;
+
+	/* Undo in reverse so overlapping buffers get their original bytes. */
+	while (pinfp->batch_restore_count > 0) {
+		saved = &pinfp->batch_restore[--pinfp->batch_restore_count];
+		if (putdata(pinfp->pid, saved->addr, saved->data, saved->len) < 0)
+			fprintf(stderr, "graftcp restore sockaddr failed\n");
 	}
 }
 
@@ -1473,6 +1507,9 @@ int trace_syscall_exiting(struct proc_info *pinfp)
 			finish_udp_use(pinfp, child_ret >= 0 || errno != 0);
 		}
 		restore_sockaddr_if_needed(pinfp);
+		break;
+	case SYS_sendmmsg:
+		sendmmsg_exiting_handle(pinfp);
 		break;
 	case SYS_dup:
 #ifdef SYS_dup2
