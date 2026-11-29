@@ -70,5 +70,9 @@ int main(int argc, char **argv)
 	/* A retry reuses a buffer rewritten by the previous call. */
 	if (sendmmsg(fd, msgs + 2, 1, 0) != 1 || !RESTORED())
 		return 5;
+	/* A rejected MSG_MORE batch must release its destination. */
+	msgs[0] = to(&c, &oversized);
+	if (sendmmsg(fd, msgs, 1, MSG_MORE) != -1 || !RESTORED())
+		return 6;
 	return 0;
 }

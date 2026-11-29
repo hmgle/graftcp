@@ -910,7 +910,22 @@ void sendmsg_pre_handle(struct proc_info *pinfp)
 			     udp_send_may_retain_dest(pinfp, socket_fd, 2));
 }
 
-static void finish_udp_use(struct proc_info *pinfp, bool accepted);
+/* Settle a sendmmsg batch whose first `sent` messages the kernel accepted. */
+static void finish_udp_batch(struct proc_info *pinfp, int sent, bool restore)
+{
+	struct saved_sockaddr *saved;
+
+	/* Undo in reverse so overlapping buffers get their original bytes. */
+	while (pinfp->batch_restore_count > 0) {
+		saved = &pinfp->batch_restore[--pinfp->batch_restore_count];
+		if (restore &&
+		    putdata(pinfp->pid, saved->addr, saved->data, saved->len) < 0)
+			fprintf(stderr, "graftcp restore sockaddr failed\n");
+		if (saved->token != 0)
+			mgraftcp_finish_udp_use(saved->token,
+						sent > 0 && saved->index < (unsigned int)sent);
+	}
+}
 
 static void sendmmsg_pre_handle(struct proc_info *pinfp)
 {
@@ -922,28 +937,28 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp)
 	struct mmsghdr msg;
 	bool may_retain;
 
-	pinfp->batch_restore_count = 0;
+	finish_udp_batch(pinfp, INT_MAX, false);
 	if (count > 1024)
 		count = 1024;
 	if (count == 0 || addr == 0 || !is_tracked_dgram_socket_fd(pinfp, fd))
 		return;
 	may_retain = udp_send_may_retain_dest(pinfp, fd, 3);
-	for (; count > 0 && addr <= ULONG_MAX - sizeof(msg);
-	     --count, addr += sizeof(msg)) {
+	for (unsigned int i = 0; i < count && addr <= ULONG_MAX - sizeof(msg);
+	     ++i, addr += sizeof(msg)) {
 		if (getdata(pinfp->pid, addr, &msg.msg_hdr, sizeof(msg.msg_hdr)) < 0)
 			break;
 		if (msg.msg_hdr.msg_name == NULL)
 			continue;
 		rewrite_udp_sockaddr(pinfp, (long)msg.msg_hdr.msg_name,
 				     msg.msg_hdr.msg_namelen, may_retain);
-		/* A cork can retain any destination in the batch; pin each now. */
-		finish_udp_use(pinfp, true);
 		if (!pinfp->pending_sockaddr_restore)
 			continue;
-		/* Move the saved address out of the single restore slot. A buffer
-		 * shared by later messages is already rewritten, so saved once. */
+		/* Move the saved address and its token out of the single slots.
+		 * A buffer shared by later messages is already rewritten, so it
+		 * is saved once. */
 		if (pinfp->batch_restore_count == 0) {
-			saved = realloc(pinfp->batch_restore, count * sizeof(*saved));
+			saved = realloc(pinfp->batch_restore,
+					(count - i) * sizeof(*saved));
 			if (saved == NULL) {
 				perror("realloc");
 				exit(1);
@@ -954,19 +969,10 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp)
 		saved->addr = pinfp->sockaddr_restore_addr;
 		saved->len = pinfp->sockaddr_restore_len;
 		memcpy(saved->data, pinfp->sockaddr_restore, saved->len);
+		saved->token = pinfp->pending_udp_token;
+		saved->index = i;
+		pinfp->pending_udp_token = 0;
 		clear_sockaddr_restore(pinfp);
-	}
-}
-
-static void sendmmsg_exiting_handle(struct proc_info *pinfp)
-{
-	struct saved_sockaddr *saved;
-
-	/* Undo in reverse so overlapping buffers get their original bytes. */
-	while (pinfp->batch_restore_count > 0) {
-		saved = &pinfp->batch_restore[--pinfp->batch_restore_count];
-		if (putdata(pinfp->pid, saved->addr, saved->data, saved->len) < 0)
-			fprintf(stderr, "graftcp restore sockaddr failed\n");
 	}
 }
 
@@ -1453,6 +1459,7 @@ static void handle_exec(struct proc_info *pinfp)
 	    (old = find_proc_info((pid_t)old_tid)) != NULL) {
 		share_tracked_sockets(pinfp, old);
 		finish_udp_use(old, true);
+		finish_udp_batch(old, INT_MAX, false);
 		finish_child_creation(old, 0);
 		remove_waiting_child(old);
 		free_proc_info(old);
@@ -1509,7 +1516,12 @@ int trace_syscall_exiting(struct proc_info *pinfp)
 		restore_sockaddr_if_needed(pinfp);
 		break;
 	case SYS_sendmmsg:
-		sendmmsg_exiting_handle(pinfp);
+		if (pinfp->batch_restore_count == 0)
+			break;
+		child_ret = get_retval(pinfp->pid);
+		/* An unreadable result may have sent the whole batch, and its
+		 * tracee is most likely gone, so skip the restore. */
+		finish_udp_batch(pinfp, errno != 0 ? INT_MAX : child_ret, errno == 0);
 		break;
 	case SYS_dup:
 #ifdef SYS_dup2
@@ -1631,6 +1643,7 @@ int do_trace()
 			}
 			/* A surviving alias may hold the destination if the task died. */
 			finish_udp_use(pinfp, true);
+			finish_udp_batch(pinfp, INT_MAX, false);
 			finish_child_creation(pinfp, 0);
 			remove_waiting_child(pinfp);
 			free_proc_info(pinfp);

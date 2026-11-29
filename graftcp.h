@@ -149,6 +149,8 @@ struct saved_sockaddr {
 	long addr;
 	size_t len;
 	unsigned char data[sizeof(struct sockaddr_in6)];
+	uint32_t token;		/* nonzero if the kernel may retain it */
+	unsigned int index;	/* first message sent to this address */
 };
 
 struct proc_info {

@@ -173,7 +173,8 @@ func TestSendmmsgUDP(t *testing.T) {
 		if code := traceUDPProbe(t, registry, "45678", probe); code != 0 {
 			t.Fatalf("probe failed at step %d", code)
 		}
-		// Tokens follow rewrite order; a message beyond vlen must not get one.
+		// Tokens follow rewrite order. A message beyond vlen must not get
+		// one, and a rejected batch must not keep one.
 		for i, want := range []string{"127.0.0.1:1001", "127.0.0.1:1002", ""} {
 			if got, _ := registry.Lookup(net.IPv4(127, 0, 0, byte(i+1))); got != want {
 				t.Fatalf("route %d = %q, want %q", i+1, got, want)
