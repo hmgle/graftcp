@@ -910,8 +910,8 @@ void sendmsg_pre_handle(struct proc_info *pinfp)
 			     udp_send_may_retain_dest(pinfp, socket_fd, 2));
 }
 
-/* Settle a sendmmsg batch whose first `sent` messages the kernel accepted. */
-static void finish_udp_batch(struct proc_info *pinfp, int sent, bool restore)
+/* Settle a sendmmsg batch. The kernel may hold the first `keep` messages. */
+static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep, bool restore)
 {
 	struct saved_sockaddr *saved;
 
@@ -922,8 +922,7 @@ static void finish_udp_batch(struct proc_info *pinfp, int sent, bool restore)
 		    putdata(pinfp->pid, saved->addr, saved->data, saved->len) < 0)
 			fprintf(stderr, "graftcp restore sockaddr failed\n");
 		if (saved->token != 0)
-			mgraftcp_finish_udp_use(saved->token,
-						sent > 0 && saved->index < (unsigned int)sent);
+			mgraftcp_finish_udp_use(saved->token, saved->index < keep);
 	}
 }
 
@@ -937,7 +936,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp)
 	struct mmsghdr msg;
 	bool may_retain;
 
-	finish_udp_batch(pinfp, INT_MAX, false);
+	finish_udp_batch(pinfp, UINT_MAX, false);
 	if (count > 1024)
 		count = 1024;
 	if (count == 0 || addr == 0 || !is_tracked_dgram_socket_fd(pinfp, fd))
@@ -1459,7 +1458,7 @@ static void handle_exec(struct proc_info *pinfp)
 	    (old = find_proc_info((pid_t)old_tid)) != NULL) {
 		share_tracked_sockets(pinfp, old);
 		finish_udp_use(old, true);
-		finish_udp_batch(old, INT_MAX, false);
+		finish_udp_batch(old, UINT_MAX, false);
 		finish_child_creation(old, 0);
 		remove_waiting_child(old);
 		free_proc_info(old);
@@ -1469,6 +1468,7 @@ static void handle_exec(struct proc_info *pinfp)
 	unshare_files(pinfp);
 	close_exec_sockets(pinfp);
 	finish_udp_use(pinfp, true);
+	finish_udp_batch(pinfp, UINT_MAX, false);
 	pinfp->pending_socket = false;
 	pinfp->clone_flags = 0;
 	clear_dup_tracking(pinfp);
@@ -1519,9 +1519,18 @@ int trace_syscall_exiting(struct proc_info *pinfp)
 		if (pinfp->batch_restore_count == 0)
 			break;
 		child_ret = get_retval(pinfp->pid);
-		/* An unreadable result may have sent the whole batch, and its
-		 * tracee is most likely gone, so skip the restore. */
-		finish_udp_batch(pinfp, errno != 0 ? INT_MAX : child_ret, errno == 0);
+		if (errno != 0) {
+			/* An unreadable result may have sent the whole batch,
+			 * and its tracee is most likely gone: skip the restore. */
+			finish_udp_batch(pinfp, UINT_MAX, false);
+			break;
+		}
+		/* The kernel queues a message before it stores msg_len, and does
+		 * not count the message if that store faults. So the message
+		 * after the last one counted may be queued too, as may the
+		 * first one when the call fails with EFAULT. */
+		finish_udp_batch(pinfp, child_ret > 0 ? child_ret + 1U :
+				 child_ret == -EFAULT, true);
 		break;
 	case SYS_dup:
 #ifdef SYS_dup2
@@ -1643,7 +1652,7 @@ int do_trace()
 			}
 			/* A surviving alias may hold the destination if the task died. */
 			finish_udp_use(pinfp, true);
-			finish_udp_batch(pinfp, INT_MAX, false);
+			finish_udp_batch(pinfp, UINT_MAX, false);
 			finish_child_creation(pinfp, 0);
 			remove_waiting_child(pinfp);
 			free_proc_info(pinfp);

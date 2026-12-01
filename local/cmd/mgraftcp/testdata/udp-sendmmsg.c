@@ -31,14 +31,16 @@ int main(int argc, char **argv)
 	static char buf[70000];
 	struct iovec small = {buf, 1}, oversized = {buf, sizeof(buf)};
 	struct sockaddr_in a = loopback(1001), b = loopback(1002), c = loopback(1003);
-	struct sockaddr_in a0 = a, b0 = b, dns = loopback(53), from;
-	struct mmsghdr msgs[4] = {to(&a, &small), to(&a, &small), to(&b, &small), to(&b, &oversized)};
+	struct sockaddr_in d = loopback(1004), e = loopback(1005), f = loopback(1006);
+	struct sockaddr_in a0 = a, b0 = b, d0 = d, dns = loopback(53), from;
+	struct mmsghdr msgs[4] = {to(&a, &small), to(&a, &small), to(&b, &small), to(&d, &oversized)};
 	socklen_t fromlen = sizeof(from);
 	int on = 1, off = 0;
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 
 	alarm(10);
-#define RESTORED() (!memcmp(&a, &a0, sizeof(a)) && !memcmp(&b, &b0, sizeof(b)))
+#define RESTORED() (!memcmp(&a, &a0, sizeof(a)) && !memcmp(&b, &b0, sizeof(b)) && \
+		    !memcmp(&d, &d0, sizeof(d)))
 
 	if (argc == 2 && strcmp(argv[1], "dns") == 0) {
 		/* Without generic UDP, a MSG_MORE batch needs no rewrite. */
@@ -67,12 +69,18 @@ int main(int argc, char **argv)
 	/* Shared buffers and a partial send: the last datagram is too large. */
 	if (sendmmsg(fd, msgs, 4, 0) != 3 || !RESTORED())
 		return 4;
-	/* A retry reuses a buffer rewritten by the previous call. */
-	if (sendmmsg(fd, msgs + 2, 1, 0) != 1 || !RESTORED())
+	/* The unsent message has its own buffer and can be retried once it fits. */
+	msgs[3].msg_hdr.msg_iov = &small;
+	if (sendmmsg(fd, msgs + 3, 1, 0) != 1 || !RESTORED())
 		return 5;
 	/* A rejected MSG_MORE batch must release its destination. */
 	msgs[0] = to(&c, &oversized);
 	if (sendmmsg(fd, msgs, 1, MSG_MORE) != -1 || !RESTORED())
 		return 6;
+	/* A short MSG_MORE batch may have queued the message it stopped at. */
+	msgs[0] = to(&e, &small);
+	msgs[1] = to(&f, &oversized);
+	if (sendmmsg(fd, msgs, 2, MSG_MORE) != 1)
+		return 7;
 	return 0;
 }

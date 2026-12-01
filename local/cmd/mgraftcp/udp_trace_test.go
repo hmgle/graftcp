@@ -73,7 +73,7 @@ func TestCorkedUDPSurvivesIdleSweep(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "udp-cork")
 	buildTracerProbe(t, probe, "-pthread", filepath.Join("testdata", "udp-cork.c"))
 
-	for _, mode := range []string{"sendto", "sendmsg", "sendmmsg", "setsockopt", "thread", "fork", "native-fork"} {
+	for _, mode := range []string{"sendto", "sendmsg", "sendmmsg", "sendmmsg-fault", "setsockopt", "thread", "fork", "native-fork"} {
 		t.Run(mode, func(t *testing.T) {
 			l, err := local.NewLocal(":0", "", "", "", "")
 			if err != nil {
@@ -174,8 +174,11 @@ func TestSendmmsgUDP(t *testing.T) {
 			t.Fatalf("probe failed at step %d", code)
 		}
 		// Tokens follow rewrite order. A message beyond vlen must not get
-		// one, and a rejected batch must not keep one.
-		for i, want := range []string{"127.0.0.1:1001", "127.0.0.1:1002", ""} {
+		// one, and a rejected batch must not keep one. A short batch on a
+		// socket that may be corked keeps the route of the message it
+		// stopped at: 1004 after a cleared cork, 1006 under MSG_MORE.
+		routes := []string{"127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1004", "", "127.0.0.1:1005", "127.0.0.1:1006"}
+		for i, want := range routes {
 			if got, _ := registry.Lookup(net.IPv4(127, 0, 0, byte(i+1))); got != want {
 				t.Fatalf("route %d = %q, want %q", i+1, got, want)
 			}
