@@ -12,6 +12,7 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#define _GNU_SOURCE
 #include <netinet/in.h>
 #include <stdio.h>
 #include <getopt.h>
@@ -563,6 +564,7 @@ static void install_seccomp()
 		UDP_FILTER_CONNECT,
 		UDP_FILTER_SENDTO,
 		UDP_FILTER_SENDMSG,
+		UDP_FILTER_SENDMMSG,
 		UDP_FILTER_SETSOCKOPT,
 		UDP_FILTER_CLONE,
 		UDP_FILTER_UNSHARE,
@@ -644,6 +646,9 @@ static void install_seccomp()
 					     UDP_FILTER_RET_TRACE), 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmsg,
 			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMSG,
+					     UDP_FILTER_RET_TRACE), 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmmsg,
+			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMMSG,
 					     UDP_FILTER_RET_TRACE), 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setsockopt,
 			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SETSOCKOPT,
@@ -903,6 +908,71 @@ void sendmsg_pre_handle(struct proc_info *pinfp)
 		return;
 	rewrite_udp_sockaddr(pinfp, (long)msg.msg_name, msg.msg_namelen,
 			     udp_send_may_retain_dest(pinfp, socket_fd, 2));
+}
+
+/* Settle a sendmmsg batch. The kernel may hold the first `keep` messages. */
+static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep, bool restore)
+{
+	struct saved_sockaddr *saved;
+
+	/* Undo in reverse so overlapping buffers get their original bytes. */
+	while (pinfp->batch_restore_count > 0) {
+		saved = &pinfp->batch_restore[--pinfp->batch_restore_count];
+		if (restore &&
+		    putdata(pinfp->pid, saved->addr, saved->data, saved->len) < 0)
+			fprintf(stderr, "graftcp restore sockaddr failed\n");
+		if (saved->token != 0)
+			mgraftcp_finish_udp_use(saved->token, saved->index < keep);
+	}
+}
+
+static void sendmmsg_pre_handle(struct proc_info *pinfp)
+{
+	int fd = get_syscall_arg(pinfp->pid, 0);
+	unsigned long addr = get_syscall_arg(pinfp->pid, 1);
+	/* Like the kernel, use the low 32 bits of vlen and cap it at UIO_MAXIOV. */
+	unsigned int count = get_syscall_arg(pinfp->pid, 2);
+	struct saved_sockaddr *saved;
+	struct mmsghdr msg;
+	bool may_retain;
+
+	finish_udp_batch(pinfp, UINT_MAX, false);
+	if (count > 1024)
+		count = 1024;
+	if (count == 0 || addr == 0 || !is_tracked_dgram_socket_fd(pinfp, fd))
+		return;
+	may_retain = udp_send_may_retain_dest(pinfp, fd, 3);
+	for (unsigned int i = 0; i < count && addr <= ULONG_MAX - sizeof(msg);
+	     ++i, addr += sizeof(msg)) {
+		if (getdata(pinfp->pid, addr, &msg.msg_hdr, sizeof(msg.msg_hdr)) < 0)
+			break;
+		if (msg.msg_hdr.msg_name == NULL)
+			continue;
+		rewrite_udp_sockaddr(pinfp, (long)msg.msg_hdr.msg_name,
+				     msg.msg_hdr.msg_namelen, may_retain);
+		if (!pinfp->pending_sockaddr_restore)
+			continue;
+		/* Move the saved address and its token out of the single slots.
+		 * A buffer shared by later messages is already rewritten, so it
+		 * is saved once. */
+		if (pinfp->batch_restore_count == 0) {
+			saved = realloc(pinfp->batch_restore,
+					(count - i) * sizeof(*saved));
+			if (saved == NULL) {
+				perror("realloc");
+				exit(1);
+			}
+			pinfp->batch_restore = saved;
+		}
+		saved = &pinfp->batch_restore[pinfp->batch_restore_count++];
+		saved->addr = pinfp->sockaddr_restore_addr;
+		saved->len = pinfp->sockaddr_restore_len;
+		memcpy(saved->data, pinfp->sockaddr_restore, saved->len);
+		saved->token = pinfp->pending_udp_token;
+		saved->index = i;
+		pinfp->pending_udp_token = 0;
+		clear_sockaddr_restore(pinfp);
+	}
 }
 
 static void setsockopt_pre_handle(struct proc_info *pinfp)
@@ -1283,6 +1353,9 @@ int trace_syscall_entering(struct proc_info *pinfp)
 	case SYS_sendmsg:
 		sendmsg_pre_handle(pinfp);
 		break;
+	case SYS_sendmmsg:
+		sendmmsg_pre_handle(pinfp);
+		break;
 	case SYS_setsockopt:
 		setsockopt_pre_handle(pinfp);
 		break;
@@ -1385,6 +1458,7 @@ static void handle_exec(struct proc_info *pinfp)
 	    (old = find_proc_info((pid_t)old_tid)) != NULL) {
 		share_tracked_sockets(pinfp, old);
 		finish_udp_use(old, true);
+		finish_udp_batch(old, UINT_MAX, false);
 		finish_child_creation(old, 0);
 		remove_waiting_child(old);
 		free_proc_info(old);
@@ -1394,6 +1468,7 @@ static void handle_exec(struct proc_info *pinfp)
 	unshare_files(pinfp);
 	close_exec_sockets(pinfp);
 	finish_udp_use(pinfp, true);
+	finish_udp_batch(pinfp, UINT_MAX, false);
 	pinfp->pending_socket = false;
 	pinfp->clone_flags = 0;
 	clear_dup_tracking(pinfp);
@@ -1439,6 +1514,23 @@ int trace_syscall_exiting(struct proc_info *pinfp)
 			finish_udp_use(pinfp, child_ret >= 0 || errno != 0);
 		}
 		restore_sockaddr_if_needed(pinfp);
+		break;
+	case SYS_sendmmsg:
+		if (pinfp->batch_restore_count == 0)
+			break;
+		child_ret = get_retval(pinfp->pid);
+		if (errno != 0) {
+			/* An unreadable result may have sent the whole batch,
+			 * and its tracee is most likely gone: skip the restore. */
+			finish_udp_batch(pinfp, UINT_MAX, false);
+			break;
+		}
+		/* The kernel queues a message before it stores msg_len, and does
+		 * not count the message if that store faults. So the message
+		 * after the last one counted may be queued too, as may the
+		 * first one when the call fails with EFAULT. */
+		finish_udp_batch(pinfp, child_ret > 0 ? child_ret + 1U :
+				 child_ret == -EFAULT, true);
 		break;
 	case SYS_dup:
 #ifdef SYS_dup2
@@ -1560,6 +1652,7 @@ int do_trace()
 			}
 			/* A surviving alias may hold the destination if the task died. */
 			finish_udp_use(pinfp, true);
+			finish_udp_batch(pinfp, UINT_MAX, false);
 			finish_child_creation(pinfp, 0);
 			remove_waiting_child(pinfp);
 			free_proc_info(pinfp);

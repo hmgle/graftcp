@@ -145,6 +145,14 @@ struct tracked_socket {
 	struct udp_socket_state *udp;
 };
 
+struct saved_sockaddr {
+	long addr;
+	size_t len;
+	unsigned char data[sizeof(struct sockaddr_in6)];
+	uint32_t token;		/* nonzero if the kernel may retain it */
+	unsigned int index;	/* first message sent to this address */
+};
+
 struct proc_info {
 	pid_t pid;
 	int flags;
@@ -168,6 +176,8 @@ struct proc_info {
 	long sockaddr_restore_addr;
 	size_t sockaddr_restore_len;
 	unsigned char sockaddr_restore[sizeof(struct sockaddr_in6)];
+	struct saved_sockaddr *batch_restore;	/* sendmmsg destinations */
+	unsigned int batch_restore_count;
 	struct socket_table *files;
 	UT_hash_handle hh;
 };

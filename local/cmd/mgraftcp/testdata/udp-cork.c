@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/udp.h>
 #include <pthread.h>
 #include <sched.h>
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -152,6 +154,30 @@ int main(int argc, char **argv)
 			.msg_iov = &part, .msg_iovlen = 1,
 		};
 		sent = sendmsg(fd, &msg, MSG_MORE);
+	} else if (strcmp(argv[1], "sendmmsg") == 0) {
+		struct iovec part = {.iov_base = "first", .iov_len = 5};
+		struct mmsghdr msg = {.msg_hdr = {
+			.msg_name = &dest, .msg_namelen = sizeof(dest),
+			.msg_iov = &part, .msg_iovlen = 1,
+		}};
+		sent = sendmmsg(fd, &msg, 1, MSG_MORE) == 1 ? 5 : -1;
+	} else if (strcmp(argv[1], "sendmmsg-fault") == 0) {
+		/* The kernel queues the payload, then fails to store msg_len. */
+		struct iovec part = {.iov_base = "first", .iov_len = 5};
+		struct mmsghdr *msg = mmap(NULL, sizeof(*msg), PROT_READ | PROT_WRITE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+		if (msg == MAP_FAILED)
+			goto fail;
+		msg->msg_hdr.msg_name = &dest;
+		msg->msg_hdr.msg_namelen = sizeof(dest);
+		msg->msg_hdr.msg_iov = &part;
+		msg->msg_hdr.msg_iovlen = 1;
+		if (mprotect(msg, sizeof(*msg), PROT_READ) < 0)
+			goto fail;
+		/* A libc wrapper may store msg_len itself. */
+		sent = syscall(SYS_sendmmsg, fd, msg, 1, MSG_MORE) == -1 &&
+		       errno == EFAULT ? 5 : -1;
 	} else {
 		sent = sendto(fd, "first", 5, MSG_MORE, (struct sockaddr *)&dest, sizeof(dest));
 	}

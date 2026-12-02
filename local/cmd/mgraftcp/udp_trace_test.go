@@ -53,11 +53,16 @@ func TestRejectedUDPConnectReleasesReservation(t *testing.T) {
 // Keep these tests serial since the C tracer and callbacks use globals.
 func traceUDPProbe(t *testing.T, registry *local.DatagramRouteRegistry, port string, probe string, args ...string) int {
 	t.Helper()
+	return traceProbe(t, registry, append([]string{"--udp-port", port, "--", probe}, args...)...)
+}
+
+func traceProbe(t *testing.T, registry *local.DatagramRouteRegistry, args ...string) int {
+	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	activeUDPRegistry = registry
 	defer func() { activeUDPRegistry = nil }()
-	command := append([]string{"graftcp", "--not-ignore-local", "--udp-port", port, "--", probe}, args...)
+	command := append([]string{"graftcp", "--not-ignore-local"}, args...)
 	if code := clientPrepare(command); code != 0 {
 		t.Fatalf("clientPrepare() = %d", code)
 	}
@@ -68,7 +73,7 @@ func TestCorkedUDPSurvivesIdleSweep(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "udp-cork")
 	buildTracerProbe(t, probe, "-pthread", filepath.Join("testdata", "udp-cork.c"))
 
-	for _, mode := range []string{"sendto", "sendmsg", "setsockopt", "thread", "fork", "native-fork"} {
+	for _, mode := range []string{"sendto", "sendmsg", "sendmmsg", "sendmmsg-fault", "setsockopt", "thread", "fork", "native-fork"} {
 		t.Run(mode, func(t *testing.T) {
 			l, err := local.NewLocal(":0", "", "", "", "")
 			if err != nil {
@@ -157,4 +162,44 @@ func sweepBeforeFlush(control *net.UnixListener, registry *local.DatagramRouteRe
 	}
 	_, err = conn.Write([]byte("F"))
 	return err
+}
+
+func TestSendmmsgUDP(t *testing.T) {
+	probe := filepath.Join(t.TempDir(), "udp-sendmmsg")
+	buildTracerProbe(t, probe, filepath.Join("testdata", "udp-sendmmsg.c"))
+
+	t.Run("generic", func(t *testing.T) {
+		registry := local.NewDatagramRouteRegistry()
+		if code := traceUDPProbe(t, registry, "45678", probe); code != 0 {
+			t.Fatalf("probe failed at step %d", code)
+		}
+		// Tokens follow rewrite order. A message beyond vlen must not get
+		// one, and a rejected batch must not keep one. A short batch on a
+		// socket that may be corked keeps the route of the message it
+		// stopped at: 1004 after a cleared cork, 1006 under MSG_MORE.
+		routes := []string{"127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1004", "", "127.0.0.1:1005", "127.0.0.1:1006"}
+		for i, want := range routes {
+			if got, _ := registry.Lookup(net.IPv4(127, 0, 0, byte(i+1))); got != want {
+				t.Fatalf("route %d = %q, want %q", i+1, got, want)
+			}
+		}
+	})
+
+	t.Run("dns", func(t *testing.T) {
+		dns, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dns.Close()
+		go func() {
+			var query [1]byte
+			if n, from, err := dns.ReadFromUDP(query[:]); err == nil {
+				dns.WriteToUDP(query[:n], from)
+			}
+		}()
+		port := strconv.Itoa(dns.LocalAddr().(*net.UDPAddr).Port)
+		if code := traceProbe(t, nil, "--dns-port", port, "--", probe, "dns"); code != 0 {
+			t.Fatalf("probe failed at step %d", code)
+		}
+	})
 }
