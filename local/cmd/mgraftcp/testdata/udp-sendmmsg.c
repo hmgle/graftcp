@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/udp.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -25,6 +27,51 @@ static struct mmsghdr to(struct sockaddr_in *dest, struct iovec *part)
 	return msg;
 }
 
+static int page_end_ipv6(void)
+{
+	struct sockaddr_in6 dest = {.sin6_family = AF_INET6}, from;
+	socklen_t addrlen = sizeof(dest);
+	struct iovec part = {"proxy", 5};
+	struct mmsghdr msg = {.msg_hdr = {
+		.msg_namelen = sizeof(dest), .msg_iov = &part, .msg_iovlen = 1,
+	}};
+	long page = sysconf(_SC_PAGESIZE);
+	int off = 0;
+	int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+	char *mapping, buf[16];
+
+	if (fd < 0 && errno == EAFNOSUPPORT)
+		return 77;
+	if (fd < 0 || setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) < 0 ||
+	    bind(fd, (struct sockaddr *)&dest, sizeof(dest)) < 0 ||
+	    getsockname(fd, (struct sockaddr *)&dest, &addrlen) < 0)
+		return 1;
+	dest.sin6_addr = in6addr_loopback;
+	dest.sin6_scope_id = 1; /* Exercise the last four bytes on restore. */
+
+	if (page < (long)sizeof(dest))
+		return 2;
+	mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mapping == MAP_FAILED || munmap(mapping + page, page) < 0)
+		return 2;
+	msg.msg_hdr.msg_name = mapping + page - sizeof(dest);
+	memcpy(msg.msg_hdr.msg_name, &dest, sizeof(dest));
+	if (syscall(SYS_sendmmsg, fd, &msg, 1, 0) != 1 || msg.msg_len != part.iov_len)
+		return 3;
+	if (memcmp(msg.msg_hdr.msg_name, &dest, sizeof(dest)) != 0)
+		return 4;
+
+	/* The destination is our own socket. A direct send would arrive from
+	 * our bound port. Forwarding through the proxy uses a second socket. */
+	addrlen = sizeof(from);
+	if (recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &addrlen) != 5 ||
+	    memcmp(buf, part.iov_base, part.iov_len) != 0 ||
+	    !IN6_IS_ADDR_LOOPBACK(&from.sin6_addr) || from.sin6_port == dest.sin6_port)
+		return 5;
+	return 0;
+}
+
 /* Returns the number of the first failed step. */
 int main(int argc, char **argv)
 {
@@ -36,9 +83,13 @@ int main(int argc, char **argv)
 	struct mmsghdr msgs[4] = {to(&a, &small), to(&a, &small), to(&b, &small), to(&d, &oversized)};
 	socklen_t fromlen = sizeof(from);
 	int on = 1, off = 0;
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	int fd;
 
 	alarm(10);
+	if (argc == 2 && strcmp(argv[1], "page-end-ipv6") == 0)
+		return page_end_ipv6();
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
 #define RESTORED() (!memcmp(&a, &a0, sizeof(a)) && !memcmp(&b, &b0, sizeof(b)) && \
 		    !memcmp(&d, &d0, sizeof(d)))
 
