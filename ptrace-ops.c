@@ -274,6 +274,19 @@ long get_syscall_arg(pid_t pid, int order)
 	return val;
 }
 
+/* Position the last partial chunk inside a ptrace word. For a buffer at
+ * least one word long, end the word at the buffer's last byte. For a
+ * shorter buffer, use its containing word when possible. A short buffer
+ * spanning two aligned words already requires both pages to be accessible
+ * if the word boundary happens to be a page boundary. */
+static size_t tail_word_offset(unsigned long addr, size_t len)
+{
+	if (len >= sizeof(long))
+		return sizeof(long) - len % sizeof(long);
+	size_t offset = addr % sizeof(long);
+	return offset + len <= sizeof(long) ? offset : 0;
+}
+
 int getdata(pid_t child, long addr, void *dst, size_t len)
 {
 	char *laddr;
@@ -301,12 +314,14 @@ int getdata(pid_t child, long addr, void *dst, size_t len)
 	}
 	j = len % sizeof(long);
 	if (j != 0) {
+		size_t offset = tail_word_offset(addr, len);
+
 		errno = 0;
 		data.val = ptrace(PTRACE_PEEKDATA, child,
-				  addr + i * (long)sizeof(long), NULL);
+				  addr + i * sizeof(long) - offset, NULL);
 		if (errno != 0)
 			return -1;
-		memcpy(laddr, data.chars, j);
+		memcpy(laddr, data.chars + offset, j);
 	}
 	return 0;
 }
@@ -337,15 +352,19 @@ int putdata(pid_t child, long addr, const void *src, size_t len)
 	}
 	j = len % sizeof(long);
 	if (j != 0) {
-		errno = 0;
-		data.val = ptrace(PTRACE_PEEKDATA, child,
-				  addr + i * (long)sizeof(long), NULL);
-		if (errno != 0)
-			return -1;
-		memcpy(data.chars, laddr, j);
-		errno = 0;
-		if (ptrace(PTRACE_POKEDATA, child,
-			   addr + i * (long)sizeof(long), data.val) < 0)
+		size_t offset = tail_word_offset(addr, len);
+		unsigned long word_addr = addr + i * sizeof(long) - offset;
+
+		if (len >= sizeof(long)) {
+			memcpy(data.chars, laddr - offset, sizeof(long));
+		} else {
+			errno = 0;
+			data.val = ptrace(PTRACE_PEEKDATA, child, word_addr, NULL);
+			if (errno != 0)
+				return -1;
+			memcpy(data.chars + offset, laddr, j);
+		}
+		if (ptrace(PTRACE_POKEDATA, child, word_addr, data.val) < 0)
 			return -1;
 	}
 	return 0;

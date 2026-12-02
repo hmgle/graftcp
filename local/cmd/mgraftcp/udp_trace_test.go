@@ -56,6 +56,23 @@ func traceUDPProbe(t *testing.T, registry *local.DatagramRouteRegistry, port str
 	return traceProbe(t, registry, append([]string{"--udp-port", port, "--", probe}, args...)...)
 }
 
+func startDirectUDPProxy(t *testing.T) (*local.DatagramRouteRegistry, int) {
+	t.Helper()
+	l, err := local.NewLocal(":0", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("direct"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, port, err := l.StartUDPProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { proxy.Close() })
+	return l.UDPRegistry(), port
+}
+
 func traceProbe(t *testing.T, registry *local.DatagramRouteRegistry, args ...string) int {
 	t.Helper()
 	runtime.LockOSThread()
@@ -75,18 +92,7 @@ func TestCorkedUDPSurvivesIdleSweep(t *testing.T) {
 
 	for _, mode := range []string{"sendto", "sendmsg", "sendmmsg", "sendmmsg-fault", "setsockopt", "thread", "fork", "native-fork"} {
 		t.Run(mode, func(t *testing.T) {
-			l, err := local.NewLocal(":0", "", "", "", "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := l.SetSelectMode("direct"); err != nil {
-				t.Fatal(err)
-			}
-			proxy, port, err := l.StartUDPProxy()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer proxy.Close()
+			registry, port := startDirectUDPProxy(t)
 			upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
 				t.Fatal(err)
@@ -105,7 +111,6 @@ func TestCorkedUDPSurvivesIdleSweep(t *testing.T) {
 			}
 			defer control.Close()
 
-			registry := l.UDPRegistry()
 			upstreamAddr := upstream.LocalAddr().String()
 			swept := make(chan error, 1)
 			go func() {
@@ -167,6 +172,17 @@ func sweepBeforeFlush(control *net.UnixListener, registry *local.DatagramRouteRe
 func TestSendmmsgUDP(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "udp-sendmmsg")
 	buildTracerProbe(t, probe, filepath.Join("testdata", "udp-sendmmsg.c"))
+
+	t.Run("page-end-ipv6", func(t *testing.T) {
+		registry, port := startDirectUDPProxy(t)
+		code := traceUDPProbe(t, registry, strconv.Itoa(port), probe, "page-end-ipv6")
+		if code == 77 {
+			t.Skip("IPv6 is unavailable")
+		}
+		if code != 0 {
+			t.Fatalf("probe failed at step %d", code)
+		}
+	})
 
 	t.Run("generic", func(t *testing.T) {
 		registry := local.NewDatagramRouteRegistry()
