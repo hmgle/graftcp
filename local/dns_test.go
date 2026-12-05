@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -93,5 +94,86 @@ func TestStartDNSProxyRejectsInvalidUpstream(t *testing.T) {
 	}
 	if _, _, err := l.StartDNSProxy("1.1.1.1"); err == nil {
 		t.Fatal("StartDNSProxy() accepted upstream without port")
+	}
+}
+
+func TestDNSProxyReusesPersistentTCPConnectionAndRetriesClosedPool(t *testing.T) {
+	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+
+	var accepts atomic.Int32
+	go func() {
+		for {
+			conn, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			n := accepts.Add(1)
+			go func(c net.Conn, connIdx int32) {
+				defer c.Close()
+				var lenBuf [2]byte
+				var payload [64]byte
+				// First connection serves 2 queries then closes; second serves 1.
+				limit := 2
+				if connIdx > 1 {
+					limit = 1
+				}
+				for range limit {
+					if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+						return
+					}
+					sz := binary.BigEndian.Uint16(lenBuf[:])
+					if _, err := io.ReadFull(c, payload[:sz]); err != nil {
+						return
+					}
+					payload[0] ^= 0xff
+					_, _ = c.Write(lenBuf[:])
+					_, _ = c.Write(payload[:sz])
+				}
+			}(conn, n)
+		}
+	}()
+
+	l, err := NewLocal(":0", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("direct"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, port, err := l.StartDNSProxy(upstream.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	client, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// Send 3 sequential queries: first 2 reuse connection #1; query #3 sees
+	// EOF on pooled connection #1 and transparently retries on connection #2.
+	for i := range 3 {
+		q := []byte{byte(i + 1), 0x34, 0x01, 0x00}
+		if _, err := client.Write(q); err != nil {
+			t.Fatalf("query %d Write() error = %v", i, err)
+		}
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var resp [64]byte
+		n, err := client.Read(resp[:])
+		if err != nil {
+			t.Fatalf("query %d Read() error = %v", i, err)
+		}
+		if n != len(q) || resp[0] != q[0]^0xff {
+			t.Fatalf("query %d response = %x, want first byte %x", i, resp[:n], q[0]^0xff)
+		}
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("upstream TCP accepts = %d, want 2 (2 reused + 1 retry)", got)
 	}
 }
