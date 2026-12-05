@@ -11,8 +11,8 @@ static int fork_status, death_status;
 static bool report_stop, unqueued;
 
 /* The tracee does not open sockets. */
-uint32_t mgraftcp_register_connect(int family, const char *addr, uint16_t port) { abort(); }
-uint32_t mgraftcp_reserve_udp(int family, const char *addr, uint16_t port) { abort(); }
+uint32_t mgraftcp_register_connect(int family, const void *addr, uint16_t port) { abort(); }
+uint32_t mgraftcp_reserve_udp(int family, const void *addr, uint16_t port) { abort(); }
 void mgraftcp_forget_connect(uint32_t token) { abort(); }
 void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten) { abort(); }
 void mgraftcp_start_udp_use(uint32_t token) { abort(); }
@@ -25,10 +25,11 @@ static void check_unqueued_event(void)
 	struct proc_info parent = *find_proc_info(root);
 	struct proc_info *live;
 
-	parent.flags &= ~FLAG_CREATING_CHILD;
+	parent.queue_state = QUEUE_NONE;
 #ifdef SYS_clone3
 	parent.csn = SYS_clone3;
-	parent.clone_flags = CLONE_UNTRACED | CLONE_FILES;
+	parent.exit_op = EXIT_CHILD_CREATE;
+	parent.pending.create.clone_flags = CLONE_UNTRACED | CLONE_FILES;
 #endif
 	if (inherit_child_proc_info(&parent, PTRACE_EVENT_FORK) < 0 || find_proc_info(child)) {
 		fprintf(stderr, "unqueued creator recreated a reaped child\n");
@@ -168,10 +169,9 @@ static int test_untraced_vfork(void)
 	if (remember_reaped_child(live.pid, creation_seq) < 0)
 		return 1;
 	live.creation_seq = creation_seq;
-	live.waiting_for_parent = true;
-	enqueue_tracee(&waiting_children, &live);
+	enqueue_tracee(&waiting_children, &live, QUEUE_WAITING_CHILD);
 	if (!finish_child_creation(&b, live.pid) || !finish_child_creation(&a, live.pid) ||
-	    resume_unmatched_children() < 0 || live.waiting_for_parent) {
+	    resume_unmatched_children() < 0 || live.queue_state != QUEUE_NONE) {
 		fprintf(stderr, "untraced vfork held the waiting child\n");
 		return 1;
 	}

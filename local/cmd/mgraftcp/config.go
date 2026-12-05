@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hmgle/graftcp/local"
 	"github.com/pborman/getopt/v2"
 )
 
@@ -82,8 +81,6 @@ func (c *appConfig) resolve() error {
 	if c.disableUDP && c.udpProxy {
 		return errors.New("--enable-udp and --disable-udp cannot be used together")
 	}
-	c.dnsProxy = c.dnsProxy && !c.disableDNS
-	c.udpProxy = c.udpProxy && !c.disableUDP
 	return nil
 }
 
@@ -263,10 +260,13 @@ func (c *appConfig) parseConfigFile(path string) error {
 // findDefaultConfigPath searches the conventional locations for a graftcp
 // configuration file and returns the first match, or "" when none exists.
 func (c *appConfig) findDefaultConfigPath() string {
-	exeDir := filepath.Dir(local.GetExePath())
-	candidates := []string{
-		filepath.Join(exeDir, "graftcp.conf"),
-		filepath.Join(exeDir, "mgraftcp.conf"),
+	var candidates []string
+	if exePath, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exePath)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "graftcp.conf"),
+			filepath.Join(exeDir, "mgraftcp.conf"),
+		)
 	}
 
 	if xdgConfPath := os.Getenv("XDG_CONFIG_HOME"); xdgConfPath != "" {
@@ -315,5 +315,6 @@ func (c appConfig) clientArgs(port int, dnsPort int, udpPort int, args []string)
 	if c.notIgnoreLocal {
 		fixArgs = append(fixArgs, "-n")
 	}
+	fixArgs = append(fixArgs, "--")
 	return append(fixArgs, args...)
 }

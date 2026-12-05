@@ -19,15 +19,12 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <errno.h>
 #include <limits.h>
 #include <sys/ptrace.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <arpa/inet.h>
-#include <netdb.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <sys/user.h>
@@ -42,7 +39,6 @@
 #include <linux/sched.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
-#include <assert.h>
 
 #include "uthash.h"
 
@@ -110,33 +106,18 @@
 #endif
 #endif
 
-#ifndef SYS_exit
-#define SYS_exit __NR_exit
 #endif
 
-#ifndef SYS_exit_group
-#define SYS_exit_group __NR_exit_group
-#endif
+#define FLAG_STARTUP   (1U << 0)
+#define FLAG_INSYSCALL (1U << 1)
 
-#endif
-
-#define satosin(x)  ((struct sockaddr_in *) &(x))
-#define SOCKADDR(x) (satosin(x)->sin_addr.s_addr)
-#define SOCKPORT(x) (satosin(x)->sin_port)
-
-#define satosin6(x)  ((struct sockaddr_in6 *) &(x))
-#define SOCKPORT6(x) (satosin6(x)->sin6_port)
-
-#define FLAG_STARTUP        00002
-#define FLAG_INSYSCALL      00010
-#define FLAG_CREATING_CHILD 00020
-
-#define exiting(pinfp)  ((pinfp)->flags & FLAG_INSYSCALL)
+#define exiting(pinfp) (((pinfp)->flags & FLAG_INSYSCALL) != 0)
 
 #define TRACKED_SOCKET_INITIAL_CAP 8U
 
 struct udp_socket_state;
 struct socket_table;
+struct iovec;
 
 struct tracked_socket {
 	int fd;
@@ -145,39 +126,79 @@ struct tracked_socket {
 };
 
 struct saved_sockaddr {
-	long addr;
+	unsigned long addr;
 	size_t len;
 	unsigned char data[sizeof(struct sockaddr_in6)];
 	uint32_t token;		/* nonzero if the kernel may retain it */
 	unsigned int index;	/* first message sent to this address */
 };
 
+enum tracee_queue_state {
+	QUEUE_NONE = 0,
+	QUEUE_CREATOR,
+	QUEUE_WAITING_CHILD,
+};
+
+enum syscall_exit_op {
+	EXIT_NONE = 0,
+	EXIT_SOCKET,
+	EXIT_SOCKADDR_RESTORE,
+	EXIT_UDP_BATCH,
+	EXIT_DUP,
+	EXIT_CLOEXEC,
+	EXIT_UNSHARE_FILES,
+	EXIT_CLOSE_RANGE,
+	EXIT_CHILD_CREATE,
+};
+
 struct proc_info {
 	pid_t pid;
-	int flags;
+	unsigned int flags;
+	enum tracee_queue_state queue_state;
+	enum syscall_exit_op exit_op;
 	int csn;		/* current syscall number */
-	uint64_t clone_flags;
 	uint64_t creation_seq;
 	struct proc_info *creation_prev;
 	struct proc_info *creation_next;
-	unsigned int fd_args[3];
-	bool waiting_for_parent;
-	bool pending_socket;
-	int pending_socket_type;
-	bool pending_dup;
-	int pending_dup_oldfd;
-	int pending_dup_newfd;
-	bool pending_dup_fixed;
-	bool pending_dup_cloexec;
-	bool pending_sockaddr_restore;
-	uint32_t pending_udp_token;
-	long sockaddr_restore_addr;
-	size_t sockaddr_restore_len;
-	unsigned char sockaddr_restore[sizeof(struct sockaddr_in6)];
+	union {
+		struct {
+			int type;
+		} socket;
+		struct {
+			unsigned long addr;
+			size_t len;
+			uint32_t udp_token;
+			unsigned char data[sizeof(struct sockaddr_in6)];
+		} sockaddr;
+		struct {
+			int oldfd;
+			int newfd;
+			bool fixed;
+			bool cloexec;
+		} dup;
+		struct {
+			int fd;
+			bool cloexec;
+		} cloexec;
+		struct {
+			unsigned int first;
+			unsigned int last;
+			unsigned int flags;
+		} close_range;
+		struct {
+			uint64_t clone_flags;
+		} create;
+	} pending;
 	struct saved_sockaddr *batch_restore;	/* sendmmsg destinations */
 	unsigned int batch_restore_count;
+	unsigned int batch_restore_cap;
 	struct socket_table *files;
 	UT_hash_handle hh;
+};
+
+struct syscall_entry_info {
+	int nr;
+	unsigned long args[6];
 };
 
 struct proc_info *find_proc_info(pid_t pid);
@@ -205,13 +226,6 @@ bool socket_may_cork(struct proc_info *pinfp, int fd);
 bool tracked_socket_may_cork(const struct tracked_socket *sock);
 unsigned int tracked_socket_count(const struct proc_info *pinfp);
 bool tracked_socket_table_shared(const struct proc_info *pinfp);
-
-struct iovec;
-
-struct syscall_entry_info {
-	int nr;
-	unsigned long args[6];
-};
 
 int get_syscall_entry_info(pid_t pid, struct syscall_entry_info *info);
 long get_retval(pid_t pid);

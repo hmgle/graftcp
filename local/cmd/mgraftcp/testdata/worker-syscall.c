@@ -11,16 +11,28 @@ static void *worker(void *arg)
 {
 	const char *operation = arg;
 	long fd;
+	long sock = -1;
 
-	if (strcmp(operation, "socket") == 0)
+	if (strcmp(operation, "socket") == 0) {
 		fd = syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
-	else if (strcmp(operation, "dup") == 0)
-		fd = syscall(SYS_dup, STDOUT_FILENO);
-	else
-		fd = syscall(SYS_fcntl, STDOUT_FILENO, F_DUPFD, 3);
-	if (fd < 0)
+	} else {
+		/* Duplicate a tracked socket so dup/fcntl takes an exit stop. */
+		sock = syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
+		if (sock < 0)
+			return arg;
+		if (strcmp(operation, "dup") == 0)
+			fd = syscall(SYS_dup, sock);
+		else
+			fd = syscall(SYS_fcntl, sock, F_DUPFD, 3);
+	}
+	if (fd < 0) {
+		if (sock >= 0)
+			close((int)sock);
 		return arg;
-	close(fd);
+	}
+	close((int)fd);
+	if (sock >= 0)
+		close((int)sock);
 	return NULL;
 }
 

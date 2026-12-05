@@ -6,37 +6,59 @@ package main
 import "C"
 
 import (
+	"net/netip"
+	"syscall"
+	"unsafe"
+
 	"github.com/hmgle/graftcp/local"
 )
 
 var activeRegistry *local.RouteRegistry
 var activeUDPRegistry *local.DatagramRouteRegistry
 
+func rawAddrPort(family C.int, addr unsafe.Pointer, port C.uint16_t) (netip.AddrPort, bool) {
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	switch int(family) {
+	case syscall.AF_INET:
+		return netip.AddrPortFrom(netip.AddrFrom4(*(*[4]byte)(addr)), uint16(port)), true
+	case syscall.AF_INET6:
+		return netip.AddrPortFrom(netip.AddrFrom16(*(*[16]byte)(addr)), uint16(port)), true
+	default:
+		return netip.AddrPort{}, false
+	}
+}
+
 //export mgraftcp_register_connect
-func mgraftcp_register_connect(family C.int, addr *C.char, port C.uint16_t) C.uint32_t {
-	if activeRegistry == nil || addr == nil {
+func mgraftcp_register_connect(family C.int, addr unsafe.Pointer, port C.uint16_t) C.uint32_t {
+	if activeRegistry == nil {
 		return 0
 	}
-
-	token, err := activeRegistry.Register(int(family), C.GoString(addr), uint16(port))
+	dest, ok := rawAddrPort(family, addr, port)
+	if !ok {
+		return 0
+	}
+	token, err := activeRegistry.RegisterAddrPort(dest)
 	if err != nil {
 		return 0
 	}
-
 	return C.uint32_t(token)
 }
 
 //export mgraftcp_reserve_udp
-func mgraftcp_reserve_udp(family C.int, addr *C.char, port C.uint16_t) C.uint32_t {
-	if activeUDPRegistry == nil || addr == nil {
+func mgraftcp_reserve_udp(family C.int, addr unsafe.Pointer, port C.uint16_t) C.uint32_t {
+	if activeUDPRegistry == nil {
 		return 0
 	}
-
-	token, err := activeUDPRegistry.Reserve(int(family), C.GoString(addr), uint16(port))
+	dest, ok := rawAddrPort(family, addr, port)
+	if !ok {
+		return 0
+	}
+	token, err := activeUDPRegistry.ReserveAddrPort(dest)
 	if err != nil {
 		return 0
 	}
-
 	return C.uint32_t(token)
 }
 
@@ -58,10 +80,16 @@ func mgraftcp_finish_udp_rewrite(token C.uint32_t, rewritten C.int) {
 
 //export mgraftcp_start_udp_use
 func mgraftcp_start_udp_use(token C.uint32_t) {
+	if activeUDPRegistry == nil || token == 0 {
+		return
+	}
 	activeUDPRegistry.StartUse(uint32(token))
 }
 
 //export mgraftcp_finish_udp_use
 func mgraftcp_finish_udp_use(token C.uint32_t, accepted C.int) {
+	if activeUDPRegistry == nil || token == 0 {
+		return
+	}
 	activeUDPRegistry.FinishUse(uint32(token), accepted != 0)
 }
