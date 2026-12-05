@@ -206,12 +206,20 @@ bool tracked_socket_may_cork(const struct tracked_socket *sock);
 unsigned int tracked_socket_count(const struct proc_info *pinfp);
 bool tracked_socket_table_shared(const struct proc_info *pinfp);
 
-int get_syscall_number(pid_t pid);
-int get_retval(pid_t pid);
-void set_retval(pid_t pid, long new_val);
-long get_syscall_arg(pid_t pid, int order);
+struct iovec;
 
-int getdata(pid_t child, long addr, void *dst, size_t len);
-int putdata(pid_t child, long addr, const void *src, size_t len);
+struct syscall_entry_info {
+	int nr;
+	unsigned long args[6];
+};
+
+int get_syscall_entry_info(pid_t pid, struct syscall_entry_info *info);
+long get_retval(pid_t pid);
+
+int getdata(pid_t child, unsigned long addr, void *dst, size_t len);
+ssize_t getdata_partial(pid_t child, unsigned long addr, void *dst, size_t len);
+int putdata(pid_t child, unsigned long addr, const void *src, size_t len);
+int putdata_iov(pid_t child, const struct iovec *local_iov,
+		const struct iovec *remote_iov, size_t iovcnt, size_t total_len);
 
 #endif

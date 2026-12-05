@@ -694,12 +694,13 @@ static void install_seccomp()
 }
 #endif
 
-void socket_pre_handle(struct proc_info *pinfp)
+void socket_pre_handle(struct proc_info *pinfp,
+		       const struct syscall_entry_info *info)
 {
 #ifndef ENABLE_SECCOMP_BPF
-	int domain = get_syscall_arg(pinfp->pid, 0);
+	int domain = (int)info->args[0];
 #endif
-	int type = get_syscall_arg(pinfp->pid, 1);
+	int type = (int)info->args[1];
 	int socket_type = type & SOCK_TYPE_MASK;
 
 #ifndef ENABLE_SECCOMP_BPF
@@ -714,7 +715,7 @@ void socket_pre_handle(struct proc_info *pinfp)
 		if (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0)
 			return;
 
-		protocol = get_syscall_arg(pinfp->pid, 2);
+		protocol = (int)info->args[2];
 		if (protocol != 0 && protocol != IPPROTO_UDP)
 			return;
 	}
@@ -827,14 +828,15 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, long addr,
 	return true;
 }
 
-static void tcp_connect_pre_handle(struct proc_info *pinfp)
+static void tcp_connect_pre_handle(struct proc_info *pinfp,
+				   const struct syscall_entry_info *info)
 {
-	long addr = get_syscall_arg(pinfp->pid, 1);
-	long addrlen = get_syscall_arg(pinfp->pid, 2);
+	unsigned long addr = info->args[1];
+	long addrlen = (long)info->args[2];
 	struct dest_endpoint dest;
 	uint32_t loopback_token;
 
-	if (!read_dest_endpoint(pinfp->pid, addr, addrlen, &dest))
+	if (!read_dest_endpoint(pinfp->pid, (long)addr, addrlen, &dest))
 		return;
 	if (dest_is_internal_proxy(&dest, true))
 		return;
@@ -848,79 +850,72 @@ static void tcp_connect_pre_handle(struct proc_info *pinfp)
 			dest.ipstr, dest.port);
 		return;
 	}
-	if (!write_loopback_token(pinfp->pid, addr, &dest, loopback_token,
+	if (!write_loopback_token(pinfp->pid, (long)addr, &dest, loopback_token,
 				  LOCAL_PROXY_PORT)) {
 		fprintf(stderr, "graftcp rewrite connect failed for %s:%d\n",
 			dest.ipstr, dest.port);
 		mgraftcp_forget_connect(loopback_token);
 		return;
 	}
-	save_sockaddr_restore(pinfp, addr, &dest.sa, dest.len);
+	save_sockaddr_restore(pinfp, (long)addr, &dest.sa, dest.len);
 }
 
-void connect_pre_handle(struct proc_info *pinfp)
+void connect_pre_handle(struct proc_info *pinfp,
+			const struct syscall_entry_info *info)
 {
-	int socket_fd = get_syscall_arg(pinfp->pid, 0);
+	int socket_fd = (int)info->args[0];
 	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
 	int sock_type;
-	long addr;
-	long addrlen;
 
 	if (sock == NULL)
 		return;
 	sock_type = sock->type & SOCK_TYPE_MASK;
 	if (sock_type == SOCK_STREAM) {
-		tcp_connect_pre_handle(pinfp);
+		tcp_connect_pre_handle(pinfp, info);
 		return;
 	}
 	if (sock_type != SOCK_DGRAM)
 		return;
 
-	addr = get_syscall_arg(pinfp->pid, 1);
-	addrlen = get_syscall_arg(pinfp->pid, 2);
-	rewrite_udp_sockaddr(pinfp, addr, addrlen, true);
+	rewrite_udp_sockaddr(pinfp, (long)info->args[1], (long)info->args[2], true);
 }
 
-static bool udp_send_may_retain_dest(struct proc_info *pinfp,
-				     const struct tracked_socket *sock,
-				     int flags_arg)
+static bool udp_send_may_retain_dest(const struct tracked_socket *sock,
+				     unsigned long flags)
 {
-	long flags = get_syscall_arg(pinfp->pid, flags_arg);
-
 	return (flags & MSG_MORE) != 0 || tracked_socket_may_cork(sock);
 }
 
-void sendto_pre_handle(struct proc_info *pinfp)
+void sendto_pre_handle(struct proc_info *pinfp,
+		       const struct syscall_entry_info *info)
 {
-	int socket_fd = get_syscall_arg(pinfp->pid, 0);
+	int socket_fd = (int)info->args[0];
 	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
-	long addr;
-	long addrlen;
 
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
-	addr = get_syscall_arg(pinfp->pid, 4);
-	addrlen = get_syscall_arg(pinfp->pid, 5);
-	rewrite_udp_sockaddr(pinfp, addr, addrlen,
-			     udp_send_may_retain_dest(pinfp, sock, 3));
+	rewrite_udp_sockaddr(pinfp, (long)info->args[4], (long)info->args[5],
+			     udp_send_may_retain_dest(sock, info->args[3]));
 }
 
-void sendmsg_pre_handle(struct proc_info *pinfp)
+void sendmsg_pre_handle(struct proc_info *pinfp,
+			const struct syscall_entry_info *info)
 {
-	int socket_fd = get_syscall_arg(pinfp->pid, 0);
-	long msg_addr = get_syscall_arg(pinfp->pid, 1);
+	int socket_fd = (int)info->args[0];
+	unsigned long msg_addr = info->args[1];
 	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
 	struct msghdr msg;
 
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM ||
 	    msg_addr == 0)
 		return;
-	if (getdata(pinfp->pid, msg_addr, &msg, sizeof(msg)) < 0)
+	if (getdata(pinfp->pid, msg_addr, &msg,
+		    offsetof(struct msghdr, msg_namelen) + sizeof(msg.msg_namelen)) < 0)
 		return;
 	if (msg.msg_name == NULL)
 		return;
 	rewrite_udp_sockaddr(pinfp, (long)msg.msg_name, msg.msg_namelen,
-			     udp_send_may_retain_dest(pinfp, sock, 2));
+			     udp_send_may_retain_dest(sock, info->args[2]));
 }
 
 /* Settle a sendmmsg batch. The kernel may hold the first `keep` messages. */
@@ -939,12 +934,13 @@ static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep, bool re
 	}
 }
 
-static void sendmmsg_pre_handle(struct proc_info *pinfp)
+static void sendmmsg_pre_handle(struct proc_info *pinfp,
+				const struct syscall_entry_info *info)
 {
-	int fd = get_syscall_arg(pinfp->pid, 0);
-	unsigned long addr = get_syscall_arg(pinfp->pid, 1);
+	int fd = (int)info->args[0];
+	unsigned long addr = info->args[1];
 	/* Like the kernel, use the low 32 bits of vlen and cap it at UIO_MAXIOV. */
-	unsigned int count = get_syscall_arg(pinfp->pid, 2);
+	unsigned int count = (unsigned int)info->args[2];
 	struct saved_sockaddr *saved;
 	struct tracked_socket *sock;
 	struct mmsghdr msg;
@@ -958,10 +954,12 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp)
 	sock = find_tracked_socket(pinfp, fd);
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
-	may_retain = udp_send_may_retain_dest(pinfp, sock, 3);
+	may_retain = udp_send_may_retain_dest(sock, info->args[3]);
 	for (unsigned int i = 0; i < count && addr <= ULONG_MAX - sizeof(msg);
 	     ++i, addr += sizeof(msg)) {
-		if (getdata(pinfp->pid, addr, &msg.msg_hdr, sizeof(msg.msg_hdr)) < 0)
+		if (getdata(pinfp->pid, addr, &msg.msg_hdr,
+			    offsetof(struct msghdr, msg_namelen) +
+			    sizeof(msg.msg_hdr.msg_namelen)) < 0)
 			break;
 		if (msg.msg_hdr.msg_name == NULL)
 			continue;
@@ -992,35 +990,38 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp)
 	}
 }
 
-static void setsockopt_pre_handle(struct proc_info *pinfp)
+static void setsockopt_pre_handle(struct proc_info *pinfp,
+				  const struct syscall_entry_info *info)
 {
 	int fd, enabled;
-	long addr;
+	unsigned long addr;
 
 	if (UDP_PROXY_PORT == 0 ||
-	    get_syscall_arg(pinfp->pid, 1) != IPPROTO_UDP ||
-	    get_syscall_arg(pinfp->pid, 2) != UDP_CORK ||
-	    get_syscall_arg(pinfp->pid, 4) < (long)sizeof(enabled))
+	    (int)info->args[1] != IPPROTO_UDP ||
+	    (int)info->args[2] != UDP_CORK ||
+	    (long)info->args[4] < (long)sizeof(enabled))
 		return;
-	fd = get_syscall_arg(pinfp->pid, 0);
+	fd = (int)info->args[0];
 	if (!is_tracked_dgram_socket_fd(pinfp, fd))
 		return;
-	addr = get_syscall_arg(pinfp->pid, 3);
+	addr = info->args[3];
 	/* Mark before resuming. Another task sharing the socket can send
 	 * before we observe the result. Keep it marked across toggles. */
 	if (getdata(pinfp->pid, addr, &enabled, sizeof(enabled)) < 0 || enabled)
 		mark_socket_may_cork(pinfp, fd);
 }
 
-void close_pre_handle(struct proc_info *pinfp)
+void close_pre_handle(struct proc_info *pinfp,
+		      const struct syscall_entry_info *info)
 {
-	int fd = get_syscall_arg(pinfp->pid, 0);
+	int fd = (int)info->args[0];
 	untrack_socket_fd(pinfp, fd);
 }
 
-void dup_pre_handle(struct proc_info *pinfp)
+void dup_pre_handle(struct proc_info *pinfp,
+		    const struct syscall_entry_info *info)
 {
-	int oldfd = get_syscall_arg(pinfp->pid, 0);
+	int oldfd = (int)info->args[0];
 
 	clear_dup_tracking(pinfp);
 	if (!is_tracked_socket_fd(pinfp, oldfd))
@@ -1029,10 +1030,11 @@ void dup_pre_handle(struct proc_info *pinfp)
 	pinfp->pending_dup_oldfd = oldfd;
 }
 
-void dup2_pre_handle(struct proc_info *pinfp)
+void dup2_pre_handle(struct proc_info *pinfp,
+		     const struct syscall_entry_info *info)
 {
-	int oldfd = get_syscall_arg(pinfp->pid, 0);
-	int newfd = get_syscall_arg(pinfp->pid, 1);
+	int oldfd = (int)info->args[0];
+	int newfd = (int)info->args[1];
 
 	clear_dup_tracking(pinfp);
 	if (oldfd == newfd)
@@ -1042,19 +1044,20 @@ void dup2_pre_handle(struct proc_info *pinfp)
 	pinfp->pending_dup_newfd = newfd;
 	pinfp->pending_dup_fixed = true;
 	pinfp->pending_dup_cloexec = pinfp->csn == SYS_dup3 &&
-		(get_syscall_arg(pinfp->pid, 2) & O_CLOEXEC);
+		(info->args[2] & O_CLOEXEC);
 }
 
-void fcntl_pre_handle(struct proc_info *pinfp)
+void fcntl_pre_handle(struct proc_info *pinfp,
+		      const struct syscall_entry_info *info)
 {
-	int oldfd = get_syscall_arg(pinfp->pid, 0);
-	int cmd = get_syscall_arg(pinfp->pid, 1);
+	int oldfd = (int)info->args[0];
+	int cmd = (int)info->args[1];
 
 	clear_dup_tracking(pinfp);
-	pinfp->fd_args[0] = oldfd;
-	pinfp->fd_args[1] = cmd;
+	pinfp->fd_args[0] = (unsigned int)oldfd;
+	pinfp->fd_args[1] = (unsigned int)cmd;
 	if (cmd == F_SETFD)
-		pinfp->fd_args[2] = get_syscall_arg(pinfp->pid, 2);
+		pinfp->fd_args[2] = (unsigned int)info->args[2];
 	if (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC)
 		return;
 	if (!is_tracked_socket_fd(pinfp, oldfd))
@@ -1083,15 +1086,17 @@ void dup_exiting_handle(struct proc_info *pinfp, int retfd)
 	clear_dup_tracking(pinfp);
 }
 
-void clone_pre_handle(struct proc_info *pinfp)
+void clone_pre_handle(struct proc_info *pinfp,
+		      const struct syscall_entry_info *info)
 {
-	unsigned long flags = get_syscall_arg(pinfp->pid, 0);
+	unsigned long flags = info->args[0];
 
-	pinfp->clone_flags = errno == 0 ? flags : 0;
+	pinfp->clone_flags = flags;
 #if defined(__x86_64__)
 	if (pinfp->clone_flags & CLONE_UNTRACED) {
-		if (ptrace(PTRACE_POKEUSER, pinfp->pid, sizeof(long) * RDI,
-			   flags & ~CLONE_UNTRACED) < 0)
+		if (ptrace(PTRACE_POKEUSER, pinfp->pid,
+			   (void *)(sizeof(long) * RDI),
+			   (void *)(flags & ~CLONE_UNTRACED)) < 0)
 			perror("ptrace(PTRACE_POKEUSER)");
 		else
 			pinfp->clone_flags &= ~CLONE_UNTRACED;
@@ -1352,40 +1357,41 @@ static int inherit_child_proc_info(struct proc_info *parent, unsigned event)
 
 int trace_syscall_entering(struct proc_info *pinfp)
 {
-	errno = 0;
-	pinfp->csn = get_syscall_number(pinfp->pid);
-	if (errno != 0)
+	struct syscall_entry_info info;
+
+	if (get_syscall_entry_info(pinfp->pid, &info) < 0)
 		return -1;
+	pinfp->csn = info.nr;
 	switch (pinfp->csn) {
 	case SYS_socket:
-		socket_pre_handle(pinfp);
+		socket_pre_handle(pinfp, &info);
 		break;
 	case SYS_connect:
-		connect_pre_handle(pinfp);
+		connect_pre_handle(pinfp, &info);
 		break;
 	case SYS_sendto:
-		sendto_pre_handle(pinfp);
+		sendto_pre_handle(pinfp, &info);
 		break;
 	case SYS_sendmsg:
-		sendmsg_pre_handle(pinfp);
+		sendmsg_pre_handle(pinfp, &info);
 		break;
 	case SYS_sendmmsg:
-		sendmmsg_pre_handle(pinfp);
+		sendmmsg_pre_handle(pinfp, &info);
 		break;
 	case SYS_setsockopt:
-		setsockopt_pre_handle(pinfp);
+		setsockopt_pre_handle(pinfp, &info);
 		break;
 	case SYS_close:
-		close_pre_handle(pinfp);
+		close_pre_handle(pinfp, &info);
 		break;
 	case SYS_clone:
-		clone_pre_handle(pinfp);
+		clone_pre_handle(pinfp, &info);
 		if (!(pinfp->clone_flags & CLONE_UNTRACED))
 			start_child_creation(pinfp);
 		break;
 #ifdef SYS_clone3
 	case SYS_clone3: {
-		long addr = get_syscall_arg(pinfp->pid, 0);
+		unsigned long addr = info.args[0];
 		uint64_t flags;
 
 		pinfp->clone_flags = 0;
@@ -1410,36 +1416,36 @@ int trace_syscall_entering(struct proc_info *pinfp)
 		break;
 #endif
 	case SYS_unshare:
-		pinfp->fd_args[0] = get_syscall_arg(pinfp->pid, 0);
+		pinfp->fd_args[0] = (unsigned int)info.args[0];
 		break;
 	case SYS_ioctl:
-		pinfp->fd_args[1] = get_syscall_arg(pinfp->pid, 1);
+		pinfp->fd_args[1] = (unsigned int)info.args[1];
 		if (pinfp->fd_args[1] == FIOCLEX || pinfp->fd_args[1] == FIONCLEX)
-			pinfp->fd_args[0] = get_syscall_arg(pinfp->pid, 0);
+			pinfp->fd_args[0] = (unsigned int)info.args[0];
 		break;
 #ifdef SYS_close_range
 	case SYS_close_range:
 		for (int i = 0; i < 3; i++)
-			pinfp->fd_args[i] = get_syscall_arg(pinfp->pid, i);
+			pinfp->fd_args[i] = (unsigned int)info.args[i];
 		break;
 #endif
 	case SYS_dup:
-		dup_pre_handle(pinfp);
+		dup_pre_handle(pinfp, &info);
 		break;
 #ifdef SYS_dup2
 	case SYS_dup2:
-		dup2_pre_handle(pinfp);
+		dup2_pre_handle(pinfp, &info);
 		break;
 #endif
 	case SYS_dup3:
-		dup2_pre_handle(pinfp);
+		dup2_pre_handle(pinfp, &info);
 		break;
 	case SYS_fcntl:
-		fcntl_pre_handle(pinfp);
+		fcntl_pre_handle(pinfp, &info);
 		break;
 #ifdef SYS_fcntl64
 	case SYS_fcntl64:
-		fcntl_pre_handle(pinfp);
+		fcntl_pre_handle(pinfp, &info);
 		break;
 #endif
 	}
@@ -1502,7 +1508,7 @@ static void handle_exec(struct proc_info *pinfp)
 int trace_syscall_exiting(struct proc_info *pinfp)
 {
 	int ret = 0;
-	int child_ret;
+	long child_ret;
 
 	if (pinfp->csn == SYS_exit || pinfp->csn == SYS_exit_group) {
 		ret = -1;
@@ -1519,7 +1525,7 @@ int trace_syscall_exiting(struct proc_info *pinfp)
 			perror("ptrace");
 			exit(errno);
 		}
-		socket_exiting_handle(pinfp, child_ret);
+		socket_exiting_handle(pinfp, (int)child_ret);
 		break;
 	case SYS_connect:
 	case SYS_sendto:
@@ -1572,7 +1578,7 @@ int trace_syscall_exiting(struct proc_info *pinfp)
 		    ) && pinfp->fd_args[1] == F_SETFD)
 			set_socket_cloexec(pinfp, pinfp->fd_args[0],
 					   pinfp->fd_args[2] & FD_CLOEXEC);
-		dup_exiting_handle(pinfp, child_ret);
+		dup_exiting_handle(pinfp, (int)child_ret);
 		break;
 	case SYS_unshare:
 		if ((pinfp->fd_args[0] & CLONE_FILES) && get_retval(pinfp->pid) == 0)

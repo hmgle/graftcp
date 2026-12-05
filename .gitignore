@@ -5,6 +5,7 @@
 /local/graftcp
 /cidr-trie_test
 /socket-table_test
+/ptrace-ops_test
 /reaped-child_test
 /compile_commands.json
 /build/
