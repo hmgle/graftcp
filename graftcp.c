@@ -66,8 +66,9 @@ uint16_t LOCAL_PROXY_PORT;
 uint16_t DNS_PROXY_PORT;
 uint16_t UDP_PROXY_PORT;
 
-cidr_trie_t *BLACKLIST_IP     = NULL;
-cidr_trie_t *WHITELIST_IP = NULL;
+static bool IGNORE_LOCAL = true;
+static cidr_trie_t *BLACKLIST_IP = NULL;
+static cidr_trie_t *WHITELIST_IP = NULL;
 
 
 static uid_t run_uid;
@@ -251,7 +252,7 @@ static void build_dns_sockaddr6(struct sockaddr_in6 *sa6, uint16_t port)
 }
 
 static bool ip4_is_ignore(uint32_t ip);
-static bool ip6_is_ignore(uint8_t *ip);
+static bool ip6_is_ignore(const uint8_t *ip);
 
 /* dest_endpoint normalizes a tracee's destination sockaddr. */
 struct dest_endpoint {
@@ -350,7 +351,7 @@ static bool write_loopback_token(pid_t pid, long addr,
 	return putdata(pid, addr, &proxy_sa6, sizeof(proxy_sa6)) == 0;
 }
 
-static void load_ip_file(char *path, cidr_trie_t **trie)
+static void load_ip_file(const char *path, cidr_trie_t **trie)
 {
 	FILE *f;
 	char *line = NULL;
@@ -363,6 +364,13 @@ static void load_ip_file(char *path, cidr_trie_t **trie)
 		perror("fopen");
 		exit(1);
 	}
+	if (*trie == NULL) {
+		*trie = cidr_trie_new();
+		if (*trie == NULL) {
+			perror("calloc");
+			exit(1);
+		}
+	}
 	while ((read = getline(&line, &len, f)) != -1) {
 		line_no++;
 		while (read > 0 && isspace((unsigned char)line[read - 1]))
@@ -371,13 +379,6 @@ static void load_ip_file(char *path, cidr_trie_t **trie)
 		/* skip empty lines; let the parser validate the rest */
 		if (read == 0)
 			continue;
-		if (*trie == NULL) {
-			*trie = cidr_trie_new();
-			if (*trie == NULL) {
-				perror("calloc");
-				exit(1);
-			}
-		}
 		if (cidr_trie_insert_str(*trie, line, 1) < 0)
 			fprintf(stderr, "%s:%u: invalid CIDR entry: %s\n",
 				path, line_no, line);
@@ -388,32 +389,33 @@ static void load_ip_file(char *path, cidr_trie_t **trie)
 
 static bool ip4_is_ignore(uint32_t ip)
 {
-	if (BLACKLIST_IP) {
-		if (cidr4_trie_lookup(BLACKLIST_IP, ntohl(ip)))
-			return true;
-	}
-	if (WHITELIST_IP) {
-		if (!cidr4_trie_lookup(WHITELIST_IP, ntohl(ip)))
-			return true;
-	}
+	uint32_t host_ip = ntohl(ip);
+
+	if (IGNORE_LOCAL &&
+	    ((host_ip & 0xff000000U) == 0x7f000000U || host_ip == 0))
+		return true;
+	if (BLACKLIST_IP && cidr4_trie_lookup(BLACKLIST_IP, host_ip))
+		return true;
+	if (WHITELIST_IP && !cidr4_trie_lookup(WHITELIST_IP, host_ip))
+		return true;
 	return false;
 }
 
-static bool ip6_is_ignore(uint8_t *ip)
+static bool ip6_is_ignore(const uint8_t *ip)
 {
-	if (IN6_IS_ADDR_V4MAPPED((struct in6_addr *)ip)) {
+	const struct in6_addr *addr = (const struct in6_addr *)ip;
+
+	if (IN6_IS_ADDR_V4MAPPED(addr)) {
 		uint32_t v4;
 		memcpy(&v4, ip + 12, sizeof(v4));
 		return ip4_is_ignore(v4);
 	}
-	if (BLACKLIST_IP) {
-		if (cidr6_trie_lookup(BLACKLIST_IP, ip))
-			return true;
-	}
-	if (WHITELIST_IP) {
-		if (!cidr6_trie_lookup(WHITELIST_IP, ip))
-			return true;
-	}
+	if (IGNORE_LOCAL && IN6_IS_ADDR_LOOPBACK(addr))
+		return true;
+	if (BLACKLIST_IP && cidr6_trie_lookup(BLACKLIST_IP, ip))
+		return true;
+	if (WHITELIST_IP && !cidr6_trie_lookup(WHITELIST_IP, ip))
+		return true;
 	return false;
 }
 
@@ -1875,24 +1877,15 @@ int client_prepare(int argc, char **argv)
 		exit(1);
 	}
 
+	cidr_trie_free(BLACKLIST_IP);
+	BLACKLIST_IP = NULL;
+	cidr_trie_free(WHITELIST_IP);
+	WHITELIST_IP = NULL;
+	IGNORE_LOCAL = ignore_local;
 	if (blackip_file_path)
 		load_ip_file(blackip_file_path, &BLACKLIST_IP);
 	if (whiteip_file_path)
 		load_ip_file(whiteip_file_path, &WHITELIST_IP);
-	if (ignore_local) {
-		if (BLACKLIST_IP == NULL)
-			BLACKLIST_IP = cidr_trie_new();
-		if (BLACKLIST_IP == NULL) {
-			perror("calloc");
-			exit(1);
-		}
-		if (cidr_trie_insert_str(BLACKLIST_IP, "127.0.0.0/8", 1) < 0 ||
-		    cidr_trie_insert_str(BLACKLIST_IP, "0.0.0.0/32", 1) < 0 ||
-		    cidr_trie_insert_str(BLACKLIST_IP, "::1", 1) < 0) {
-			fprintf(stderr, "failed to initialize local address blacklist\n");
-			exit(1);
-		}
-	}
 	LOCAL_PROXY_PORT = local_proxy_port;
 	DNS_PROXY_PORT = dns_proxy_port;
 	UDP_PROXY_PORT = udp_proxy_port;

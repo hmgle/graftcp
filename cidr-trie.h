@@ -1,6 +1,6 @@
 /*
  * graftcp
- * Copyright (C) 2023 Hmgle <dustgle@gmail.com>
+ * Copyright (C) 2023, 2026 Hmgle <dustgle@gmail.com>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -25,13 +25,14 @@
 typedef struct trie_node_s trie_node_t;
 
 struct trie_node_s {
-	trie_node_t *left;
-	trie_node_t *right;
+	uint32_t child[2];
 	int value;
 };
 
 typedef struct {
-	trie_node_t *root;
+	trie_node_t *nodes;
+	uint32_t count;
+	uint32_t cap;
 } trie_t;
 
 struct cidr_s {
@@ -44,22 +45,24 @@ struct cidr6_s {
 	struct in6_addr mask;
 };
 
-trie_t *trie_new();
-int trie32_insert(trie_t *trie, struct cidr_s *cidr, int value);
+trie_t *trie_new(void);
+void trie_free(trie_t *trie);
+int trie32_insert(trie_t *trie, const struct cidr_s *cidr, int value);
 int trie32_insert_str(trie_t *trie, const char *ipstr, int value);
-int trie32_lookup(trie_t *trie, uint32_t ip);
-int trie128_insert(trie_t *trie, struct cidr6_s *cidr6, int value);
+int trie32_lookup(const trie_t *trie, uint32_t ip);
+int trie128_insert(trie_t *trie, const struct cidr6_s *cidr6, int value);
 int trie128_insert_str(trie_t *trie, const char *ipstr, int value);
-int trie128_lookup(trie_t *trie, uint8_t *ip);
+int trie128_lookup(const trie_t *trie, const uint8_t *ip);
 
 typedef struct {
 	trie_t *cidr4_trie;
 	trie_t *cidr6_trie;
 } cidr_trie_t;
 
-cidr_trie_t *cidr_trie_new();
+cidr_trie_t *cidr_trie_new(void);
+void cidr_trie_free(cidr_trie_t *cidr_trie);
 int cidr_trie_insert_str(cidr_trie_t *cidr_trie, const char *ipstr, int value);
-int cidr4_trie_lookup(cidr_trie_t *cidr_trie, uint32_t ip);
-int cidr6_trie_lookup(cidr_trie_t *cidr_trie, uint8_t *ip);
+int cidr4_trie_lookup(const cidr_trie_t *cidr_trie, uint32_t ip);
+int cidr6_trie_lookup(const cidr_trie_t *cidr_trie, const uint8_t *ip);
 
 #endif
