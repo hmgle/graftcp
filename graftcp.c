@@ -29,6 +29,7 @@
 #define ENABLE_SECCOMP_BPF
 #endif
 #ifdef ENABLE_SECCOMP_BPF
+#include <linux/audit.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
 #endif /* ifdef ENABLE_SECCOMP_BPF */
@@ -420,260 +421,336 @@ static bool ip6_is_ignore(const uint8_t *ip)
 }
 
 #ifdef ENABLE_SECCOMP_BPF
-#ifndef ARRAY_SIZE
-#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#if defined(__x86_64__) && !defined(__ILP32__)
+#define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_X86_64
+#elif defined(__i386__)
+#define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_I386
+#elif defined(__aarch64__) || defined(__arm64__)
+#define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__arm__)
+#define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_ARM
 #endif
+
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 #define SECCOMP_ARG_LO32_OFFSET(arg)					\
 	(offsetof(struct seccomp_data, args[arg]) + sizeof(uint32_t))
 #else
 #define SECCOMP_ARG_LO32_OFFSET(arg)					\
-		offsetof(struct seccomp_data, args[arg])
+	offsetof(struct seccomp_data, args[arg])
 #endif
-#define SECCOMP_SOCKET_ARG_FILTER_LEN 7
-#ifdef SYS_dup2
-#define SECCOMP_TRACE_DUP2(base)					\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_dup2,			\
-		 SECCOMP_JUMP_OFFSET(base##_DUP2, base##_RET_TRACE), 0),
-#else
-#define SECCOMP_TRACE_DUP2(base)
-#endif
-#ifdef SYS_fcntl64
-#define SECCOMP_TRACE_FCNTL64(base)					\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fcntl64,		\
-		 SECCOMP_JUMP_OFFSET(base##_FCNTL64, base##_RET_TRACE), 0),
-#else
-#define SECCOMP_TRACE_FCNTL64(base)
-#endif
-#ifdef SYS_clone3
-#define SECCOMP_TRACE_CLONE3(base) \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, \
-		 SECCOMP_JUMP_OFFSET(base##_CLONE3, base##_RET_TRACE), 0),
-#else
-#define SECCOMP_TRACE_CLONE3(base)
-#endif
-#ifdef SYS_fork
-#define SECCOMP_TRACE_FORK(base) \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fork, \
-		 SECCOMP_JUMP_OFFSET(base##_FORK, base##_RET_TRACE), 0),
-#else
-#define SECCOMP_TRACE_FORK(base)
-#endif
-#ifdef SYS_vfork
-#define SECCOMP_TRACE_VFORK(base) \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_vfork, \
-		 SECCOMP_JUMP_OFFSET(base##_VFORK, base##_RET_TRACE), 0),
-#else
-#define SECCOMP_TRACE_VFORK(base)
-#endif
-#ifdef SYS_close_range
-#define SECCOMP_TRACE_CLOSE_RANGE(base) \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_close_range, \
-		 SECCOMP_JUMP_OFFSET(base##_CLOSE_RANGE, base##_RET_TRACE), 0),
-#else
-#define SECCOMP_TRACE_CLOSE_RANGE(base)
-#endif
-#define SECCOMP_TRACE_FD_TABLE(base) \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, \
-		 SECCOMP_JUMP_OFFSET(base##_CLONE, base##_RET_TRACE), 0), \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_unshare, \
-		 SECCOMP_JUMP_OFFSET(base##_UNSHARE, base##_RET_TRACE), 0), \
-	SECCOMP_TRACE_CLONE3(base) \
-	SECCOMP_TRACE_FORK(base) \
-	SECCOMP_TRACE_VFORK(base) \
-	SECCOMP_TRACE_CLOSE_RANGE(base) \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, \
-		 SECCOMP_JUMP_OFFSET(base##_IOCTL, base##_IOCTL_ARGS), 0),
-#define SECCOMP_TRACE_DUP_SYSCALLS(base)				\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_dup,			\
-		 SECCOMP_JUMP_OFFSET(base##_DUP, base##_RET_TRACE), 0),	\
-	SECCOMP_TRACE_DUP2(base)					\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_dup3,			\
-		 SECCOMP_JUMP_OFFSET(base##_DUP3, base##_RET_TRACE), 0), \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fcntl,			\
-		 SECCOMP_JUMP_OFFSET(base##_FCNTL, base##_RET_TRACE), 0), \
-	SECCOMP_TRACE_FCNTL64(base)
-#define SECCOMP_JUMP_OFFSET(from, to) ((to) - (from) - 1)
-#define SECCOMP_LAYOUT_CHECK(name, expr)				\
-	enum { name = 1 / !!(expr) }
-#define SECCOMP_IOCTL_ARG_FILTER(base)					\
-	BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SECCOMP_ARG_LO32_OFFSET(1)),	\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FIOCLEX,			\
-		 SECCOMP_JUMP_OFFSET(base##_FIOCLEX, base##_RET_TRACE), 0), \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FIONCLEX,			\
-		 SECCOMP_JUMP_OFFSET(base##_FIONCLEX, base##_RET_TRACE),	\
-		 SECCOMP_JUMP_OFFSET(base##_FIONCLEX, base##_RET_ALLOW))
-/*
- * These checks only need the low 32 bits of seccomp_data.args[]. Keep
- * SECCOMP_SOCKET_ARG_FILTER_LEN in sync with this macro, and keep the macro
- * immediately followed by RET TRACE and then RET ALLOW: its internal jumps
- * target those two return instructions by relative offset.
- */
-#define SECCOMP_SOCKET_ARG_FILTER					\
-	BPF_STMT(BPF_LD | BPF_W | BPF_ABS,				\
-		 SECCOMP_ARG_LO32_OFFSET(0)),				\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0),		\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 0, 5),	\
-	BPF_STMT(BPF_LD | BPF_W | BPF_ABS,				\
-		 SECCOMP_ARG_LO32_OFFSET(1)),				\
-	BPF_STMT(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK),		\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM, 1, 0),	\
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOCK_DGRAM, 0, 1)
-static void install_seccomp()
+
+enum seccomp_label {
+	BPF_LBL_ALLOW = 0,
+	BPF_LBL_TRACE,
+	BPF_LBL_IOCTL,
+	BPF_LBL_FCNTL,
+	BPF_LBL_UNSHARE,
+	BPF_LBL_SETSOCKOPT,
+	BPF_LBL_SOCKET,
+	BPF_LBL_COUNT,
+};
+
+struct seccomp_rule {
+	uint32_t nr;
+	uint8_t target_label;
+};
+
+struct bpf_fixup {
+	uint16_t pc;
+	uint8_t field; /* 0 = jf, 1 = jt, 2 = JA k */
+	uint8_t label;
+};
+
+struct bpf_builder {
+	struct sock_filter insns[128];
+	uint16_t len;
+	int16_t labels[BPF_LBL_COUNT];
+	struct bpf_fixup fixups[128];
+	uint16_t nfixups;
+	bool overflow;
+};
+
+static void bpf_init(struct bpf_builder *b)
 {
-	enum {
-		FILTER_LD_NR,
-		FILTER_CLOSE,
-		FILTER_SOCKET,
-		FILTER_CONNECT,
-		FILTER_CLONE,
-		FILTER_UNSHARE,
+	b->len = 0;
+	b->nfixups = 0;
+	b->overflow = false;
+	for (int i = 0; i < BPF_LBL_COUNT; i++)
+		b->labels[i] = -1;
+}
+
+static uint16_t bpf_emit(struct bpf_builder *b, struct sock_filter insn)
+{
+	if (b->len >= (uint16_t)(sizeof(b->insns) / sizeof(b->insns[0]))) {
+		b->overflow = true;
+		return 0;
+	}
+	b->insns[b->len] = insn;
+	return b->len++;
+}
+
+static void bpf_add_fixup(struct bpf_builder *b, uint16_t pc, uint8_t field,
+			  uint8_t label)
+{
+	if (b->nfixups >= (uint16_t)(sizeof(b->fixups) / sizeof(b->fixups[0]))) {
+		b->overflow = true;
+		return;
+	}
+	b->fixups[b->nfixups].pc = pc;
+	b->fixups[b->nfixups].field = field;
+	b->fixups[b->nfixups].label = label;
+	b->nfixups++;
+}
+
+static void bpf_bind(struct bpf_builder *b, enum seccomp_label label)
+{
+	b->labels[label] = (int16_t)b->len;
+}
+
+static void bpf_jmp_to(struct bpf_builder *b, uint16_t code, uint32_t k,
+		       int jt_label, int jf_label)
+{
+	uint16_t pc = bpf_emit(b, (struct sock_filter)BPF_JUMP(code, k, 0, 0));
+
+	if (jt_label >= 0)
+		bpf_add_fixup(b, pc, 1, (uint8_t)jt_label);
+	if (jf_label >= 0)
+		bpf_add_fixup(b, pc, 0, (uint8_t)jf_label);
+}
+
+static void bpf_ja_to(struct bpf_builder *b, enum seccomp_label label)
+{
+	uint16_t pc = bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_JMP | BPF_JA, 0));
+
+	bpf_add_fixup(b, pc, 2, (uint8_t)label);
+}
+
+static void bpf_emit_bst(struct bpf_builder *b, const struct seccomp_rule *rules,
+			 unsigned int lo, unsigned int hi)
+{
+	unsigned int count = hi - lo;
+
+	if (count == 0) {
+		bpf_ja_to(b, BPF_LBL_ALLOW);
+		return;
+	}
+	if (count == 1) {
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, rules[lo].nr,
+			   rules[lo].target_label, BPF_LBL_ALLOW);
+		return;
+	}
+	if (count == 2) {
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, rules[lo].nr,
+			   rules[lo].target_label, -1);
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, rules[lo + 1].nr,
+			   rules[lo + 1].target_label, BPF_LBL_ALLOW);
+		return;
+	}
+
+	unsigned int mid = lo + count / 2;
+	uint16_t branch_pc = bpf_emit(
+		b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K,
+						rules[mid].nr, 0, 0));
+	bpf_emit_bst(b, rules, lo, mid);
+	unsigned int right_delta = (unsigned int)b->len - (unsigned int)branch_pc - 1;
+	if (right_delta > UINT8_MAX)
+		b->overflow = true;
+	else
+		b->insns[branch_pc].jt = (uint8_t)right_delta;
+
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, rules[mid].nr,
+		   rules[mid].target_label, -1);
+	bpf_emit_bst(b, rules, mid + 1, hi);
+}
+
+static bool bpf_resolve(struct bpf_builder *b)
+{
+	if (b->overflow)
+		return false;
+	for (uint16_t i = 0; i < b->nfixups; i++) {
+		struct bpf_fixup f = b->fixups[i];
+		int target = b->labels[f.label];
+		int delta;
+
+		if (target < 0)
+			return false;
+		delta = target - (int)f.pc - 1;
+		if (delta < 0)
+			return false;
+		if (f.field == 2) {
+			b->insns[f.pc].k = (uint32_t)delta;
+		} else {
+			if (delta > UINT8_MAX)
+				return false;
+			if (f.field == 1)
+				b->insns[f.pc].jt = (uint8_t)delta;
+			else
+				b->insns[f.pc].jf = (uint8_t)delta;
+		}
+	}
+	return true;
+}
+
+static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
+					 bool trace_udp)
+{
+	struct seccomp_rule rules[24];
+	unsigned int nrules = 0;
+	bool trace_dgram = trace_dns || trace_udp;
+
+#define ADD_RULE(syscall_nr, lbl) do {					\
+	rules[nrules].nr = (uint32_t)(syscall_nr);			\
+	rules[nrules].target_label = (uint8_t)(lbl);			\
+	nrules++;							\
+} while (0)
+
+	ADD_RULE(SYS_close, BPF_LBL_TRACE);
+	ADD_RULE(SYS_socket, BPF_LBL_SOCKET);
+	ADD_RULE(SYS_connect, BPF_LBL_TRACE);
+	ADD_RULE(SYS_clone, BPF_LBL_TRACE);
+	ADD_RULE(SYS_unshare, BPF_LBL_UNSHARE);
 #ifdef SYS_clone3
-		FILTER_CLONE3,
+	ADD_RULE(SYS_clone3, BPF_LBL_TRACE);
 #endif
 #ifdef SYS_fork
-		FILTER_FORK,
+	ADD_RULE(SYS_fork, BPF_LBL_TRACE);
 #endif
 #ifdef SYS_vfork
-		FILTER_VFORK,
+	ADD_RULE(SYS_vfork, BPF_LBL_TRACE);
 #endif
 #ifdef SYS_close_range
-		FILTER_CLOSE_RANGE,
+	ADD_RULE(SYS_close_range, BPF_LBL_TRACE);
 #endif
-		FILTER_IOCTL,
-		FILTER_DUP,
-	#ifdef SYS_dup2
-		FILTER_DUP2,
-	#endif
-		FILTER_DUP3,
-		FILTER_FCNTL,
-	#ifdef SYS_fcntl64
-		FILTER_FCNTL64,
-	#endif
-		FILTER_ALLOW_JUMP,
-		FILTER_IOCTL_ARGS,
-		FILTER_FIOCLEX,
-		FILTER_FIONCLEX,
-		FILTER_SOCKET_ARGS,
-		FILTER_RET_TRACE =
-			FILTER_SOCKET_ARGS + SECCOMP_SOCKET_ARG_FILTER_LEN,
-		FILTER_RET_ALLOW,
-	};
-	enum {
-		UDP_FILTER_LD_NR,
-		UDP_FILTER_CLOSE,
-		UDP_FILTER_SOCKET,
-		UDP_FILTER_CONNECT,
-		UDP_FILTER_SENDTO,
-		UDP_FILTER_SENDMSG,
-		UDP_FILTER_SENDMMSG,
-		UDP_FILTER_SETSOCKOPT,
-		UDP_FILTER_CLONE,
-		UDP_FILTER_UNSHARE,
-#ifdef SYS_clone3
-		UDP_FILTER_CLONE3,
+	ADD_RULE(SYS_ioctl, BPF_LBL_IOCTL);
+	ADD_RULE(SYS_dup, BPF_LBL_TRACE);
+#ifdef SYS_dup2
+	ADD_RULE(SYS_dup2, BPF_LBL_TRACE);
 #endif
-#ifdef SYS_fork
-		UDP_FILTER_FORK,
+	ADD_RULE(SYS_dup3, BPF_LBL_TRACE);
+	ADD_RULE(SYS_fcntl, BPF_LBL_FCNTL);
+#ifdef SYS_fcntl64
+	ADD_RULE(SYS_fcntl64, BPF_LBL_FCNTL);
 #endif
-#ifdef SYS_vfork
-		UDP_FILTER_VFORK,
+	if (trace_dgram) {
+		ADD_RULE(SYS_sendto, BPF_LBL_TRACE);
+		ADD_RULE(SYS_sendmsg, BPF_LBL_TRACE);
+		ADD_RULE(SYS_sendmmsg, BPF_LBL_TRACE);
+	}
+	if (trace_udp)
+		ADD_RULE(SYS_setsockopt, BPF_LBL_SETSOCKOPT);
+#undef ADD_RULE
+
+	/* Insertion sort by syscall number (async-signal-safe, zero alloc). */
+	for (unsigned int i = 1; i < nrules; i++) {
+		struct seccomp_rule key = rules[i];
+		unsigned int j = i;
+
+		while (j > 0 && rules[j - 1].nr > key.nr) {
+			rules[j] = rules[j - 1];
+			j--;
+		}
+		rules[j] = key;
+	}
+
+	bpf_init(b);
+#ifdef GRAFTCP_AUDIT_ARCH
+	/* Only intercept native-ABI syscalls so compat syscalls never match
+	 * unrelated native syscall numbers. */
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 offsetof(struct seccomp_data, arch)));
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, GRAFTCP_AUDIT_ARCH,
+		   -1, BPF_LBL_ALLOW);
 #endif
-#ifdef SYS_close_range
-		UDP_FILTER_CLOSE_RANGE,
-#endif
-		UDP_FILTER_IOCTL,
-		UDP_FILTER_DUP,
-	#ifdef SYS_dup2
-		UDP_FILTER_DUP2,
-	#endif
-		UDP_FILTER_DUP3,
-		UDP_FILTER_FCNTL,
-	#ifdef SYS_fcntl64
-		UDP_FILTER_FCNTL64,
-	#endif
-		UDP_FILTER_ALLOW_JUMP,
-		UDP_FILTER_IOCTL_ARGS,
-		UDP_FILTER_FIOCLEX,
-		UDP_FILTER_FIONCLEX,
-		UDP_FILTER_SOCKET_ARGS,
-		UDP_FILTER_RET_TRACE =
-			UDP_FILTER_SOCKET_ARGS + SECCOMP_SOCKET_ARG_FILTER_LEN,
-		UDP_FILTER_RET_ALLOW,
-	};
-	/*
-	 * Trace socket() only for IPv4/IPv6 stream or datagram sockets. The
-	 * syscall handlers still do the stateful checks after ptrace has access
-	 * to registers.
-	 */
-	struct sock_filter filter[] = {
-		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-				(offsetof(struct seccomp_data, nr))),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_close,
-			 SECCOMP_JUMP_OFFSET(FILTER_CLOSE, FILTER_RET_TRACE), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket,
-			 SECCOMP_JUMP_OFFSET(FILTER_SOCKET, FILTER_SOCKET_ARGS), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect,
-			 SECCOMP_JUMP_OFFSET(FILTER_CONNECT, FILTER_RET_TRACE), 0),
-		SECCOMP_TRACE_FD_TABLE(FILTER)
-		SECCOMP_TRACE_DUP_SYSCALLS(FILTER)
-		BPF_STMT(BPF_JMP | BPF_JA,
-			 SECCOMP_JUMP_OFFSET(FILTER_ALLOW_JUMP,
-					     FILTER_RET_ALLOW)),
-		SECCOMP_IOCTL_ARG_FILTER(FILTER),
-		SECCOMP_SOCKET_ARG_FILTER,
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-	};
-	SECCOMP_LAYOUT_CHECK(filter_layout_check,
-			     ARRAY_SIZE(filter) == FILTER_RET_ALLOW + 1);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 offsetof(struct seccomp_data, nr)));
+	bpf_emit_bst(b, rules, 0, nrules);
+
+	/* ioctl(fd, request): only FIOCLEX / FIONCLEX affect cloexec tracking. */
+	bpf_bind(b, BPF_LBL_IOCTL);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 SECCOMP_ARG_LO32_OFFSET(1)));
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, FIOCLEX, BPF_LBL_TRACE, -1);
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, FIONCLEX, BPF_LBL_TRACE,
+		   BPF_LBL_ALLOW);
+
+	/* fcntl(fd, cmd, ...): only F_DUPFD, F_DUPFD_CLOEXEC, F_SETFD matter. */
+	bpf_bind(b, BPF_LBL_FCNTL);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 SECCOMP_ARG_LO32_OFFSET(1)));
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, F_DUPFD, BPF_LBL_TRACE, -1);
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, F_DUPFD_CLOEXEC, BPF_LBL_TRACE, -1);
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, F_SETFD, BPF_LBL_TRACE,
+		   BPF_LBL_ALLOW);
+
+	/* unshare(flags): only CLONE_FILES splits the descriptor table. */
+	bpf_bind(b, BPF_LBL_UNSHARE);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 SECCOMP_ARG_LO32_OFFSET(0)));
+	bpf_jmp_to(b, BPF_JMP | BPF_JSET | BPF_K, CLONE_FILES, BPF_LBL_TRACE,
+		   BPF_LBL_ALLOW);
+
+	/* setsockopt(fd, level, optname, ...): only UDP_CORK in generic UDP mode. */
+	if (trace_udp) {
+		bpf_bind(b, BPF_LBL_SETSOCKOPT);
+		bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+							 SECCOMP_ARG_LO32_OFFSET(1)));
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, -1,
+			   BPF_LBL_ALLOW);
+		bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+							 SECCOMP_ARG_LO32_OFFSET(2)));
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, UDP_CORK, BPF_LBL_TRACE,
+			   BPF_LBL_ALLOW);
+	}
+
+	/* socket(domain, type, protocol): only AF_INET/AF_INET6 and active types. */
+	bpf_bind(b, BPF_LBL_SOCKET);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 SECCOMP_ARG_LO32_OFFSET(0)));
+	bpf_emit(b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+						 AF_INET, 1, 0));
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, -1, BPF_LBL_ALLOW);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 SECCOMP_ARG_LO32_OFFSET(1)));
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K,
+						 SOCK_TYPE_MASK));
+	if (!trace_dgram) {
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM,
+			   BPF_LBL_TRACE, BPF_LBL_ALLOW);
+	} else {
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM,
+			   BPF_LBL_TRACE, -1);
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SOCK_DGRAM, -1,
+			   BPF_LBL_ALLOW);
+		bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+							 SECCOMP_ARG_LO32_OFFSET(2)));
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, 0, BPF_LBL_TRACE, -1);
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP,
+			   BPF_LBL_TRACE, BPF_LBL_ALLOW);
+	}
+
+	bpf_bind(b, BPF_LBL_TRACE);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE));
+	bpf_bind(b, BPF_LBL_ALLOW);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
+	if (!bpf_resolve(b))
+		return 0;
+	return b->len;
+}
+
+static void install_seccomp(void)
+{
+	struct bpf_builder builder;
+	unsigned int len = build_seccomp_filter(&builder, DNS_PROXY_PORT != 0,
+						UDP_PROXY_PORT != 0);
+	if (len == 0) {
+		errno = EINVAL;
+		child_die_errno("build_seccomp_filter");
+	}
 	struct sock_fprog prog = {
-		.len = (unsigned short)ARRAY_SIZE(filter),
-		.filter = filter,
+		.len = (unsigned short)len,
+		.filter = builder.insns,
 	};
-	struct sock_filter udp_filter[] = {
-		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-				(offsetof(struct seccomp_data, nr))),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_close,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_CLOSE,
-					     UDP_FILTER_RET_TRACE), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SOCKET,
-					     UDP_FILTER_SOCKET_ARGS), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_CONNECT,
-					     UDP_FILTER_RET_TRACE), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendto,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDTO,
-					     UDP_FILTER_RET_TRACE), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmsg,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMSG,
-					     UDP_FILTER_RET_TRACE), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sendmmsg,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SENDMMSG,
-					     UDP_FILTER_RET_TRACE), 0),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setsockopt,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_SETSOCKOPT,
-					     UDP_FILTER_RET_TRACE), 0),
-		SECCOMP_TRACE_FD_TABLE(UDP_FILTER)
-		SECCOMP_TRACE_DUP_SYSCALLS(UDP_FILTER)
-		BPF_STMT(BPF_JMP | BPF_JA,
-			 SECCOMP_JUMP_OFFSET(UDP_FILTER_ALLOW_JUMP,
-					     UDP_FILTER_RET_ALLOW)),
-		SECCOMP_IOCTL_ARG_FILTER(UDP_FILTER),
-		SECCOMP_SOCKET_ARG_FILTER,
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-	};
-	SECCOMP_LAYOUT_CHECK(udp_filter_layout_check,
-			     ARRAY_SIZE(udp_filter) ==
-			     UDP_FILTER_RET_ALLOW + 1);
-	struct sock_fprog udp_prog = {
-		.len = (unsigned short)ARRAY_SIZE(udp_filter),
-		.filter = udp_filter,
-	};
-	if (DNS_PROXY_PORT != 0 || UDP_PROXY_PORT != 0)
-		prog = udp_prog;
 	if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0)
 		return;
 	if (errno == EACCES) {

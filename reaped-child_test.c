@@ -194,9 +194,181 @@ static int test_untraced_vfork(void)
 }
 #endif
 
+#ifdef ENABLE_SECCOMP_BPF
+static uint32_t eval_cbpf(const struct sock_filter *insns, unsigned int len,
+			  const struct seccomp_data *data)
+{
+	const unsigned char *pkt = (const unsigned char *)data;
+	uint32_t A = 0;
+
+	for (unsigned int pc = 0; pc < len; ) {
+		const struct sock_filter *f = &insns[pc++];
+
+		switch (f->code) {
+		case BPF_LD | BPF_W | BPF_ABS: {
+			uint32_t v;
+			if (f->k + sizeof(v) > sizeof(*data))
+				return UINT32_MAX;
+			memcpy(&v, pkt + f->k, sizeof(v));
+			A = v;
+			break;
+		}
+		case BPF_ALU | BPF_AND | BPF_K:
+			A &= f->k;
+			break;
+		case BPF_JMP | BPF_JA:
+			pc += f->k;
+			break;
+		case BPF_JMP | BPF_JEQ | BPF_K:
+			pc += (A == f->k) ? f->jt : f->jf;
+			break;
+		case BPF_JMP | BPF_JGE | BPF_K:
+			pc += (A >= f->k) ? f->jt : f->jf;
+			break;
+		case BPF_JMP | BPF_JSET | BPF_K:
+			pc += (A & f->k) ? f->jt : f->jf;
+			break;
+		case BPF_RET | BPF_K:
+			return f->k;
+		default:
+			return UINT32_MAX;
+		}
+	}
+	return UINT32_MAX;
+}
+
+static uint32_t run_filter(const struct bpf_builder *b, uint32_t arch,
+			   uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2)
+{
+	struct seccomp_data d = {0};
+
+	d.arch = arch;
+	d.nr = (int)nr;
+	d.args[0] = a0;
+	d.args[1] = a1;
+	d.args[2] = a2;
+	return eval_cbpf(b->insns, b->len, &d);
+}
+
+static int verify_kernel_accepts_filter(const struct bpf_builder *b)
+{
+	pid_t pid = fork();
+	int status;
+
+	if (pid < 0)
+		return 1;
+	if (pid == 0) {
+		struct sock_fprog prog = {
+			.len = (unsigned short)b->len,
+			.filter = (struct sock_filter *)b->insns,
+		};
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+			_exit(2);
+		if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0)
+			_exit(3);
+		_exit(0);
+	}
+	return waitpid(pid, &status, 0) == pid &&
+	       WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
+}
+
+static int test_seccomp_filter(void)
+{
+	struct bpf_builder tcp, dns, udp;
+	uint32_t native_arch =
+#ifdef GRAFTCP_AUDIT_ARCH
+		GRAFTCP_AUDIT_ARCH;
+#else
+		0;
+#endif
+
+	if (build_seccomp_filter(&tcp, false, false) == 0 ||
+	    build_seccomp_filter(&dns, true, false) == 0 ||
+	    build_seccomp_filter(&udp, false, true) == 0) {
+		fprintf(stderr, "build_seccomp_filter failed\n");
+		return 1;
+	}
+	if (verify_kernel_accepts_filter(&tcp) != 0 ||
+	    verify_kernel_accepts_filter(&dns) != 0 ||
+	    verify_kernel_accepts_filter(&udp) != 0) {
+		fprintf(stderr, "kernel rejected built seccomp filter\n");
+		return 1;
+	}
+
+#define EXPECT(b, nr, a0, a1, a2, want) do { \
+	uint32_t got = run_filter(&(b), native_arch, (uint32_t)(nr), (uint64_t)(a0), (uint64_t)(a1), (uint64_t)(a2)); \
+	if (got != (want)) { \
+		fprintf(stderr, "seccomp mismatch at line %d: got %#x want %#x\n", __LINE__, got, (want)); \
+		return 1; \
+	} \
+} while (0)
+
+#ifdef GRAFTCP_AUDIT_ARCH
+	/* Wrong architecture must be allowed rather than mis-matched. */
+	if (run_filter(&udp, native_arch ^ 1U, SYS_close, 0, 0, 0) != SECCOMP_RET_ALLOW) {
+		fprintf(stderr, "wrong arch was not allowed\n");
+		return 1;
+	}
+#endif
+	/* Hot unrelated syscalls. */
+	EXPECT(tcp, SYS_getpid, 0, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_read, 0, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_write, 0, 0, 0, SECCOMP_RET_ALLOW);
+
+	/* fcntl argument filtering. */
+	EXPECT(tcp, SYS_fcntl, 3, F_GETFL, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_fcntl, 3, F_SETFL, O_NONBLOCK, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_fcntl, 3, F_GETFD, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_fcntl, 3, F_DUPFD, 3, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_fcntl, 3, F_DUPFD_CLOEXEC, 3, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_fcntl, 3, F_SETFD, FD_CLOEXEC, SECCOMP_RET_TRACE);
+
+	/* ioctl & unshare argument filtering. */
+	EXPECT(tcp, SYS_ioctl, 3, 0x5413, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_ioctl, 3, FIOCLEX, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_ioctl, 3, FIONCLEX, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_unshare, CLONE_NEWNS, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_unshare, CLONE_FILES | CLONE_NEWNS, 0, 0, SECCOMP_RET_TRACE);
+
+	/* socket filtering across modes. */
+	EXPECT(tcp, SYS_socket, AF_UNIX, SOCK_STREAM, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_socket, AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_socket, AF_INET, SOCK_DGRAM, 0, SECCOMP_RET_ALLOW);
+	EXPECT(dns, SYS_socket, AF_INET, SOCK_DGRAM, 0, SECCOMP_RET_TRACE);
+	EXPECT(dns, SYS_socket, AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP, SECCOMP_RET_TRACE);
+	EXPECT(udp, SYS_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMP, SECCOMP_RET_ALLOW);
+
+	/* send* and setsockopt filtering across modes. */
+	EXPECT(tcp, SYS_sendto, 3, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(dns, SYS_sendto, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(udp, SYS_sendmmsg, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_ALLOW);
+	EXPECT(dns, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_setsockopt, 3, IPPROTO_TCP, 1, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_TRACE);
+
+	/* Always-traced syscalls. */
+	EXPECT(tcp, SYS_close, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_connect, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_clone, 0, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_dup, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_dup3, 3, 4, 0, SECCOMP_RET_TRACE);
+#undef EXPECT
+	return 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	alarm(10);
+	if (argc == 2 && strcmp(argv[1], "seccomp-filter") == 0) {
+#ifdef ENABLE_SECCOMP_BPF
+		return test_seccomp_filter();
+#else
+		return 0;
+#endif
+	}
 	if (argc == 2 && strcmp(argv[1], "untraced-vfork") == 0) {
 #if defined(SYS_clone3) && defined(CLONE_ARGS_SIZE_VER0)
 		return test_untraced_vfork();
