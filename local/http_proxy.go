@@ -2,29 +2,40 @@ package local
 
 import (
 	"bufio"
+	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/net/proxy"
 )
 
+var httpReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 4096)
+	},
+}
+
 type httpDialer struct {
-	host     string
-	isAuth   bool
-	username string
-	password string
+	host       string
+	isAuth     bool
+	username   string
+	password   string
+	authHeader string
 
 	forward proxy.Dialer
 }
 
 type bufferedConn struct {
 	net.Conn
-	r *bufio.Reader
+	buf []byte
 }
 
 func (c *bufferedConn) CloseWrite() error {
@@ -32,56 +43,166 @@ func (c *bufferedConn) CloseWrite() error {
 }
 
 func (c *bufferedConn) Read(b []byte) (int, error) {
-	if c.r.Buffered() > 0 {
-		return c.r.Read(b)
+	if len(c.buf) > 0 {
+		n := copy(b, c.buf)
+		c.buf = c.buf[n:]
+		if len(c.buf) == 0 {
+			c.buf = nil
+		}
+		return n, nil
 	}
 	return c.Conn.Read(b)
 }
 
+// WriteTo drains any coalesced response bytes and hands off to io.Copy on the
+// underlying connection so Linux TCP-to-TCP transfers still hit splice(2).
+func (c *bufferedConn) WriteTo(w io.Writer) (int64, error) {
+	var written int64
+	if len(c.buf) > 0 {
+		n, err := w.Write(c.buf)
+		c.buf = c.buf[n:]
+		written += int64(n)
+		if err != nil {
+			return written, err
+		}
+		c.buf = nil
+	}
+	n, err := io.Copy(w, c.Conn)
+	return written + n, err
+}
+
+// ReadFrom delegates directly to the underlying connection to preserve splice(2).
+func (c *bufferedConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(c.Conn, r)
+}
+
+func (h *httpDialer) proxyAuthHeader() string {
+	if h.authHeader != "" {
+		return h.authHeader
+	}
+	if !h.isAuth {
+		return ""
+	}
+	return "Proxy-Authorization: Basic " +
+		base64.StdEncoding.EncodeToString([]byte(h.username+":"+h.password)) + "\r\n"
+}
+
 func (h *httpDialer) Dial(network, addr string) (net.Conn, error) {
-	conn, err := (proxyHandshakeTransport{h.forward}).Dial("tcp", h.host)
+	return h.DialContext(context.Background(), network, addr)
+}
+
+func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := (proxyHandshakeTransport{h.forward}).DialContext(ctx, "tcp", h.host)
 	if err != nil {
 		return nil, err
 	}
-	reqURL, err := url.Parse("http://" + addr)
-	if err != nil {
+
+	var stackBuf [256]byte
+	req := stackBuf[:0]
+	req = append(req, "CONNECT "...)
+	req = append(req, addr...)
+	req = append(req, " HTTP/1.1\r\nHost: "...)
+	req = append(req, addr...)
+	req = append(req, "\r\n"...)
+	if auth := h.proxyAuthHeader(); auth != "" {
+		req = append(req, auth...)
+	}
+	req = append(req, "\r\n"...)
+
+	if _, err := conn.Write(req); err != nil {
 		conn.Close()
 		return nil, err
 	}
-	req := &http.Request{
-		Method: "CONNECT",
-		URL:    reqURL,
-		Host:   addr,
-		Header: make(http.Header),
-	}
-	if h.isAuth {
-		req.SetBasicAuth(h.username, h.password)
-	}
-	err = req.Write(conn)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	r := bufio.NewReader(conn)
+
+	r := httpReaderPool.Get().(*bufio.Reader)
+	r.Reset(conn)
 	if err := readConnectResponse(r); err != nil {
+		r.Reset(nil)
+		httpReaderPool.Put(r)
 		conn.Close()
 		return nil, err
 	}
+
+	var buffered []byte
+	if n := r.Buffered(); n > 0 {
+		buffered = make([]byte, n)
+		_, _ = io.ReadFull(r, buffered)
+	}
+	r.Reset(nil)
+	httpReaderPool.Put(r)
+
 	if err := clearProxyDeadline(conn); err != nil {
 		return nil, err
 	}
-	if r.Buffered() == 0 {
+	if len(buffered) == 0 {
 		return conn, nil
 	}
-	return &bufferedConn{Conn: conn, r: r}, nil
+	return &bufferedConn{Conn: conn, buf: buffered}, nil
+}
+
+func readHTTPLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadSlice('\n')
+	if err == nil {
+		return trimCRLF(string(line)), nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if len(line) > 0 && errors.Is(err, io.EOF) {
+			return trimCRLF(string(line)), nil
+		}
+		return "", err
+	}
+	var b strings.Builder
+	b.Write(line)
+	for errors.Is(err, bufio.ErrBufferFull) {
+		line, err = r.ReadSlice('\n')
+		b.Write(line)
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			if !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			break
+		}
+	}
+	return trimCRLF(b.String()), nil
+}
+
+func trimCRLF(s string) string {
+	if n := len(s); n > 0 && s[n-1] == '\n' {
+		s = s[:n-1]
+		if n > 1 && s[n-2] == '\r' {
+			s = s[:n-2]
+		}
+	}
+	return s
+}
+
+func skipHTTPHeaders(r *bufio.Reader) error {
+	for {
+		line, err := r.ReadSlice('\n')
+		if err != nil {
+			if errors.Is(err, bufio.ErrBufferFull) {
+				for errors.Is(err, bufio.ErrBufferFull) {
+					_, err = r.ReadSlice('\n')
+				}
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			return err
+		}
+		if len(line) == 1 && line[0] == '\n' ||
+			len(line) == 2 && line[0] == '\r' && line[1] == '\n' {
+			return nil
+		}
+	}
 }
 
 // RFC 9110 section 9.3.6: the tunnel starts at the end of the 2xx headers,
 // even if the proxy sent Content-Length or Transfer-Encoding.
 func readConnectResponse(r *bufio.Reader) error {
-	headers := textproto.NewReader(r)
 	for {
-		line, err := headers.ReadLine()
+		line, err := readHTTPLine(r)
 		if err != nil {
 			return err
 		}
@@ -92,7 +213,7 @@ func readConnectResponse(r *bufio.Reader) error {
 		if _, _, ok := http.ParseHTTPVersion(version); !ok || len(code) != 3 || err != nil || n < 100 {
 			return fmt.Errorf("malformed HTTP proxy status line: %q", line)
 		}
-		if _, err := headers.ReadMIMEHeader(); err != nil {
+		if err := skipHTTPHeaders(r); err != nil {
 			return err
 		}
 		// A 101 switches protocols, which this CONNECT request did not request.
@@ -115,11 +236,11 @@ func newHTTPProxy(u *url.URL, forward proxy.Dialer) (proxy.Dialer, error) {
 		httpProxy.isAuth = true
 		httpProxy.username = u.User.Username()
 		httpProxy.password, _ = u.User.Password()
+		httpProxy.authHeader = httpProxy.proxyAuthHeader()
 	}
 	return httpProxy, nil
 }
 
 func init() {
 	proxy.RegisterDialerType("http", newHTTPProxy)
-	proxy.RegisterDialerType("https", newHTTPProxy)
 }
