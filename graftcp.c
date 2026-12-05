@@ -55,10 +55,14 @@
 
 extern char **environ;
 
+#define UDP_RESERVE_TOKEN_MASK 0xffffffffULL
+#define UDP_RESERVE_NO_FINISH  (1ULL << 32)
+#define UDP_RESERVE_PINNED     (1ULL << 33)
+
 extern uint32_t mgraftcp_register_connect(int family, const void *addr,
 					  uint16_t port);
-extern uint32_t mgraftcp_reserve_udp(int family, const void *addr,
-				     uint16_t port);
+extern uint64_t mgraftcp_reserve_udp(int family, const void *addr,
+				     uint16_t port, int may_retain);
 extern void mgraftcp_forget_connect(uint32_t token);
 extern void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten);
 extern void mgraftcp_start_udp_use(uint32_t token);
@@ -816,6 +820,68 @@ static void save_pending_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	memcpy(pinfp->pending.sockaddr.data, sockaddr, len);
 }
 
+/* Direct-mapped cache of permanently pinned UDP routes (valid until tracer exit). */
+#define PINNED_UDP_CACHE_SIZE 64U
+struct pinned_udp_entry {
+	uint32_t token;
+	sa_family_t family;
+	uint16_t port;
+	uint8_t ip[16];
+};
+static struct pinned_udp_entry pinned_udp_cache[PINNED_UDP_CACHE_SIZE];
+
+static unsigned int pinned_udp_slot(sa_family_t family, const void *ip,
+				    uint16_t port)
+{
+	uint32_t h = (uint32_t)family ^ ((uint32_t)port << 16);
+	const uint32_t *w = (const uint32_t *)ip;
+
+	h ^= w[0];
+	if (family == AF_INET6)
+		h ^= w[1] ^ w[2] ^ w[3];
+	h ^= h >> 16;
+	h *= 0x85ebca6bU;
+	h ^= h >> 13;
+	return h & (PINNED_UDP_CACHE_SIZE - 1U);
+}
+
+static uint32_t lookup_pinned_udp_cache(const struct dest_endpoint *dest)
+{
+	const void *ip = dest_raw_ip(dest);
+	size_t iplen = dest->family == AF_INET ? 4 : 16;
+	struct pinned_udp_entry *e =
+		&pinned_udp_cache[pinned_udp_slot(dest->family, ip, dest->port)];
+
+	if (e->token != 0 && e->family == dest->family &&
+	    e->port == dest->port && memcmp(e->ip, ip, iplen) == 0)
+		return e->token;
+	return 0;
+}
+
+static void store_pinned_udp_cache(const struct dest_endpoint *dest,
+				   uint32_t token)
+{
+	const void *ip = dest_raw_ip(dest);
+	size_t iplen = dest->family == AF_INET ? 4 : 16;
+	struct pinned_udp_entry *e =
+		&pinned_udp_cache[pinned_udp_slot(dest->family, ip, dest->port)];
+
+	e->family = dest->family;
+	e->port = dest->port;
+	memset(e->ip, 0, sizeof(e->ip));
+	memcpy(e->ip, ip, iplen);
+	e->token = token;
+}
+
+static bool dest_endpoint_equal(const struct dest_endpoint *a,
+				const struct dest_endpoint *b)
+{
+	if (a->family != b->family || a->port != b->port)
+		return false;
+	return memcmp(dest_raw_ip(a), dest_raw_ip(b),
+		      a->family == AF_INET ? 4 : 16) == 0;
+}
+
 /* Rewrites a UDP destination sockaddr. Returns true and populates saved_out
  * when the caller must restore the original sockaddr and/or settle a retained
  * UDP route token on syscall exit. DNS rewrites are intentionally left in place.
@@ -825,7 +891,9 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 				 struct saved_sockaddr *saved_out)
 {
 	struct dest_endpoint dest;
+	uint64_t reserved;
 	uint32_t loopback_token;
+	bool no_finish;
 	bool rewritten;
 
 	if (pinfp == NULL || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0) ||
@@ -858,13 +926,22 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	if (UDP_PROXY_PORT == 0 || dest_is_in_ignore_list(&dest))
 		return false;
 
-	loopback_token = mgraftcp_reserve_udp(dest.family, dest_raw_ip(&dest),
-					      dest.port);
-	if (loopback_token == 0) {
-		char ipbuf[INET6_ADDRSTRLEN];
-		fprintf(stderr, "graftcp reserve UDP failed for %s:%d\n",
-			format_dest_ip(&dest, ipbuf), dest.port);
-		return false;
+	loopback_token = lookup_pinned_udp_cache(&dest);
+	if (loopback_token != 0) {
+		no_finish = true;
+	} else {
+		reserved = mgraftcp_reserve_udp(dest.family, dest_raw_ip(&dest),
+						dest.port, may_retain_dest);
+		loopback_token = (uint32_t)(reserved & UDP_RESERVE_TOKEN_MASK);
+		if (loopback_token == 0) {
+			char ipbuf[INET6_ADDRSTRLEN];
+			fprintf(stderr, "graftcp reserve UDP failed for %s:%d\n",
+				format_dest_ip(&dest, ipbuf), dest.port);
+			return false;
+		}
+		if (reserved & UDP_RESERVE_PINNED)
+			store_pinned_udp_cache(&dest, loopback_token);
+		no_finish = (reserved & UDP_RESERVE_NO_FINISH) != 0;
 	}
 	rewritten = write_loopback_token(pinfp->pid, addr, &dest,
 					 loopback_token, UDP_PROXY_PORT);
@@ -872,11 +949,14 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 		char ipbuf[INET6_ADDRSTRLEN];
 		fprintf(stderr, "graftcp rewrite UDP failed for %s:%d\n",
 			format_dest_ip(&dest, ipbuf), dest.port);
-		mgraftcp_finish_udp_rewrite(loopback_token, false);
+		if (!no_finish)
+			mgraftcp_finish_udp_rewrite(loopback_token, false);
 		return false;
 	}
 
-	if (may_retain_dest) {
+	if (no_finish) {
+		saved_out->token = 0;
+	} else if (may_retain_dest) {
 		mgraftcp_start_udp_use(loopback_token);
 		saved_out->token = loopback_token;
 	} else {
@@ -1074,6 +1154,218 @@ static void append_batch_restore(struct proc_info *pinfp,
 	pinfp->batch_restore[pinfp->batch_restore_count++] = *saved;
 }
 
+static bool parse_dest_endpoint_buf(struct dest_endpoint *out, size_t read_len)
+{
+	out->family = out->sa.v4.sin_family;
+	switch (out->family) {
+	case AF_INET:
+		out->len = sizeof(out->sa.v4);
+		out->port = ntohs(out->sa.v4.sin_port);
+		return true;
+	case AF_INET6:
+		if (read_len < sizeof(out->sa.v6))
+			return false;
+		out->len = sizeof(out->sa.v6);
+		out->port = ntohs(out->sa.v6.sin6_port);
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Batch-rewrite a non-overlapping chunk of sendmmsg destinations in 2 syscalls
+ * (1 process_vm_readv + 1 process_vm_writev). Returns false to fall back to
+ * sequential handling if buffers overlap or any batch VM operation fails. */
+static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
+				       const struct mmsghdr *msgs,
+				       unsigned int n,
+				       unsigned int base_index,
+				       unsigned int total_count,
+				       bool may_retain)
+{
+	unsigned long addrs[64];
+	size_t read_lens[64];
+	unsigned int msg_indices[64];
+	struct iovec read_local[64], read_remote[64];
+	struct dest_endpoint dests[64];
+	size_t read_total = 0;
+	unsigned int ncand = 0;
+
+	if (n <= 1 || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0))
+		return false;
+
+	for (unsigned int k = 0; k < n; k++) {
+		unsigned long a = (unsigned long)msgs[k].msg_hdr.msg_name;
+		long alen = (long)msgs[k].msg_hdr.msg_namelen;
+		size_t rlen;
+
+		if (a == 0 || alen < (long)sizeof(struct sockaddr_in))
+			continue;
+		rlen = alen >= (long)sizeof(struct sockaddr_in6) ?
+		       sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+		if (a > ULONG_MAX - rlen)
+			return false;
+		/* Bail to sequential path on any shared/overlapping buffer. */
+		for (unsigned int p = 0; p < ncand; p++) {
+			if (a < addrs[p] + read_lens[p] &&
+			    addrs[p] < a + rlen)
+				return false;
+		}
+		addrs[ncand] = a;
+		read_lens[ncand] = rlen;
+		msg_indices[ncand] = base_index + k;
+		read_local[ncand].iov_base = &dests[ncand].sa;
+		read_local[ncand].iov_len = rlen;
+		read_remote[ncand].iov_base = (void *)a;
+		read_remote[ncand].iov_len = rlen;
+		read_total += rlen;
+		ncand++;
+	}
+	if (ncand <= 1)
+		return false;
+	if (getdata_iov(pinfp->pid, read_local, read_remote, ncand, read_total) < 0)
+		return false;
+
+	union {
+		struct sockaddr_in v4;
+		struct sockaddr_in6 v6;
+	} rewritten_sa[64];
+	struct iovec write_local[64], write_remote[64];
+	struct saved_sockaddr pending_saved[64];
+	uint32_t finish_tokens[64];
+	bool finish_retained[64];
+	bool is_dns[64];
+	unsigned int nwrite = 0;
+	size_t write_total = 0;
+
+	bool have_last = false;
+	struct dest_endpoint last_dest;
+	uint32_t last_token = 0;
+	bool last_no_finish = false;
+
+	for (unsigned int c = 0; c < ncand; c++) {
+		struct dest_endpoint *dest = &dests[c];
+
+		if (!parse_dest_endpoint_buf(dest, read_lens[c]))
+			continue;
+		if (dest_is_internal_proxy(dest, false))
+			continue;
+
+		if (DNS_PROXY_PORT != 0 && dest->port == 53) {
+			if (dest->family == AF_INET)
+				build_loopback_sockaddr4(&rewritten_sa[nwrite].v4,
+							 0x7f000001, DNS_PROXY_PORT);
+			else
+				build_dns_sockaddr6(&rewritten_sa[nwrite].v6,
+						    DNS_PROXY_PORT);
+			write_local[nwrite].iov_base = &rewritten_sa[nwrite];
+			write_local[nwrite].iov_len = (size_t)dest->len;
+			write_remote[nwrite].iov_base = (void *)addrs[c];
+			write_remote[nwrite].iov_len = (size_t)dest->len;
+			write_total += (size_t)dest->len;
+			is_dns[nwrite] = true;
+			finish_tokens[nwrite] = 0;
+			finish_retained[nwrite] = false;
+			nwrite++;
+			continue;
+		}
+		if (UDP_PROXY_PORT == 0 || dest_is_in_ignore_list(dest))
+			continue;
+
+		uint32_t token = 0;
+		bool no_finish = false;
+
+		if (!may_retain && have_last && last_no_finish &&
+		    dest_endpoint_equal(dest, &last_dest)) {
+			token = last_token;
+			no_finish = true;
+		} else if ((token = lookup_pinned_udp_cache(dest)) != 0) {
+			no_finish = true;
+		} else {
+			uint64_t reserved = mgraftcp_reserve_udp(
+				dest->family, dest_raw_ip(dest), dest->port,
+				may_retain);
+			token = (uint32_t)(reserved & UDP_RESERVE_TOKEN_MASK);
+			if (token == 0)
+				continue;
+			if (reserved & UDP_RESERVE_PINNED)
+				store_pinned_udp_cache(dest, token);
+			no_finish = (reserved & UDP_RESERVE_NO_FINISH) != 0;
+			if (!may_retain && no_finish) {
+				last_dest = *dest;
+				last_token = token;
+				last_no_finish = true;
+				have_last = true;
+			}
+		}
+
+		if (dest->family == AF_INET)
+			build_loopback_sockaddr4(&rewritten_sa[nwrite].v4, token,
+						 UDP_PROXY_PORT);
+		else
+			build_loopback_sockaddr6(&rewritten_sa[nwrite].v6, token,
+						 UDP_PROXY_PORT);
+		write_local[nwrite].iov_base = &rewritten_sa[nwrite];
+		write_local[nwrite].iov_len = (size_t)dest->len;
+		write_remote[nwrite].iov_base = (void *)addrs[c];
+		write_remote[nwrite].iov_len = (size_t)dest->len;
+		write_total += (size_t)dest->len;
+		is_dns[nwrite] = false;
+		finish_tokens[nwrite] = no_finish ? 0 : token;
+		finish_retained[nwrite] = !no_finish && may_retain;
+		pending_saved[nwrite].addr = addrs[c];
+		pending_saved[nwrite].len = (size_t)dest->len;
+		memcpy(pending_saved[nwrite].data, &dest->sa, (size_t)dest->len);
+		pending_saved[nwrite].token = finish_retained[nwrite] ? token : 0;
+		pending_saved[nwrite].index = msg_indices[c];
+		nwrite++;
+	}
+
+	if (nwrite == 0)
+		return true;
+
+	if (putdata_iov(pinfp->pid, write_local, write_remote, nwrite, write_total) == 0) {
+		for (unsigned int w = 0; w < nwrite; w++) {
+			if (finish_tokens[w] != 0) {
+				if (finish_retained[w])
+					mgraftcp_start_udp_use(finish_tokens[w]);
+				else
+					mgraftcp_finish_udp_rewrite(finish_tokens[w], true);
+			}
+			if (!is_dns[w])
+				append_batch_restore(pinfp, &pending_saved[w], total_count);
+		}
+		return true;
+	}
+
+	/* Fallback per-entry putdata handles .rodata (FOLL_FORCE) or partial
+	 * write errors cleanly without re-reading already-rewritten buffers. */
+	for (unsigned int w = 0; w < nwrite; w++) {
+		bool ok = putdata(pinfp->pid,
+				  (unsigned long)write_remote[w].iov_base,
+				  write_local[w].iov_base,
+				  write_local[w].iov_len) == 0;
+		if (!ok) {
+			if (is_dns[w])
+				fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
+			else
+				fprintf(stderr, "graftcp rewrite UDP failed\n");
+			if (finish_tokens[w] != 0)
+				mgraftcp_finish_udp_rewrite(finish_tokens[w], false);
+			continue;
+		}
+		if (finish_tokens[w] != 0) {
+			if (finish_retained[w])
+				mgraftcp_start_udp_use(finish_tokens[w]);
+			else
+				mgraftcp_finish_udp_rewrite(finish_tokens[w], true);
+		}
+		if (!is_dns[w])
+			append_batch_restore(pinfp, &pending_saved[w], total_count);
+	}
+	return true;
+}
+
 static void sendmmsg_pre_handle(struct proc_info *pinfp,
 				const struct syscall_entry_info *info)
 {
@@ -1121,18 +1413,25 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 		}
 
 		if (got >= 0) {
-			for (unsigned int k = 0; k < bulk_have; k++, i++, addr += sizeof(struct mmsghdr)) {
-				struct saved_sockaddr saved;
+			if (try_batch_rewrite_sendmmsg(pinfp, chunk_msgs, bulk_have,
+						       i, count, may_retain)) {
+				i += bulk_have;
+				addr += (unsigned long)bulk_have * sizeof(struct mmsghdr);
+			} else {
+				for (unsigned int k = 0; k < bulk_have;
+				     k++, i++, addr += sizeof(struct mmsghdr)) {
+					struct saved_sockaddr saved;
 
-				if (chunk_msgs[k].msg_hdr.msg_name == NULL)
-					continue;
-				if (!rewrite_udp_sockaddr(pinfp,
-							  (unsigned long)chunk_msgs[k].msg_hdr.msg_name,
-							  (long)chunk_msgs[k].msg_hdr.msg_namelen,
-							  may_retain, &saved))
-					continue;
-				saved.index = i;
-				append_batch_restore(pinfp, &saved, count);
+					if (chunk_msgs[k].msg_hdr.msg_name == NULL)
+						continue;
+					if (!rewrite_udp_sockaddr(pinfp,
+								  (unsigned long)chunk_msgs[k].msg_hdr.msg_name,
+								  (long)chunk_msgs[k].msg_hdr.msg_namelen,
+								  may_retain, &saved))
+						continue;
+					saved.index = i;
+					append_batch_restore(pinfp, &saved, count);
+				}
 			}
 			if (hit_fault) {
 				/* One trailing entry may still have its msg_name/msg_namelen mapped. */
@@ -2095,6 +2394,7 @@ static void reset_tracer_state(void)
 	BLACKLIST_IP = NULL;
 	cidr_trie_free(WHITELIST_IP);
 	WHITELIST_IP = NULL;
+	memset(pinned_udp_cache, 0, sizeof(pinned_udp_cache));
 }
 
 int client_prepare(int argc, char **argv)

@@ -244,6 +244,61 @@ func (r *DatagramRouteRegistry) ReserveAddrPort(dest netip.AddrPort) (uint32, er
 	return r.register(dest, true)
 }
 
+// ReserveAddrPortFast obtains a token for a UDP rewrite. When alreadyActive is
+// true, the route is already pinned or committed (and refreshed), so the caller
+// does not need to call FinishRewrite (or StartUse/FinishUse when pinned).
+func (r *DatagramRouteRegistry) ReserveAddrPortFast(dest netip.AddrPort, mayRetain bool) (token uint32, alreadyActive bool, pinned bool, err error) {
+	if r == nil || r.allocator == nil {
+		return 0, false, false, fmt.Errorf("datagram route registry is not initialized")
+	}
+	if !dest.IsValid() {
+		return 0, false, false, fmt.Errorf("invalid UDP destination address")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.transient == nil {
+		r.transient = make(map[uint32]*datagramRoute)
+	}
+	if r.tokens == nil {
+		r.tokens = make(map[netip.AddrPort]uint32)
+	}
+
+	tok, ok := r.tokens[dest]
+	if ok {
+		if _, isPinned := r.pinned[tok]; isPinned {
+			return tok, true, true, nil
+		}
+		route := r.transient[tok]
+		if !mayRetain && route != nil && route.committed {
+			route.lastSeenNano.Store(time.Now().UnixNano())
+			return tok, true, false, nil
+		}
+	} else {
+		if len(r.tokens) >= int(r.allocator.rangeSize) {
+			return 0, false, false, fmt.Errorf("datagram route registry token range is exhausted")
+		}
+		for {
+			tok = r.allocator.nextToken()
+			if _, occupied := r.transient[tok]; occupied {
+				continue
+			}
+			if _, occupied := r.pinned[tok]; !occupied {
+				break
+			}
+		}
+		r.tokens[dest] = tok
+	}
+
+	route := r.transient[tok]
+	if route == nil {
+		route = &datagramRoute{dest: dest}
+		r.transient[tok] = route
+	}
+	route.rewriting++
+	return tok, false, false, nil
+}
+
 func (r *DatagramRouteRegistry) register(dest netip.AddrPort, reserve bool) (uint32, error) {
 	if r == nil || r.allocator == nil {
 		return 0, fmt.Errorf("datagram route registry is not initialized")

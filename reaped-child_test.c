@@ -12,7 +12,7 @@ static bool report_stop, unqueued;
 
 /* The tracee does not open sockets. */
 uint32_t mgraftcp_register_connect(int family, const void *addr, uint16_t port) { abort(); }
-uint32_t mgraftcp_reserve_udp(int family, const void *addr, uint16_t port) { abort(); }
+uint64_t mgraftcp_reserve_udp(int family, const void *addr, uint16_t port, int may_retain) { (void)family; (void)addr; (void)port; (void)may_retain; abort(); }
 void mgraftcp_forget_connect(uint32_t token) { abort(); }
 void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten) { abort(); }
 void mgraftcp_start_udp_use(uint32_t token) { abort(); }

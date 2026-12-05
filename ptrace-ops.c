@@ -373,6 +373,22 @@ ssize_t getdata_partial(pid_t child, unsigned long addr, void *dst, size_t len)
 	return n;
 }
 
+int getdata_iov(pid_t child, const struct iovec *local_iov,
+		const struct iovec *remote_iov, size_t iovcnt, size_t total_len)
+{
+	if (!process_vm_rw_enabled || iovcnt == 0 || total_len == 0) {
+		errno = ENOSYS;
+		return -1;
+	}
+	ssize_t n = process_vm_readv(child, local_iov, (unsigned long)iovcnt,
+				     remote_iov, (unsigned long)iovcnt, 0);
+	if (n == (ssize_t)total_len)
+		return 0;
+	if (n < 0 && (errno == ENOSYS || errno == EPERM))
+		process_vm_rw_enabled = 0;
+	return -1;
+}
+
 int putdata(pid_t child, unsigned long addr, const void *src, size_t len)
 {
 	if (addr == 0 || src == NULL)

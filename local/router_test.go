@@ -314,3 +314,37 @@ func TestRouteRegistryAddrPortAndConcurrentDatagramLookup(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDatagramRouteRegistryReserveAddrPortFast(t *testing.T) {
+	reg := NewDatagramRouteRegistry()
+	dest := netip.MustParseAddrPort("198.51.100.42:9000")
+
+	// First reservation is uncommitted: caller must report FinishRewrite.
+	tok1, already, pinned, err := reg.ReserveAddrPortFast(dest, false)
+	if err != nil || already || pinned {
+		t.Fatalf("first ReserveAddrPortFast() = (%v, %v, %v, %v), want uncommitted", tok1, already, pinned, err)
+	}
+	reg.FinishRewrite(tok1, true)
+
+	// Committed non-retaining reservation skips FinishRewrite.
+	tok2, already, pinned, err := reg.ReserveAddrPortFast(dest, false)
+	if err != nil || tok2 != tok1 || !already || pinned {
+		t.Fatalf("committed ReserveAddrPortFast(false) = (%v, %v, %v, %v)", tok2, already, pinned, err)
+	}
+
+	// Retaining reservation on a non-pinned route still requires StartUse/FinishUse.
+	tok3, already, pinned, err := reg.ReserveAddrPortFast(dest, true)
+	if err != nil || tok3 != tok1 || already || pinned {
+		t.Fatalf("committed ReserveAddrPortFast(true) = (%v, %v, %v, %v)", tok3, already, pinned, err)
+	}
+	reg.StartUse(tok3)
+	reg.FinishUse(tok3, true)
+
+	// Once pinned, both retaining and non-retaining report alreadyActive && pinned.
+	for _, retain := range []bool{false, true} {
+		tok, already, pinned, err := reg.ReserveAddrPortFast(dest, retain)
+		if err != nil || tok != tok1 || !already || !pinned {
+			t.Fatalf("pinned ReserveAddrPortFast(%v) = (%v, %v, %v, %v)", retain, tok, already, pinned, err)
+		}
+	}
+}

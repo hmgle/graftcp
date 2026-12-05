@@ -232,6 +232,8 @@ long get_retval(pid_t pid);
 
 int getdata(pid_t child, unsigned long addr, void *dst, size_t len);
 ssize_t getdata_partial(pid_t child, unsigned long addr, void *dst, size_t len);
+int getdata_iov(pid_t child, const struct iovec *local_iov,
+		const struct iovec *remote_iov, size_t iovcnt, size_t total_len);
 int putdata(pid_t child, unsigned long addr, const void *src, size_t len);
 int putdata_iov(pid_t child, const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len);

@@ -46,8 +46,13 @@ func mgraftcp_register_connect(family C.int, addr unsafe.Pointer, port C.uint16_
 	return C.uint32_t(token)
 }
 
+const (
+	udpReserveNoFinish uint64 = 1 << 32
+	udpReservePinned   uint64 = 1 << 33
+)
+
 //export mgraftcp_reserve_udp
-func mgraftcp_reserve_udp(family C.int, addr unsafe.Pointer, port C.uint16_t) C.uint32_t {
+func mgraftcp_reserve_udp(family C.int, addr unsafe.Pointer, port C.uint16_t, mayRetain C.int) C.uint64_t {
 	if activeUDPRegistry == nil {
 		return 0
 	}
@@ -55,11 +60,18 @@ func mgraftcp_reserve_udp(family C.int, addr unsafe.Pointer, port C.uint16_t) C.
 	if !ok {
 		return 0
 	}
-	token, err := activeUDPRegistry.ReserveAddrPort(dest)
+	token, alreadyActive, pinned, err := activeUDPRegistry.ReserveAddrPortFast(dest, mayRetain != 0)
 	if err != nil {
 		return 0
 	}
-	return C.uint32_t(token)
+	res := uint64(token)
+	if alreadyActive {
+		res |= udpReserveNoFinish
+	}
+	if pinned {
+		res |= udpReservePinned
+	}
+	return C.uint64_t(res)
 }
 
 //export mgraftcp_forget_connect
