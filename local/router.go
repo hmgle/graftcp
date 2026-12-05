@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"strconv"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -47,7 +47,7 @@ type RouteRegistry struct {
 }
 
 type routeEntry struct {
-	destAddr string
+	dest     netip.AddrPort
 	lastSeen time.Time
 }
 
@@ -59,63 +59,86 @@ func NewRouteRegistry() *RouteRegistry {
 	}
 }
 
-func normalizeDestAddr(family int, host string, port uint16) (string, error) {
+func parseDestAddrPort(family int, host string, port uint16) (netip.AddrPort, error) {
 	if host == "" {
-		return "", fmt.Errorf("empty destination host")
+		return netip.AddrPort{}, fmt.Errorf("empty destination host")
 	}
-
 	switch family {
 	case syscall.AF_INET, syscall.AF_INET6:
-		return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 	default:
-		return "", fmt.Errorf("unsupported address family %d", family)
+		return netip.AddrPort{}, fmt.Errorf("unsupported address family %d", family)
 	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("invalid destination host %q: %w", host, err)
+	}
+	return netip.AddrPortFrom(ip, port), nil
 }
 
-// Register assigns the next loopback token IP for a connect target.
-func (r *RouteRegistry) Register(family int, host string, port uint16) (uint32, error) {
+// RegisterAddrPort assigns the next loopback token IP for a connect target
+// without string formatting or heap allocations.
+func (r *RouteRegistry) RegisterAddrPort(dest netip.AddrPort) (uint32, error) {
 	if r == nil || r.allocator == nil {
 		return 0, fmt.Errorf("route registry is not initialized")
 	}
-	destAddr, err := normalizeDestAddr(family, host, port)
-	if err != nil {
-		return 0, err
+	if !dest.IsValid() {
+		return 0, fmt.Errorf("invalid destination address")
 	}
 
 	token := r.allocator.nextToken()
+	now := time.Now()
 	r.mu.Lock()
 	if r.routes == nil {
 		r.routes = make(map[uint32]routeEntry)
 	}
-	if existing, ok := r.routes[token]; ok {
+	if existing, ok := r.routes[token]; ok && logEnabled() {
 		log.Warnf("route registry token %s wrapped around; dropping pending dest %s",
-			tokenToIP(token).String(), existing.destAddr)
+			tokenToIP(token).String(), existing.dest.String())
 	}
-	r.routes[token] = routeEntry{destAddr: destAddr, lastSeen: time.Now()}
+	r.routes[token] = routeEntry{dest: dest, lastSeen: now}
 	r.mu.Unlock()
 	return token, nil
 }
 
-// Consume resolves and removes the destination registered for the accepted
-// local loopback IP.
-func (r *RouteRegistry) Consume(localIP net.IP) (string, bool) {
+// Register assigns the next loopback token IP for a connect target.
+func (r *RouteRegistry) Register(family int, host string, port uint16) (uint32, error) {
+	dest, err := parseDestAddrPort(family, host, port)
+	if err != nil {
+		return 0, err
+	}
+	return r.RegisterAddrPort(dest)
+}
+
+// ConsumeAddrPort resolves and removes the destination registered for the
+// accepted local loopback IP.
+func (r *RouteRegistry) ConsumeAddrPort(localIP net.IP) (netip.AddrPort, bool) {
 	if r == nil {
-		return "", false
+		return netip.AddrPort{}, false
 	}
 	token, ok := ipToToken(localIP)
 	if !ok {
-		return "", false
+		return netip.AddrPort{}, false
 	}
 
 	r.mu.Lock()
 	route, ok := r.routes[token]
 	if !ok {
 		r.mu.Unlock()
-		return "", false
+		return netip.AddrPort{}, false
 	}
 	delete(r.routes, token)
 	r.mu.Unlock()
-	return route.destAddr, true
+	return route.dest, true
+}
+
+// Consume resolves and removes the destination registered for the accepted
+// local loopback IP.
+func (r *RouteRegistry) Consume(localIP net.IP) (string, bool) {
+	dest, ok := r.ConsumeAddrPort(localIP)
+	if !ok {
+		return "", false
+	}
+	return dest.String(), true
 }
 
 // Forget releases the entry for token without consuming it. Callers that
@@ -153,66 +176,89 @@ func ipToToken(ip net.IP) (uint32, bool) {
 }
 
 func tokenToIP(token uint32) net.IP {
-	var buf [4]byte
-	binary.BigEndian.PutUint32(buf[:], token)
-	return net.IPv4(buf[0], buf[1], buf[2], buf[3]).To4()
+	return net.IP{
+		byte(token >> 24),
+		byte(token >> 16),
+		byte(token >> 8),
+		byte(token),
+	}
 }
 
 // DatagramRouteRegistry stores UDP destination mappings. Tokens that the
 // kernel may retain after connect or a corked send live until the tracer exits.
 // Routes used only for individual datagrams expire when idle.
+//
+// Each transient route tracks two disjoint reservation counts:
+//   - rewriting: reserved before a rewrite completes (or before StartUse)
+//   - inFlight:  exposed to the kernel during a syscall that may retain the dest
+//
+// and an explicit committed flag indicating whether the route is active for
+// transient datagram lookups until idle expiry.
 type DatagramRouteRegistry struct {
-	mu        sync.Mutex
-	transient map[uint32]datagramRoute
-	pinned    map[uint32]string // Permanent mappings need only their destination.
-	tokens    map[string]uint32
+	mu        sync.RWMutex
+	transient map[uint32]*datagramRoute
+	pinned    map[uint32]netip.AddrPort // Permanent mappings need only their destination.
+	tokens    map[netip.AddrPort]uint32
 	allocator *LoopbackGen
 }
 
 type datagramRoute struct {
-	destAddr string
-	pending  uint64
-	inFlight uint64
-	lastSeen time.Time // Zero until the first successful rewrite or Register.
+	dest         netip.AddrPort
+	rewriting    uint64
+	inFlight     uint64
+	committed    bool
+	lastSeenNano atomic.Int64
 }
 
 func NewDatagramRouteRegistry() *DatagramRouteRegistry {
 	return &DatagramRouteRegistry{
-		transient: make(map[uint32]datagramRoute),
-		tokens:    make(map[string]uint32),
+		transient: make(map[uint32]*datagramRoute),
+		tokens:    make(map[netip.AddrPort]uint32),
 		allocator: newLoopbackGen(loopbackStartToken, loopbackEndToken),
 	}
 }
 
 // Register immediately makes a UDP route available to the listener.
 func (r *DatagramRouteRegistry) Register(family int, host string, port uint16) (uint32, error) {
-	return r.register(family, host, port, false)
+	dest, err := parseDestAddrPort(family, host, port)
+	if err != nil {
+		return 0, err
+	}
+	return r.register(dest, false)
 }
 
 // Reserve obtains a token for a rewrite that must be reported to FinishRewrite.
 func (r *DatagramRouteRegistry) Reserve(family int, host string, port uint16) (uint32, error) {
-	return r.register(family, host, port, true)
-}
-
-func (r *DatagramRouteRegistry) register(family int, host string, port uint16, pending bool) (uint32, error) {
-	if r == nil || r.allocator == nil {
-		return 0, fmt.Errorf("datagram route registry is not initialized")
-	}
-	destAddr, err := normalizeDestAddr(family, host, port)
+	dest, err := parseDestAddrPort(family, host, port)
 	if err != nil {
 		return 0, err
+	}
+	return r.register(dest, true)
+}
+
+// ReserveAddrPort obtains a token for a rewrite without string allocations.
+func (r *DatagramRouteRegistry) ReserveAddrPort(dest netip.AddrPort) (uint32, error) {
+	if !dest.IsValid() {
+		return 0, fmt.Errorf("invalid UDP destination address")
+	}
+	return r.register(dest, true)
+}
+
+func (r *DatagramRouteRegistry) register(dest netip.AddrPort, reserve bool) (uint32, error) {
+	if r == nil || r.allocator == nil {
+		return 0, fmt.Errorf("datagram route registry is not initialized")
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.transient == nil {
-		r.transient = make(map[uint32]datagramRoute)
+		r.transient = make(map[uint32]*datagramRoute)
 	}
 	if r.tokens == nil {
-		r.tokens = make(map[string]uint32)
+		r.tokens = make(map[netip.AddrPort]uint32)
 	}
 
-	token, ok := r.tokens[destAddr]
+	token, ok := r.tokens[dest]
 	if ok {
 		if _, pinned := r.pinned[token]; pinned {
 			return token, nil
@@ -230,80 +276,111 @@ func (r *DatagramRouteRegistry) register(family int, host string, port uint16, p
 				break
 			}
 		}
-		r.tokens[destAddr] = token
+		r.tokens[dest] = token
 	}
 
 	route := r.transient[token]
-	route.destAddr = destAddr
-	if pending {
-		route.pending++
-	} else {
-		route.lastSeen = time.Now()
+	if route == nil {
+		route = &datagramRoute{dest: dest}
+		r.transient[token] = route
 	}
-	r.transient[token] = route
+	if reserve {
+		route.rewriting++
+	} else {
+		route.committed = true
+		route.lastSeenNano.Store(time.Now().UnixNano())
+	}
 	return token, nil
 }
 
 // StartUse exposes a reserved route just before the kernel receives its
 // rewritten address. Another thread may send to it before the syscall exits.
 func (r *DatagramRouteRegistry) StartUse(token uint32) {
-	if r == nil {
+	if r == nil || token == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	route, ok := r.transient[token]
-	if ok && route.inFlight < route.pending {
+	if route, ok := r.transient[token]; ok && route.rewriting > 0 {
+		route.rewriting--
 		route.inFlight++
-		r.transient[token] = route
 	}
 }
 
 // FinishUse pins a route when the kernel accepts a syscall that can retain the
 // rewritten address. A failure releases the reservation.
 func (r *DatagramRouteRegistry) FinishUse(token uint32, accepted bool) {
-	r.finishRewrite(token, accepted, true)
-}
-
-// FinishRewrite completes a rewrite for an individual datagram.
-func (r *DatagramRouteRegistry) FinishRewrite(token uint32, rewritten bool) {
-	r.finishRewrite(token, rewritten, false)
-}
-
-func (r *DatagramRouteRegistry) finishRewrite(token uint32, accepted, inFlight bool) {
-	if r == nil {
+	if r == nil || token == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	route, ok := r.transient[token]
-	if !ok || (inFlight && route.inFlight == 0) ||
-		(!inFlight && route.pending == route.inFlight) {
+	if !ok || route.inFlight == 0 {
 		return
 	}
 	// Pinning is permanent. Remaining reservations for this token may
 	// finish in any order without changing its lifetime or visibility.
-	if accepted && inFlight {
-		if r.pinned == nil {
-			r.pinned = make(map[uint32]string)
-		}
-		r.pinned[token] = route.destAddr
-		delete(r.transient, token)
-		return
-	}
-	route.pending--
-	if inFlight {
-		route.inFlight--
-	}
 	if accepted {
-		route.lastSeen = time.Now()
-	}
-	if route.pending == 0 && route.lastSeen.IsZero() {
+		if r.pinned == nil {
+			r.pinned = make(map[uint32]netip.AddrPort)
+		}
+		r.pinned[token] = route.dest
 		delete(r.transient, token)
-		delete(r.tokens, route.destAddr)
 		return
 	}
-	r.transient[token] = route
+	route.inFlight--
+	if route.rewriting == 0 && route.inFlight == 0 && !route.committed {
+		delete(r.transient, token)
+		delete(r.tokens, route.dest)
+	}
+}
+
+// FinishRewrite completes a rewrite for an individual datagram.
+func (r *DatagramRouteRegistry) FinishRewrite(token uint32, rewritten bool) {
+	if r == nil || token == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	route, ok := r.transient[token]
+	if !ok || route.rewriting == 0 {
+		return
+	}
+	route.rewriting--
+	if rewritten {
+		route.committed = true
+		route.lastSeenNano.Store(time.Now().UnixNano())
+	}
+	if route.rewriting == 0 && route.inFlight == 0 && !route.committed {
+		delete(r.transient, token)
+		delete(r.tokens, route.dest)
+	}
+}
+
+// LookupToken resolves a loopback token without acquiring an exclusive lock
+// or allocating a string.
+func (r *DatagramRouteRegistry) LookupToken(token uint32) (netip.AddrPort, bool) {
+	if r == nil || token == 0 {
+		return netip.AddrPort{}, false
+	}
+
+	r.mu.RLock()
+	if dest, ok := r.pinned[token]; ok {
+		r.mu.RUnlock()
+		return dest, true
+	}
+	route, ok := r.transient[token]
+	if !ok || (!route.committed && route.inFlight == 0) {
+		r.mu.RUnlock()
+		return netip.AddrPort{}, false
+	}
+	if route.committed {
+		route.lastSeenNano.Store(time.Now().UnixNano())
+	}
+	dest := route.dest
+	r.mu.RUnlock()
+	return dest, true
 }
 
 func (r *DatagramRouteRegistry) Lookup(localIP net.IP) (string, bool) {
@@ -314,21 +391,11 @@ func (r *DatagramRouteRegistry) Lookup(localIP net.IP) (string, bool) {
 	if !ok {
 		return "", false
 	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if dest, ok := r.pinned[token]; ok {
-		return dest, true
-	}
-	route := r.transient[token]
-	if route.lastSeen.IsZero() && route.inFlight == 0 {
+	dest, ok := r.LookupToken(token)
+	if !ok {
 		return "", false
 	}
-	if !route.lastSeen.IsZero() {
-		route.lastSeen = time.Now()
-		r.transient[token] = route
-	}
-	return route.destAddr, true
+	return dest.String(), true
 }
 
 // SweepIdle reclaims routes whose token is not pinned or reserved.
@@ -336,13 +403,16 @@ func (r *DatagramRouteRegistry) SweepIdle(now time.Time, maxIdle time.Duration) 
 	if r == nil || maxIdle <= 0 {
 		return
 	}
+	nowNano := now.UnixNano()
+	maxIdleNano := maxIdle.Nanoseconds()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for token, route := range r.transient {
-		if route.pending == 0 && now.Sub(route.lastSeen) > maxIdle {
+		if route.rewriting == 0 && route.inFlight == 0 && route.committed &&
+			nowNano-route.lastSeenNano.Load() > maxIdleNano {
 			delete(r.transient, token)
-			delete(r.tokens, route.destAddr)
+			delete(r.tokens, route.dest)
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -84,19 +85,67 @@ func (l *writerLogger) logf(level, msg string, args ...interface{}) {
 		return
 	}
 
-	line := fmt.Sprintf("[%s] [%s] %s\n", time.Now().Local().Format("2006-01-02 15:04:05"), level, message)
+	line := fmt.Sprintf("[%s] [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, message)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_, _ = io.WriteString(l.w, line)
 }
 
-var log Logger = discardLogger{}
+type atomicLogger struct {
+	enabled atomic.Bool
+	active  atomic.Pointer[Logger]
+}
+
+func (a *atomicLogger) get() Logger {
+	if p := a.active.Load(); p != nil {
+		return *p
+	}
+	return discardLogger{}
+}
+
+func (a *atomicLogger) Debugf(msg string, args ...interface{}) {
+	if a.enabled.Load() {
+		a.get().Debugf(msg, args...)
+	}
+}
+
+func (a *atomicLogger) Infof(msg string, args ...interface{}) {
+	if a.enabled.Load() {
+		a.get().Infof(msg, args...)
+	}
+}
+
+func (a *atomicLogger) Warnf(msg string, args ...interface{}) {
+	if a.enabled.Load() {
+		a.get().Warnf(msg, args...)
+	}
+}
+
+func (a *atomicLogger) Errorf(msg string, args ...interface{}) {
+	if a.enabled.Load() {
+		a.get().Errorf(msg, args...)
+	}
+}
+
+func (a *atomicLogger) Fatalf(msg string, args ...interface{}) {
+	a.get().Fatalf(msg, args...)
+}
+
+var log atomicLogger
+
+func logEnabled() bool {
+	return log.enabled.Load()
+}
 
 // SetLogger allows users to inject their own logger instead of the default one.
 func SetLogger(l Logger) {
 	if l == nil {
-		log = discardLogger{}
+		var d Logger = discardLogger{}
+		log.active.Store(&d)
+		log.enabled.Store(false)
 		return
 	}
-	log = l
+	_, isDiscard := l.(discardLogger)
+	log.active.Store(&l)
+	log.enabled.Store(!isDiscard)
 }

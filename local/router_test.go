@@ -1,6 +1,8 @@
 package local
 
 import (
+	"net/netip"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -228,8 +230,7 @@ func TestDatagramRouteRegistryLookupRefreshesIdleTime(t *testing.T) {
 	const idle = 2 * time.Minute
 	now := time.Now()
 	route := registry.transient[token]
-	route.lastSeen = now.Add(-idle - time.Second)
-	registry.transient[token] = route
+	route.lastSeenNano.Store(now.Add(-idle - time.Second).UnixNano())
 	if _, ok := registry.Lookup(tokenToIP(token)); !ok {
 		t.Fatal("Lookup() missed the route before the sweep")
 	}
@@ -275,4 +276,41 @@ func TestDatagramRouteRegistryPinWithOutstandingReservations(t *testing.T) {
 	if got, ok := registry.Lookup(tokenToIP(token)); !ok || got != host+":53" {
 		t.Fatalf("Lookup() after token wrap = %q, %v", got, ok)
 	}
+}
+
+func TestRouteRegistryAddrPortAndConcurrentDatagramLookup(t *testing.T) {
+	tcpReg := NewRouteRegistry()
+	wantTCP := netip.MustParseAddrPort("[2001:db8::42]:443")
+	tok, err := tcpReg.RegisterAddrPort(wantTCP)
+	if err != nil {
+		t.Fatalf("RegisterAddrPort() error = %v", err)
+	}
+	gotTCP, ok := tcpReg.ConsumeAddrPort(tokenToIP(tok))
+	if !ok || gotTCP != wantTCP {
+		t.Fatalf("ConsumeAddrPort() = %v, %v; want %v", gotTCP, ok, wantTCP)
+	}
+
+	udpReg := NewDatagramRouteRegistry()
+	wantUDP := netip.MustParseAddrPort("198.51.100.7:5353")
+	uTok, err := udpReg.ReserveAddrPort(wantUDP)
+	if err != nil {
+		t.Fatalf("ReserveAddrPort() error = %v", err)
+	}
+	udpReg.FinishRewrite(uTok, true)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				got, ok := udpReg.LookupToken(uTok)
+				if !ok || got != wantUDP {
+					t.Errorf("LookupToken() = %v, %v; want %v", got, ok, wantUDP)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
