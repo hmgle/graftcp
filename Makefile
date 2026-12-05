@@ -166,17 +166,23 @@ test-go: libgraftcp.a
 
 CIDR_TRIE_TEST_BIN := cidr-trie_test
 CIDR_TRIE_TEST_OBJS := cidr-trie_test.o cidr-trie.o
+SOCKET_TABLE_TEST_BIN := socket-table_test
+SOCKET_TABLE_TEST_OBJS := socket-table_test.o util.o
 
-$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
+$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) $(SOCKET_TABLE_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
 
 $(CIDR_TRIE_TEST_BIN): $(CIDR_TRIE_TEST_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^
+
+$(SOCKET_TABLE_TEST_BIN): $(SOCKET_TABLE_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
 reaped-child_test: reaped-child_test.o $(filter-out graftcp.o,$(LIB_OBJS))
 	$(CC) $(CFLAGS) -o $@ $^
 
-test-c: $(CIDR_TRIE_TEST_BIN) reaped-child_test
+test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) reaped-child_test
 	./$(CIDR_TRIE_TEST_BIN)
+	./$(SOCKET_TABLE_TEST_BIN)
 	./reaped-child_test stop-first
 	./reaped-child_test death-first
 	./reaped-child_test unqueued
@@ -186,7 +192,8 @@ test-c: $(CIDR_TRIE_TEST_BIN) reaped-child_test
 clean:
 	$(RM) $(LIB_OBJS) $(LIB_DEPS) libgraftcp.a $(TARGET) $(ALIAS_TARGET) \
 		$(CIDR_TRIE_TEST_BIN) $(CIDR_TRIE_TEST_OBJS) cidr-trie_test.d \
+		$(SOCKET_TABLE_TEST_BIN) $(SOCKET_TABLE_TEST_OBJS) socket-table_test.d \
 		reaped-child_test reaped-child_test.o reaped-child_test.d \
 		$(C_CONFIG_STAMP) $(AR_CONFIG_STAMP)
 
--include $(LIB_DEPS) cidr-trie_test.d reaped-child_test.d
+-include $(LIB_DEPS) cidr-trie_test.d socket-table_test.d reaped-child_test.d

@@ -696,7 +696,9 @@ static void install_seccomp()
 
 void socket_pre_handle(struct proc_info *pinfp)
 {
+#ifndef ENABLE_SECCOMP_BPF
 	int domain = get_syscall_arg(pinfp->pid, 0);
+#endif
 	int type = get_syscall_arg(pinfp->pid, 1);
 	int socket_type = type & SOCK_TYPE_MASK;
 
@@ -717,7 +719,6 @@ void socket_pre_handle(struct proc_info *pinfp)
 			return;
 	}
 	pinfp->pending_socket = true;
-	pinfp->pending_socket_domain = domain;
 	pinfp->pending_socket_type = type;
 }
 
@@ -860,14 +861,19 @@ static void tcp_connect_pre_handle(struct proc_info *pinfp)
 void connect_pre_handle(struct proc_info *pinfp)
 {
 	int socket_fd = get_syscall_arg(pinfp->pid, 0);
+	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
+	int sock_type;
 	long addr;
 	long addrlen;
 
-	if (is_tracked_stream_socket_fd(pinfp, socket_fd)) {
+	if (sock == NULL)
+		return;
+	sock_type = sock->type & SOCK_TYPE_MASK;
+	if (sock_type == SOCK_STREAM) {
 		tcp_connect_pre_handle(pinfp);
 		return;
 	}
-	if (!is_tracked_dgram_socket_fd(pinfp, socket_fd))
+	if (sock_type != SOCK_DGRAM)
 		return;
 
 	addr = get_syscall_arg(pinfp->pid, 1);
@@ -875,41 +881,46 @@ void connect_pre_handle(struct proc_info *pinfp)
 	rewrite_udp_sockaddr(pinfp, addr, addrlen, true);
 }
 
-static bool udp_send_may_retain_dest(struct proc_info *pinfp, int fd, int flags_arg)
+static bool udp_send_may_retain_dest(struct proc_info *pinfp,
+				     const struct tracked_socket *sock,
+				     int flags_arg)
 {
 	long flags = get_syscall_arg(pinfp->pid, flags_arg);
 
-	return (flags & MSG_MORE) != 0 || socket_may_cork(pinfp, fd);
+	return (flags & MSG_MORE) != 0 || tracked_socket_may_cork(sock);
 }
 
 void sendto_pre_handle(struct proc_info *pinfp)
 {
 	int socket_fd = get_syscall_arg(pinfp->pid, 0);
+	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
 	long addr;
 	long addrlen;
 
-	if (!is_tracked_dgram_socket_fd(pinfp, socket_fd))
+	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
 	addr = get_syscall_arg(pinfp->pid, 4);
 	addrlen = get_syscall_arg(pinfp->pid, 5);
 	rewrite_udp_sockaddr(pinfp, addr, addrlen,
-			     udp_send_may_retain_dest(pinfp, socket_fd, 3));
+			     udp_send_may_retain_dest(pinfp, sock, 3));
 }
 
 void sendmsg_pre_handle(struct proc_info *pinfp)
 {
 	int socket_fd = get_syscall_arg(pinfp->pid, 0);
 	long msg_addr = get_syscall_arg(pinfp->pid, 1);
+	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
 	struct msghdr msg;
 
-	if (!is_tracked_dgram_socket_fd(pinfp, socket_fd) || msg_addr == 0)
+	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM ||
+	    msg_addr == 0)
 		return;
 	if (getdata(pinfp->pid, msg_addr, &msg, sizeof(msg)) < 0)
 		return;
 	if (msg.msg_name == NULL)
 		return;
 	rewrite_udp_sockaddr(pinfp, (long)msg.msg_name, msg.msg_namelen,
-			     udp_send_may_retain_dest(pinfp, socket_fd, 2));
+			     udp_send_may_retain_dest(pinfp, sock, 2));
 }
 
 /* Settle a sendmmsg batch. The kernel may hold the first `keep` messages. */
@@ -935,15 +946,19 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp)
 	/* Like the kernel, use the low 32 bits of vlen and cap it at UIO_MAXIOV. */
 	unsigned int count = get_syscall_arg(pinfp->pid, 2);
 	struct saved_sockaddr *saved;
+	struct tracked_socket *sock;
 	struct mmsghdr msg;
 	bool may_retain;
 
 	finish_udp_batch(pinfp, UINT_MAX, false);
 	if (count > 1024)
 		count = 1024;
-	if (count == 0 || addr == 0 || !is_tracked_dgram_socket_fd(pinfp, fd))
+	if (count == 0 || addr == 0)
 		return;
-	may_retain = udp_send_may_retain_dest(pinfp, fd, 3);
+	sock = find_tracked_socket(pinfp, fd);
+	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
+		return;
+	may_retain = udp_send_may_retain_dest(pinfp, sock, 3);
 	for (unsigned int i = 0; i < count && addr <= ULONG_MAX - sizeof(msg);
 	     ++i, addr += sizeof(msg)) {
 		if (getdata(pinfp->pid, addr, &msg.msg_hdr, sizeof(msg.msg_hdr)) < 0)
@@ -1091,8 +1106,7 @@ void socket_exiting_handle(struct proc_info *pinfp, int fd)
 	pinfp->pending_socket = false;
 	if (fd < 0)
 		return;
-	if (track_socket_fd(pinfp, fd, pinfp->pending_socket_domain,
-			    pinfp->pending_socket_type) < 0)
+	if (track_socket_fd(pinfp, fd, pinfp->pending_socket_type) < 0)
 		fprintf(stderr, "graftcp failed to track socket fd %d\n", fd);
 }
 

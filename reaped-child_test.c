@@ -35,7 +35,7 @@ static void check_unqueued_event(void)
 		exit(1);
 	}
 	live = alloc_proc_info(child);
-	if (!live || track_socket_fd(live, 17, AF_INET, SOCK_DGRAM) < 0 ||
+	if (!live || track_socket_fd(live, 17, SOCK_DGRAM) < 0 ||
 	    inherit_child_proc_info(&parent, PTRACE_EVENT_FORK) < 0 ||
 	    !is_tracked_dgram_socket_fd(live, 17)) {
 		fprintf(stderr, "unqueued creator replaced a live child's socket table\n");

@@ -140,7 +140,6 @@ struct socket_table;
 
 struct tracked_socket {
 	int fd;
-	int domain;
 	int type;
 	struct udp_socket_state *udp;
 };
@@ -164,7 +163,6 @@ struct proc_info {
 	unsigned int fd_args[3];
 	bool waiting_for_parent;
 	bool pending_socket;
-	int pending_socket_domain;
 	int pending_socket_type;
 	bool pending_dup;
 	int pending_dup_oldfd;
@@ -185,8 +183,9 @@ struct proc_info {
 struct proc_info *find_proc_info(pid_t pid);
 struct proc_info *alloc_proc_info(pid_t pid);
 void free_proc_info(struct proc_info *p);
+void free_all_proc_info(void);
 
-int track_socket_fd(struct proc_info *pinfp, int fd, int domain, int type);
+int track_socket_fd(struct proc_info *pinfp, int fd, int type);
 int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 			   int oldfd, int newfd);
 int copy_tracked_sockets(struct proc_info *dst, const struct proc_info *src);
@@ -196,12 +195,16 @@ void set_socket_cloexec(struct proc_info *pinfp, int fd, bool enabled);
 void close_tracked_range(struct proc_info *pinfp, unsigned int first,
 			 unsigned int last, bool cloexec);
 void close_exec_sockets(struct proc_info *pinfp);
+struct tracked_socket *find_tracked_socket(const struct proc_info *pinfp, int fd);
 bool is_tracked_socket_fd(struct proc_info *pinfp, int fd);
 bool is_tracked_stream_socket_fd(struct proc_info *pinfp, int fd);
 bool is_tracked_dgram_socket_fd(struct proc_info *pinfp, int fd);
 void untrack_socket_fd(struct proc_info *pinfp, int fd);
 void mark_socket_may_cork(struct proc_info *pinfp, int fd);
 bool socket_may_cork(struct proc_info *pinfp, int fd);
+bool tracked_socket_may_cork(const struct tracked_socket *sock);
+unsigned int tracked_socket_count(const struct proc_info *pinfp);
+bool tracked_socket_table_shared(const struct proc_info *pinfp);
 
 int get_syscall_number(pid_t pid);
 int get_retval(pid_t pid);
