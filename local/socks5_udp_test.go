@@ -80,6 +80,93 @@ func TestEncodeSocks5UDPAssociateRequestUsesBindPort(t *testing.T) {
 	}
 }
 
+func TestSocks5UDPControlCloseRemovesSession(t *testing.T) {
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	closeControl := make(chan struct{})
+	associated := make(chan struct{})
+	go func() {
+		conn, err := tcpLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var hdr [2]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return
+		}
+		methods := make([]byte, hdr[1])
+		if _, err := io.ReadFull(conn, methods); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{socks5Version, socks5AuthNone})
+		req := make([]byte, 10)
+		if _, err := io.ReadFull(conn, req); err != nil {
+			return
+		}
+		udpPort := udpConn.LocalAddr().(*net.UDPAddr).Port
+		reply := []byte{socks5Version, 0x00, 0x00, socks5AtypIPv4, 127, 0, 0, 1, byte(udpPort >> 8), byte(udpPort)}
+		_, _ = conn.Write(reply)
+		close(associated)
+		<-closeControl
+	}()
+
+	l, err := NewLocal(":0", tcpLn.Addr().String(), "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("only_socks5"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, port, err := l.StartUDPProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	token, err := l.UDPRegistry().Register(syscall.AF_INET, "198.51.100.20", 9999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: tokenToIP(token), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-associated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SOCKS5 UDP association never established")
+	}
+
+	// Close the SOCKS5 TCP control connection; session must be removed promptly.
+	close(closeControl)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		proxy.mu.RLock()
+		n := len(proxy.sessions)
+		proxy.mu.RUnlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("UDP session remained after SOCKS5 TCP control connection closed")
+}
+
 type fakeSocks5UDPServer struct {
 	tcpLn    net.Listener
 	udpConn  *net.UDPConn

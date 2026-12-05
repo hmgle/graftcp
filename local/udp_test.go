@@ -228,10 +228,13 @@ func TestUDPProxyOldWriteFailureKeepsReplacement(t *testing.T) {
 	defer releaseWrite()
 	ready := make(chan struct{})
 	close(ready)
-	proxy.sessions[key] = &udpSession{
-		key: key, ready: ready, forwarder: oldForwarder, lastSeen: time.Now(),
-		clientAddr: clientAddr, tokenIP: tokenIP, destAddr: destAddr,
+	oldSession := &udpSession{
+		key: key, ready: ready, forwarder: oldForwarder,
+		client: key.client, token: token, dest: key.dest,
 	}
+	oldSession.readyFlag.Store(true)
+	oldSession.touch(time.Now())
+	proxy.sessions[key] = oldSession
 
 	handlerDone := make(chan struct{})
 	go func() {
@@ -333,5 +336,81 @@ func TestUDPSessionKeyNormalizesIPv4(t *testing.T) {
 	client.IP = client.IP.To4()
 	if makeUDPSessionKey(client, token, dest) != mapped {
 		t.Fatal("IPv4 representations produced different session keys")
+	}
+}
+
+func TestUDPProxyReplyRefreshesSessionIdleTime(t *testing.T) {
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+
+	replyTrigger := make(chan *net.UDPAddr, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, addr, err := upstream.ReadFromUDP(buf)
+		if err != nil || n == 0 {
+			return
+		}
+		replyTrigger <- addr
+	}()
+
+	l, err := NewLocal(":0", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("direct"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, port, err := l.StartUDPProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	token, err := l.UDPRegistry().Register(syscall.AF_INET, "127.0.0.1", uint16(upstream.LocalAddr().(*net.UDPAddr).Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: tokenToIP(token), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, err := client.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	var peerAddr *net.UDPAddr
+	select {
+	case peerAddr = <-replyTrigger:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive initial packet")
+	}
+
+	// Age the session past idle, then send an upstream reply to refresh it.
+	stale := time.Now().Add(-udpSessionIdle - time.Minute)
+	proxy.mu.Lock()
+	for _, s := range proxy.sessions {
+		s.touch(stale)
+	}
+	proxy.mu.Unlock()
+
+	if _, err := upstream.WriteToUDP([]byte("reply"), peerAddr); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var rbuf [16]byte
+	if n, err := client.Read(rbuf[:]); err != nil || string(rbuf[:n]) != "reply" {
+		t.Fatalf("client.Read() = %q, %v; want reply", rbuf[:n], err)
+	}
+
+	proxy.closeIdleSessions(time.Now())
+	proxy.mu.RLock()
+	remaining := len(proxy.sessions)
+	proxy.mu.RUnlock()
+	if remaining != 1 {
+		t.Fatalf("reply did not refresh session idle time: remaining = %d, want 1", remaining)
 	}
 }

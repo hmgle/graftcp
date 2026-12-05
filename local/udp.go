@@ -1,14 +1,16 @@
 package local
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
-
-	"golang.org/x/net/ipv4"
+	"unsafe"
 )
 
 const (
@@ -16,8 +18,26 @@ const (
 	udpPacketConcurrency = 1024
 	udpSessionIdle       = 2 * time.Minute
 	udpSessionGCPeriod   = 30 * time.Second
-	udpSessionReadLimit  = 30 * time.Second
 )
+
+var errSessionEvicted = errors.New("UDP session evicted before initialization completed")
+
+var udpBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, udpPacketMaxSize+22)
+		return &buf
+	},
+}
+
+func getUDPBuf() *[]byte {
+	return udpBufPool.Get().(*[]byte)
+}
+
+func putUDPBuf(p *[]byte) {
+	if p != nil && cap(*p) >= udpPacketMaxSize {
+		udpBufPool.Put(p)
+	}
+}
 
 type udpForwarder interface {
 	Write([]byte) error
@@ -28,33 +48,97 @@ type udpSessionKey struct {
 	client netip.AddrPort
 	token  uint32
 	// The registry can reuse an expired token for another destination.
-	destAddr string
+	dest netip.AddrPort
 }
 
 type udpSession struct {
-	key        udpSessionKey
-	clientAddr *net.UDPAddr
-	tokenIP    net.IP
-	destAddr   string
-	forwarder  udpForwarder
-	ready      chan struct{}
-	initErr    error
-	lastSeen   time.Time
+	key       udpSessionKey
+	client    netip.AddrPort
+	token     uint32
+	tokenOOB  []byte
+	dest      netip.AddrPort
+	forwarder udpForwarder
+	ready     chan struct{}
+	readyFlag atomic.Bool
+	initErr   error
+	lastSeen  atomic.Int64 // UnixNano
+}
+
+func (s *udpSession) touch(now time.Time) {
+	s.lastSeen.Store(now.UnixNano())
 }
 
 // UDPProxy forwards local UDP packets to their registered destinations.
 type UDPProxy struct {
 	local *Local
 
-	conn       *net.UDPConn
-	packetConn *ipv4.PacketConn
+	conn *net.UDPConn
 
 	startOnce sync.Once
 	closeOnce sync.Once
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	sessions  map[udpSessionKey]*udpSession
 	closed    chan struct{}
 	packetSem chan struct{}
+}
+
+func enableIPv4Pktinfo(conn *net.UDPConn) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_PKTINFO, 1)
+	}); err != nil {
+		return err
+	}
+	return sockErr
+}
+
+const cmsgWordSize = int(unsafe.Sizeof(uintptr(0)))
+
+func cmsgAlignOf(salen int) int {
+	return (salen + cmsgWordSize - 1) &^ (cmsgWordSize - 1)
+}
+
+var (
+	pktinfoDataLen  = int(unsafe.Sizeof(syscall.Inet4Pktinfo{}))
+	pktinfoHdrLen   = syscall.CmsgLen(0)
+	pktinfoCmsgLen  = syscall.CmsgLen(pktinfoDataLen)
+	pktinfoOOBSpace = syscall.CmsgSpace(pktinfoDataLen)
+)
+
+func parseIPv4PktinfoDst(oob []byte) (uint32, bool) {
+	for len(oob) >= pktinfoHdrLen {
+		hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+		cmsgLen := int(hdr.Len)
+		if cmsgLen < pktinfoHdrLen || cmsgLen > len(oob) {
+			break
+		}
+		if hdr.Level == syscall.IPPROTO_IP && hdr.Type == syscall.IP_PKTINFO &&
+			cmsgLen >= pktinfoHdrLen+pktinfoDataLen {
+			info := (*syscall.Inet4Pktinfo)(unsafe.Pointer(&oob[pktinfoHdrLen]))
+			return binary.BigEndian.Uint32(info.Addr[:]), true
+		}
+		step := cmsgAlignOf(cmsgLen)
+		if step <= 0 || step > len(oob) {
+			break
+		}
+		oob = oob[step:]
+	}
+	return 0, false
+}
+
+func buildIPv4PktinfoOOB(token uint32) []byte {
+	oob := make([]byte, pktinfoOOBSpace)
+	hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+	hdr.Level = syscall.IPPROTO_IP
+	hdr.Type = syscall.IP_PKTINFO
+	hdr.SetLen(pktinfoCmsgLen)
+	info := (*syscall.Inet4Pktinfo)(unsafe.Pointer(&oob[pktinfoHdrLen]))
+	binary.BigEndian.PutUint32(info.Spec_dst[:], token)
+	return oob
 }
 
 // ListenUDPProxy binds a generic UDP listener for token-routed datagrams.
@@ -63,18 +147,16 @@ func (l *Local) ListenUDPProxy() (*UDPProxy, int, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("listen UDP proxy: %w", err)
 	}
-	packetConn := ipv4.NewPacketConn(udp4)
-	if err := packetConn.SetControlMessage(ipv4.FlagDst, true); err != nil {
+	if err := enableIPv4Pktinfo(udp4); err != nil {
 		_ = udp4.Close()
 		return nil, 0, fmt.Errorf("enable UDP destination control message: %w", err)
 	}
 	p := &UDPProxy{
-		local:      l,
-		conn:       udp4,
-		packetConn: packetConn,
-		sessions:   make(map[udpSessionKey]*udpSession),
-		closed:     make(chan struct{}),
-		packetSem:  make(chan struct{}, udpPacketConcurrency),
+		local:     l,
+		conn:      udp4,
+		sessions:  make(map[udpSessionKey]*udpSession),
+		closed:    make(chan struct{}),
+		packetSem: make(chan struct{}, udpPacketConcurrency),
 	}
 
 	port := udp4.LocalAddr().(*net.UDPAddr).Port
@@ -133,61 +215,101 @@ func (p *UDPProxy) Close() error {
 
 func (p *UDPProxy) serve() {
 	buf := make([]byte, udpPacketMaxSize)
+	oob := make([]byte, pktinfoOOBSpace)
 	for {
-		n, cm, src, err := p.packetConn.ReadFrom(buf)
+		n, oobn, _, src, err := p.conn.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				log.Errorf("UDP proxy read err: %s", err.Error())
 			}
 			return
 		}
-		clientAddr, ok := src.(*net.UDPAddr)
+		token, ok := parseIPv4PktinfoDst(oob[:oobn])
 		if !ok {
-			log.Errorf("UDP proxy received packet from unsupported addr %v", src)
+			if logEnabled() {
+				log.Errorf("UDP proxy missing destination address for %s", src.String())
+			}
 			continue
 		}
-		if cm == nil || cm.Dst == nil {
-			log.Errorf("UDP proxy missing destination address for %s", clientAddr.String())
+		if !isManagedLoopbackTokenValue(token) {
+			if logEnabled() {
+				log.Debugf("UDP proxy ignoring packet for non-token destination %s from %s",
+					tokenToIP(token).String(), src.String())
+			}
 			continue
 		}
-		tokenIP := cm.Dst.To4()
-		if tokenIP == nil {
-			log.Errorf("UDP proxy got non-IPv4 destination %s", cm.Dst.String())
+		client := netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+
+		// Fast path: established, ready session writes synchronously in FIFO
+		// order without copying the payload or spawning a goroutine.
+		dest, ok := p.local.udpRoutes.LookupToken(token)
+		if !ok {
+			if logEnabled() {
+				log.Errorf("UDP proxy route lookup failed for token %s from %s",
+					tokenToIP(token).String(), client.String())
+			}
 			continue
 		}
-		if !isManagedLoopbackToken(tokenIP) {
-			log.Debugf("UDP proxy ignoring packet for non-token destination %s from %s",
-				tokenIP.String(), clientAddr.String())
+		key := udpSessionKey{client: client, token: token, dest: dest}
+		p.mu.RLock()
+		session := p.sessions[key]
+		p.mu.RUnlock()
+		if session != nil && session.readyFlag.Load() {
+			session.touch(time.Now())
+			if err := session.forwarder.Write(buf[:n]); err != nil {
+				if logEnabled() {
+					log.Errorf("UDP proxy write for %s -> %s err: %s",
+						client.String(), dest.String(), err.Error())
+				}
+				p.removeSession(session)
+			}
 			continue
 		}
+
 		select {
 		case p.packetSem <- struct{}{}:
-			payload := make([]byte, n)
+			pktBuf := getUDPBuf()
+			payload := (*pktBuf)[:n]
 			copy(payload, buf[:n])
-			clientAddr = cloneUDPAddr(clientAddr)
-			tokenIP = cloneIP(tokenIP)
 			go func() {
-				defer func() { <-p.packetSem }()
-				p.handlePacket(clientAddr, tokenIP, payload)
+				defer func() {
+					putUDPBuf(pktBuf)
+					<-p.packetSem
+				}()
+				p.handlePacketResolved(client, token, dest, payload)
 			}()
 		default:
-			log.Warnf("UDP proxy dropping packet for %s from %s: handlers busy",
-				tokenIP.String(), clientAddr.String())
+			if logEnabled() {
+				log.Warnf("UDP proxy dropping packet for %s from %s: handlers busy",
+					tokenToIP(token).String(), client.String())
+			}
 		}
 	}
 }
 
 func (p *UDPProxy) handlePacket(clientAddr *net.UDPAddr, tokenIP net.IP, payload []byte) {
-	destAddr, ok := p.local.udpRoutes.Lookup(tokenIP)
+	token, ok := ipToToken(tokenIP)
 	if !ok {
-		log.Errorf("UDP proxy route lookup failed for token %s from %s", tokenIP.String(), clientAddr.String())
 		return
 	}
+	dest, ok := p.local.udpRoutes.LookupToken(token)
+	if !ok {
+		if logEnabled() {
+			log.Errorf("UDP proxy route lookup failed for token %s from %s",
+				tokenIP.String(), clientAddr.String())
+		}
+		return
+	}
+	ap := clientAddr.AddrPort()
+	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	p.handlePacketResolved(client, token, dest, payload)
+}
 
-	session, err := p.getSession(clientAddr, tokenIP, destAddr)
+func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, dest netip.AddrPort, payload []byte) {
+	session, err := p.getSessionAddrPort(client, token, dest)
 	if err != nil {
-		if !errors.Is(err, net.ErrClosed) {
-			log.Errorf("UDP proxy session for %s -> %s err: %s", clientAddr.String(), destAddr, err.Error())
+		if !errors.Is(err, net.ErrClosed) && logEnabled() {
+			log.Errorf("UDP proxy session for %s -> %s err: %s", client.String(), dest.String(), err.Error())
 		}
 		return
 	}
@@ -197,22 +319,47 @@ func (p *UDPProxy) handlePacket(clientAddr *net.UDPAddr, tokenIP net.IP, payload
 		return
 	}
 	if session.initErr != nil {
-		log.Errorf("UDP proxy session for %s -> %s err: %s", clientAddr.String(), destAddr, session.initErr.Error())
-		return
-	}
-	if session.forwarder == nil {
-		log.Errorf("UDP proxy session for %s -> %s has no forwarder", clientAddr.String(), destAddr)
+		if !errors.Is(session.initErr, errSessionEvicted) && !errors.Is(session.initErr, net.ErrClosed) && logEnabled() {
+			log.Errorf("UDP proxy session for %s -> %s err: %s", client.String(), dest.String(), session.initErr.Error())
+		}
 		return
 	}
 	if err := session.forwarder.Write(payload); err != nil {
-		log.Errorf("UDP proxy write for %s -> %s err: %s", clientAddr.String(), destAddr, err.Error())
+		if logEnabled() {
+			log.Errorf("UDP proxy write for %s -> %s err: %s", client.String(), dest.String(), err.Error())
+		}
 		p.removeSession(session)
 	}
 }
 
 func (p *UDPProxy) getSession(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (*udpSession, error) {
-	key := makeUDPSessionKey(clientAddr, tokenIP, destAddr)
+	token, _ := ipToToken(tokenIP)
+	dest, err := netip.ParseAddrPort(destAddr)
+	if err != nil {
+		return nil, err
+	}
+	ap := clientAddr.AddrPort()
+	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	return p.getSessionAddrPort(client, token, dest)
+}
+
+func (p *UDPProxy) getSessionAddrPort(client netip.AddrPort, token uint32, dest netip.AddrPort) (*udpSession, error) {
+	key := udpSessionKey{client: client, token: token, dest: dest}
 	now := time.Now()
+
+	p.mu.RLock()
+	select {
+	case <-p.closed:
+		p.mu.RUnlock()
+		return nil, net.ErrClosed
+	default:
+	}
+	if session, ok := p.sessions[key]; ok {
+		session.touch(now)
+		p.mu.RUnlock()
+		return session, nil
+	}
+	p.mu.RUnlock()
 
 	p.mu.Lock()
 	select {
@@ -222,18 +369,19 @@ func (p *UDPProxy) getSession(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr 
 	default:
 	}
 	if session, ok := p.sessions[key]; ok {
-		session.lastSeen = now
+		session.touch(now)
 		p.mu.Unlock()
 		return session, nil
 	}
 	session := &udpSession{
-		key:        key,
-		clientAddr: cloneUDPAddr(clientAddr),
-		tokenIP:    cloneIP(tokenIP),
-		destAddr:   destAddr,
-		ready:      make(chan struct{}),
-		lastSeen:   now,
+		key:      key,
+		client:   client,
+		token:    token,
+		tokenOOB: buildIPv4PktinfoOOB(token),
+		dest:     dest,
+		ready:    make(chan struct{}),
 	}
+	session.touch(now)
 	p.sessions[key] = session
 	p.mu.Unlock()
 
@@ -245,16 +393,22 @@ func (p *UDPProxy) initSession(session *udpSession) {
 	defer close(session.ready)
 	select {
 	case <-p.closed:
+		session.initErr = net.ErrClosed
 		return
 	default:
 	}
-	forwarder, err := p.local.newUDPForwarder(p, session.clientAddr, session.tokenIP, session.destAddr)
+	forwarder, err := p.local.newUDPForwarder(p, session)
 
 	p.mu.Lock()
 	current := p.sessions[session.key] == session
 	if current {
 		session.forwarder = forwarder
 		session.initErr = err
+		if err == nil && forwarder != nil {
+			session.readyFlag.Store(true)
+		}
+	} else {
+		session.initErr = errSessionEvicted
 	}
 	p.mu.Unlock()
 
@@ -270,9 +424,8 @@ func (p *UDPProxy) initSession(session *udpSession) {
 	}
 }
 
-func (p *UDPProxy) sendToClient(payload []byte, tokenIP net.IP, clientAddr *net.UDPAddr) error {
-	cm := &ipv4.ControlMessage{Src: tokenIP.To4()}
-	_, err := p.packetConn.WriteTo(payload, cm, clientAddr)
+func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.AddrPort) error {
+	_, _, err := p.conn.WriteMsgUDPAddrPort(payload, tokenOOB, client)
 	return err
 }
 
@@ -304,10 +457,12 @@ func (p *UDPProxy) gcLoop() {
 
 func (p *UDPProxy) closeIdleSessions(now time.Time) {
 	var expired []*udpSession
+	nowNano := now.UnixNano()
+	maxIdleNano := udpSessionIdle.Nanoseconds()
 
 	p.mu.Lock()
 	for key, session := range p.sessions {
-		if now.Sub(session.lastSeen) > udpSessionIdle {
+		if nowNano-session.lastSeen.Load() > maxIdleNano {
 			delete(p.sessions, key)
 			expired = append(expired, session)
 		}
@@ -315,7 +470,9 @@ func (p *UDPProxy) closeIdleSessions(now time.Time) {
 	p.mu.Unlock()
 
 	for _, session := range expired {
-		log.Infof("UDP proxy session idle timeout: %s -> %s", session.clientAddr.String(), session.destAddr)
+		if logEnabled() {
+			log.Infof("UDP proxy session idle timeout: %s -> %s", session.client.String(), session.dest.String())
+		}
 		if session.forwarder != nil {
 			_ = session.forwarder.Close()
 		}
@@ -323,51 +480,44 @@ func (p *UDPProxy) closeIdleSessions(now time.Time) {
 	p.local.udpRoutes.SweepIdle(now, udpSessionIdle)
 }
 
-func (l *Local) newUDPForwarder(proxy *UDPProxy, clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (udpForwarder, error) {
+func (l *Local) newUDPForwarder(proxy *UDPProxy, session *udpSession) (udpForwarder, error) {
 	switch l.selectMode {
 	case OnlyHTTPProxyMode:
 		return nil, fmt.Errorf("HTTP proxy mode does not support UDP")
 	case DirectMode:
-		return newDirectUDPForwarder(proxy, clientAddr, tokenIP, destAddr)
+		return newDirectUDPForwarder(proxy, session)
 	case OnlySocks5Mode:
-		return l.newSocks5UDPForwarder(proxy, clientAddr, tokenIP, destAddr)
+		return l.newSocks5UDPForwarder(proxy, session)
 	default:
 		if l.socks5Addr != "" {
-			forwarder, err := l.newSocks5UDPForwarder(proxy, clientAddr, tokenIP, destAddr)
+			forwarder, err := l.newSocks5UDPForwarder(proxy, session)
 			if err == nil {
 				return forwarder, nil
 			}
-			log.Infof("SOCKS5 UDP associate failed for %s, fallback direct: %s", destAddr, err.Error())
+			log.Infof("SOCKS5 UDP associate failed for %s, fallback direct: %s", session.dest.String(), err.Error())
 		}
-		return newDirectUDPForwarder(proxy, clientAddr, tokenIP, destAddr)
+		return newDirectUDPForwarder(proxy, session)
 	}
 }
 
 type directUDPForwarder struct {
-	proxy      *UDPProxy
-	clientAddr *net.UDPAddr
-	tokenIP    net.IP
-	conn       *net.UDPConn
+	proxy   *UDPProxy
+	session *udpSession
+	conn    *net.UDPConn
 
 	closeOnce sync.Once
-	closed    chan struct{}
 }
 
-func newDirectUDPForwarder(proxy *UDPProxy, clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (udpForwarder, error) {
-	destUDPAddr, err := net.ResolveUDPAddr("udp", destAddr)
-	if err != nil {
-		return nil, fmt.Errorf("resolve UDP destination %q: %w", destAddr, err)
-	}
+func newDirectUDPForwarder(proxy *UDPProxy, session *udpSession) (udpForwarder, error) {
+	destUDPAddr := net.UDPAddrFromAddrPort(session.dest)
 	conn, err := net.DialUDP("udp", nil, destUDPAddr)
 	if err != nil {
-		return nil, fmt.Errorf("dial UDP destination %q: %w", destAddr, err)
+		return nil, fmt.Errorf("dial UDP destination %q: %w", session.dest.String(), err)
 	}
 	f := &directUDPForwarder{
-		proxy:      proxy,
-		clientAddr: cloneUDPAddr(clientAddr),
-		tokenIP:    cloneIP(tokenIP),
-		conn:       conn,
-		closed:     make(chan struct{}),
+		proxy:   proxy,
+		session: session,
+		conn:    conn,
 	}
 	go f.readLoop()
 	return f, nil
@@ -381,35 +531,30 @@ func (f *directUDPForwarder) Write(payload []byte) error {
 func (f *directUDPForwarder) Close() error {
 	var err error
 	f.closeOnce.Do(func() {
-		close(f.closed)
 		err = f.conn.Close()
 	})
 	return err
 }
 
 func (f *directUDPForwarder) readLoop() {
-	buf := make([]byte, udpPacketMaxSize)
+	bufPtr := getUDPBuf()
+	defer putUDPBuf(bufPtr)
+	buf := (*bufPtr)[:udpPacketMaxSize]
 	for {
-		select {
-		case <-f.closed:
-			return
-		default:
-		}
-		if err := f.conn.SetReadDeadline(time.Now().Add(udpSessionReadLimit)); err != nil {
-			return
-		}
 		n, err := f.conn.Read(buf)
 		if err != nil {
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				continue
-			}
 			if !errors.Is(err, net.ErrClosed) {
 				log.Errorf("UDP direct read err: %s", err.Error())
+				f.proxy.removeSession(f.session)
 			}
 			return
 		}
-		if err := f.proxy.sendToClient(buf[:n], f.tokenIP, f.clientAddr); err != nil {
-			log.Errorf("UDP proxy response write to %s err: %s", f.clientAddr.String(), err.Error())
+		f.session.touch(time.Now())
+		if err := f.proxy.sendToClient(buf[:n], f.session.tokenOOB, f.session.client); err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				log.Errorf("UDP proxy response write to %s err: %s", f.session.client.String(), err.Error())
+				f.proxy.removeSession(f.session)
+			}
 			return
 		}
 	}
@@ -418,34 +563,14 @@ func (f *directUDPForwarder) readLoop() {
 func makeUDPSessionKey(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) udpSessionKey {
 	client := clientAddr.AddrPort()
 	token, _ := ipToToken(tokenIP)
+	dest, _ := netip.ParseAddrPort(destAddr)
 	return udpSessionKey{
-		client:   netip.AddrPortFrom(client.Addr().Unmap(), client.Port()),
-		token:    token,
-		destAddr: destAddr,
+		client: netip.AddrPortFrom(client.Addr().Unmap(), client.Port()),
+		token:  token,
+		dest:   dest,
 	}
 }
 
-func isManagedLoopbackToken(ip net.IP) bool {
-	token, ok := ipToToken(ip)
-	return ok && token >= loopbackStartToken && token <= loopbackEndToken
-}
-
-func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
-	if addr == nil {
-		return nil
-	}
-	return &net.UDPAddr{
-		IP:   cloneIP(addr.IP),
-		Port: addr.Port,
-		Zone: addr.Zone,
-	}
-}
-
-func cloneIP(ip net.IP) net.IP {
-	if ip == nil {
-		return nil
-	}
-	out := make(net.IP, len(ip))
-	copy(out, ip)
-	return out
+func isManagedLoopbackTokenValue(token uint32) bool {
+	return token >= loopbackStartToken && token <= loopbackEndToken
 }
