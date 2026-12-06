@@ -411,14 +411,15 @@ static bool ip4_is_ignore(uint32_t ip)
 
 static bool ip6_is_ignore(const uint8_t *ip)
 {
-	const struct in6_addr *addr = (const struct in6_addr *)ip;
+	struct in6_addr addr;
 
-	if (IN6_IS_ADDR_V4MAPPED(addr)) {
+	memcpy(&addr, ip, sizeof(addr));
+	if (IN6_IS_ADDR_V4MAPPED(&addr)) {
 		uint32_t v4;
 		memcpy(&v4, ip + 12, sizeof(v4));
 		return ip4_is_ignore(v4);
 	}
-	if (IGNORE_LOCAL && IN6_IS_ADDR_LOOPBACK(addr))
+	if (IGNORE_LOCAL && IN6_IS_ADDR_LOOPBACK(&addr))
 		return true;
 	if (BLACKLIST_IP && cidr6_trie_lookup(BLACKLIST_IP, ip))
 		return true;
@@ -432,10 +433,16 @@ static bool ip6_is_ignore(const uint8_t *ip)
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_X86_64
 #elif defined(__i386__)
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_I386
-#elif defined(__aarch64__) || defined(__arm64__)
+#elif (defined(__aarch64__) || defined(__arm64__)) && !defined(__AARCH64EB__)
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_AARCH64
 #elif defined(__arm__)
+#if defined(__ARMEB__)
+#ifdef AUDIT_ARCH_ARMEB
+#define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_ARMEB
+#endif
+#else
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_ARM
+#endif
 #endif
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -834,11 +841,15 @@ static unsigned int pinned_udp_slot(sa_family_t family, const void *ip,
 				    uint16_t port)
 {
 	uint32_t h = (uint32_t)family ^ ((uint32_t)port << 16);
-	const uint32_t *w = (const uint32_t *)ip;
+	uint32_t w[4];
 
-	h ^= w[0];
-	if (family == AF_INET6)
-		h ^= w[1] ^ w[2] ^ w[3];
+	if (family == AF_INET6) {
+		memcpy(w, ip, sizeof(w));
+		h ^= w[0] ^ w[1] ^ w[2] ^ w[3];
+	} else {
+		memcpy(w, ip, sizeof(w[0]));
+		h ^= w[0];
+	}
 	h ^= h >> 16;
 	h *= 0x85ebca6bU;
 	h ^= h >> 13;
@@ -1198,6 +1209,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		unsigned long a = (unsigned long)msgs[k].msg_hdr.msg_name;
 		long alen = (long)msgs[k].msg_hdr.msg_namelen;
 		size_t rlen;
+		bool dup = false;
 
 		if (a == 0 || alen < (long)sizeof(struct sockaddr_in))
 			continue;
@@ -1205,12 +1217,20 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		       sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
 		if (a > ULONG_MAX - rlen)
 			return false;
-		/* Bail to sequential path on any shared/overlapping buffer. */
+		/* Deduplicate identical destination buffers (keeping the first
+		 * message index for retention settlement); bail to sequential
+		 * on any partial overlap or differing read length. */
 		for (unsigned int p = 0; p < ncand; p++) {
+			if (a == addrs[p] && rlen == read_lens[p]) {
+				dup = true;
+				break;
+			}
 			if (a < addrs[p] + read_lens[p] &&
 			    addrs[p] < a + rlen)
 				return false;
 		}
+		if (dup)
+			continue;
 		addrs[ncand] = a;
 		read_lens[ncand] = rlen;
 		msg_indices[ncand] = base_index + k;
@@ -1221,10 +1241,15 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		read_total += rlen;
 		ncand++;
 	}
-	if (ncand <= 1)
+	if (ncand == 0)
+		return true;
+	if (ncand == 1) {
+		if (getdata(pinfp->pid, addrs[0], &dests[0].sa, read_lens[0]) < 0)
+			return false;
+	} else if (getdata_iov(pinfp->pid, read_local, read_remote, ncand,
+			       read_total) < 0) {
 		return false;
-	if (getdata_iov(pinfp->pid, read_local, read_remote, ncand, read_total) < 0)
-		return false;
+	}
 
 	union {
 		struct sockaddr_in v4;
@@ -1286,8 +1311,12 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 				dest->family, dest_raw_ip(dest), dest->port,
 				may_retain);
 			token = (uint32_t)(reserved & UDP_RESERVE_TOKEN_MASK);
-			if (token == 0)
+			if (token == 0) {
+				char ipbuf[INET6_ADDRSTRLEN];
+				fprintf(stderr, "graftcp reserve UDP failed for %s:%d\n",
+					format_dest_ip(dest, ipbuf), dest->port);
 				continue;
+			}
 			if (reserved & UDP_RESERVE_PINNED)
 				store_pinned_udp_cache(dest, token);
 			no_finish = (reserved & UDP_RESERVE_NO_FINISH) != 0;
@@ -1324,7 +1353,8 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	if (nwrite == 0)
 		return true;
 
-	if (putdata_iov(pinfp->pid, write_local, write_remote, nwrite, write_total) == 0) {
+	if (nwrite > 1 &&
+	    putdata_iov(pinfp->pid, write_local, write_remote, nwrite, write_total) == 0) {
 		for (unsigned int w = 0; w < nwrite; w++) {
 			if (finish_tokens[w] != 0) {
 				if (finish_retained[w])
@@ -1391,12 +1421,12 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 	unsigned long addr = base_addr;
 	while (i < count && addr <= ULONG_MAX - sizeof(struct mmsghdr)) {
 		unsigned int chunk = count - i;
-		unsigned int max_fit = (unsigned int)((ULONG_MAX - addr) / sizeof(struct mmsghdr));
+		unsigned long max_fit = (ULONG_MAX - addr) / sizeof(struct mmsghdr);
 
 		if (chunk > 64)
 			chunk = 64;
 		if (max_fit < chunk)
-			chunk = max_fit == 0 ? 1 : max_fit;
+			chunk = max_fit == 0 ? 1U : (unsigned int)max_fit;
 
 		ssize_t got = -1;
 		unsigned int bulk_have = 0;
@@ -1529,7 +1559,8 @@ static void dup2_pre_handle(struct proc_info *pinfp,
 
 	if (oldfd == newfd)
 		return;
-	if (!is_tracked_socket_fd(pinfp, oldfd) &&
+	if (!tracked_socket_table_shared(pinfp) &&
+	    !is_tracked_socket_fd(pinfp, oldfd) &&
 	    !is_tracked_socket_fd(pinfp, newfd))
 		return;
 	pinfp->exit_op = EXIT_DUP;
@@ -1969,8 +2000,7 @@ static int trace_syscall_entering(struct proc_info *pinfp)
 		unsigned int flags = (unsigned int)info.args[2];
 
 		if (tracked_socket_count(pinfp) > 0 ||
-		    ((flags & GRAFTCP_CLOSE_RANGE_UNSHARE) != 0 &&
-		     tracked_socket_table_shared(pinfp))) {
+		    tracked_socket_table_shared(pinfp)) {
 			pinfp->exit_op = EXIT_CLOSE_RANGE;
 			pinfp->pending.close_range.first = (unsigned int)info.args[0];
 			pinfp->pending.close_range.last = (unsigned int)info.args[1];

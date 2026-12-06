@@ -201,6 +201,40 @@ func TestSendmmsgUDP(t *testing.T) {
 		}
 	})
 
+	t.Run("shared-dest", func(t *testing.T) {
+		registry, port := startDirectUDPProxy(t)
+		upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer upstream.Close()
+
+		received := make(chan int, 1)
+		go func() {
+			var b [16]byte
+			got := 0
+			_ = upstream.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for got < 16 {
+				n, _, err := upstream.ReadFromUDP(b[:])
+				if err != nil {
+					break
+				}
+				if n == 1 {
+					got++
+				}
+			}
+			received <- got
+		}()
+
+		targetPort := strconv.Itoa(upstream.LocalAddr().(*net.UDPAddr).Port)
+		if code := traceUDPProbe(t, registry, strconv.Itoa(port), probe, "shared-dest", targetPort); code != 0 {
+			t.Fatalf("probe failed at step %d", code)
+		}
+		if got := <-received; got != 16 {
+			t.Fatalf("upstream received %d packets, want 16", got)
+		}
+	})
+
 	t.Run("dns", func(t *testing.T) {
 		dns, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {

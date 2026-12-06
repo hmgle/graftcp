@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/udp.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -88,6 +89,28 @@ int main(int argc, char **argv)
 	alarm(10);
 	if (argc == 2 && strcmp(argv[1], "page-end-ipv6") == 0)
 		return page_end_ipv6();
+	if (argc == 3 && strcmp(argv[1], "shared-dest") == 0) {
+		struct sockaddr_in dst = loopback(atoi(argv[2]));
+		struct sockaddr_in orig = dst;
+		struct mmsghdr batch[16];
+		struct iovec parts[16];
+		char payloads[16];
+
+		fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (fd < 0)
+			return 1;
+		for (int i = 0; i < 16; i++) {
+			payloads[i] = (char)('a' + i);
+			parts[i].iov_base = &payloads[i];
+			parts[i].iov_len = 1;
+			batch[i] = to(&dst, &parts[i]);
+		}
+		if (sendmmsg(fd, batch, 16, 0) != 16)
+			return 2;
+		if (memcmp(&dst, &orig, sizeof(dst)) != 0)
+			return 3;
+		return 0;
+	}
 
 	fd = socket(AF_INET, SOCK_DGRAM, 0);
 #define RESTORED() (!memcmp(&a, &a0, sizeof(a)) && !memcmp(&b, &b0, sizeof(b)) && \
