@@ -2,6 +2,7 @@ package local
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -175,5 +176,48 @@ func TestDNSProxyReusesPersistentTCPConnectionAndRetriesClosedPool(t *testing.T)
 	}
 	if got := accepts.Load(); got != 2 {
 		t.Fatalf("upstream TCP accepts = %d, want 2 (2 reused + 1 retry)", got)
+	}
+}
+
+func TestDNSProxyReleaseEvictsExpiredPoolEntries(t *testing.T) {
+	p := &DNSProxy{}
+	old1A, old1B := net.Pipe()
+	old2A, old2B := net.Pipe()
+	freshA, freshB := net.Pipe()
+	newA, newB := net.Pipe()
+	defer old1B.Close()
+	defer old2B.Close()
+	defer freshB.Close()
+	defer newB.Close()
+
+	stale := time.Now().Add(-dnsPoolIdleTTL - time.Second)
+	p.pool = []pooledDNSConn{
+		{conn: old1A, lastUsed: stale},
+		{conn: old2A, lastUsed: stale},
+		{conn: freshA, lastUsed: time.Now()},
+	}
+
+	p.releaseTCPConn(newA)
+
+	p.mu.Lock()
+	poolLen := len(p.pool)
+	p.mu.Unlock()
+	if poolLen != 2 {
+		t.Fatalf("pool length after evicting expired prefix = %d, want 2", poolLen)
+	}
+	// Evicted connections must be closed promptly.
+	for i, peer := range []net.Conn{old1B, old2B} {
+		_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+		var b [1]byte
+		if _, err := peer.Read(b[:]); !errors.Is(err, io.EOF) {
+			t.Fatalf("expired conn %d peer Read() = %v, want EOF", i, err)
+		}
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if _, _, err := p.acquireTCPConn(false); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("acquireTCPConn(false) after Close() = %v, want net.ErrClosed", err)
 	}
 }

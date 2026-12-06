@@ -244,6 +244,41 @@ func (r *DatagramRouteRegistry) ReserveAddrPort(dest netip.AddrPort) (uint32, er
 	return r.register(dest, true)
 }
 
+const routeRefreshInterval = int64(time.Second)
+
+func (route *datagramRoute) touchIfStale(nowNano int64) {
+	if prev := route.lastSeenNano.Load(); nowNano < prev || nowNano-prev >= routeRefreshInterval {
+		route.lastSeenNano.Store(nowNano)
+	}
+}
+
+func (r *DatagramRouteRegistry) ensureMapsLocked() {
+	if r.transient == nil {
+		r.transient = make(map[uint32]*datagramRoute)
+	}
+	if r.tokens == nil {
+		r.tokens = make(map[netip.AddrPort]uint32)
+	}
+}
+
+func (r *DatagramRouteRegistry) allocTokenLocked(dest netip.AddrPort) (uint32, error) {
+	if len(r.tokens) >= int(r.allocator.rangeSize) {
+		return 0, fmt.Errorf("datagram route registry token range is exhausted")
+	}
+	var tok uint32
+	for {
+		tok = r.allocator.nextToken()
+		if _, occupied := r.transient[tok]; occupied {
+			continue
+		}
+		if _, occupied := r.pinned[tok]; !occupied {
+			break
+		}
+	}
+	r.tokens[dest] = tok
+	return tok, nil
+}
+
 // ReserveAddrPortFast obtains a token for a UDP rewrite. When alreadyActive is
 // true, the route is already pinned or committed (and refreshed), so the caller
 // does not need to call FinishRewrite (or StartUse/FinishUse when pinned).
@@ -257,12 +292,7 @@ func (r *DatagramRouteRegistry) ReserveAddrPortFast(dest netip.AddrPort, mayReta
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.transient == nil {
-		r.transient = make(map[uint32]*datagramRoute)
-	}
-	if r.tokens == nil {
-		r.tokens = make(map[netip.AddrPort]uint32)
-	}
+	r.ensureMapsLocked()
 
 	tok, ok := r.tokens[dest]
 	if ok {
@@ -271,23 +301,14 @@ func (r *DatagramRouteRegistry) ReserveAddrPortFast(dest netip.AddrPort, mayReta
 		}
 		route := r.transient[tok]
 		if !mayRetain && route != nil && route.committed {
-			route.lastSeenNano.Store(time.Now().UnixNano())
+			route.touchIfStale(time.Now().UnixNano())
 			return tok, true, false, nil
 		}
 	} else {
-		if len(r.tokens) >= int(r.allocator.rangeSize) {
-			return 0, false, false, fmt.Errorf("datagram route registry token range is exhausted")
+		tok, err = r.allocTokenLocked(dest)
+		if err != nil {
+			return 0, false, false, err
 		}
-		for {
-			tok = r.allocator.nextToken()
-			if _, occupied := r.transient[tok]; occupied {
-				continue
-			}
-			if _, occupied := r.pinned[tok]; !occupied {
-				break
-			}
-		}
-		r.tokens[dest] = tok
 	}
 
 	route := r.transient[tok]
@@ -306,12 +327,7 @@ func (r *DatagramRouteRegistry) register(dest netip.AddrPort, reserve bool) (uin
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.transient == nil {
-		r.transient = make(map[uint32]*datagramRoute)
-	}
-	if r.tokens == nil {
-		r.tokens = make(map[netip.AddrPort]uint32)
-	}
+	r.ensureMapsLocked()
 
 	token, ok := r.tokens[dest]
 	if ok {
@@ -319,19 +335,11 @@ func (r *DatagramRouteRegistry) register(dest netip.AddrPort, reserve bool) (uin
 			return token, nil
 		}
 	} else {
-		if len(r.tokens) >= int(r.allocator.rangeSize) {
-			return 0, fmt.Errorf("datagram route registry token range is exhausted")
+		var err error
+		token, err = r.allocTokenLocked(dest)
+		if err != nil {
+			return 0, err
 		}
-		for {
-			token = r.allocator.nextToken()
-			if _, occupied := r.transient[token]; occupied {
-				continue
-			}
-			if _, occupied := r.pinned[token]; !occupied {
-				break
-			}
-		}
-		r.tokens[dest] = token
 	}
 
 	route := r.transient[token]
@@ -431,7 +439,7 @@ func (r *DatagramRouteRegistry) LookupToken(token uint32) (netip.AddrPort, bool)
 		return netip.AddrPort{}, false
 	}
 	if route.committed {
-		route.lastSeenNano.Store(time.Now().UnixNano())
+		route.touchIfStale(time.Now().UnixNano())
 	}
 	dest := route.dest
 	r.mu.RUnlock()

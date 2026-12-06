@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 	"testing"
@@ -261,4 +262,75 @@ func (s *fakeSocks5UDPServer) serveUDP(t *testing.T, response []byte) {
 		return
 	}
 	_, _ = s.udpConn.WriteToUDP(packet, addr)
+}
+
+func TestListenSocks5UDPUnmapsIPv4MappedIPv6(t *testing.T) {
+	conn, err := listenSocks5UDP("[::ffff:127.0.0.1]:1080")
+	if err != nil {
+		t.Fatalf("listenSocks5UDP() error = %v", err)
+	}
+	defer conn.Close()
+
+	addr := conn.LocalAddr().(*net.UDPAddr)
+	if addr.IP.To4() == nil {
+		t.Fatalf("listenSocks5UDP() bound %s, want IPv4 socket", addr.String())
+	}
+}
+
+func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientUDP.Close()
+
+	relayAP := relay.LocalAddr().(*net.UDPAddr).AddrPort()
+	dest := netip.MustParseAddrPort("[2001:db8::1]:5353")
+	var hdr [socks5UDPMaxHeaderLen]byte
+	hdrLen, err := encodeSocks5UDPHeader(dest, hdr[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &socks5UDPForwarder{
+		header:    hdr,
+		headerLen: hdrLen,
+		association: &socks5UDPAssociation{
+			udp:       clientUDP,
+			relayAddr: netip.AddrPortFrom(relayAP.Addr().Unmap(), relayAP.Port()),
+		},
+	}
+
+	payload := []byte("headroom-payload")
+	buf := make([]byte, socks5UDPMaxHeaderLen+len(payload))
+	copy(buf[socks5UDPMaxHeaderLen:], payload)
+
+	if err := f.WriteWithHeadroom(buf, socks5UDPMaxHeaderLen, len(payload)); err != nil {
+		t.Fatalf("WriteWithHeadroom() error = %v", err)
+	}
+	_ = relay.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 128)
+	n, _, err := relay.ReadFromUDP(got)
+	if err != nil {
+		t.Fatalf("relay.ReadFromUDP() error = %v", err)
+	}
+	if !bytes.Equal(got[:hdrLen], hdr[:hdrLen]) {
+		t.Fatalf("SOCKS5 header = %x, want %x", got[:hdrLen], hdr[:hdrLen])
+	}
+	if !bytes.Equal(got[hdrLen:n], payload) {
+		t.Fatalf("SOCKS5 payload = %q, want %q", got[hdrLen:n], payload)
+	}
+
+	// Insufficient headroom falls back to Write cleanly.
+	if err := f.WriteWithHeadroom(payload, 0, len(payload)); err != nil {
+		t.Fatalf("WriteWithHeadroom(headroom=0) error = %v", err)
+	}
+	n, _, err = relay.ReadFromUDP(got)
+	if err != nil || !bytes.Equal(got[hdrLen:n], payload) {
+		t.Fatalf("fallback payload = %q, err = %v", got[hdrLen:n], err)
+	}
 }

@@ -138,6 +138,7 @@ func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
 		p.mu.Lock()
 		for len(p.pool) > 0 {
 			last := p.pool[len(p.pool)-1]
+			p.pool[len(p.pool)-1] = pooledDNSConn{}
 			p.pool = p.pool[:len(p.pool)-1]
 			if now.Sub(last.lastUsed) <= dnsPoolIdleTTL {
 				p.mu.Unlock()
@@ -157,6 +158,13 @@ func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
 		if closed {
 			return nil, false, net.ErrClosed
 		}
+	} else {
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return nil, false, net.ErrClosed
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), dnsTCPTimeout)
@@ -173,14 +181,38 @@ func (p *DNSProxy) releaseTCPConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	now := time.Now()
+	var expired []net.Conn
+
 	p.mu.Lock()
+	// Trim expired entries from the oldest (front) end of the LIFO pool so
+	// idle sockets at the bottom do not linger or consume pool capacity.
+	evict := 0
+	for evict < len(p.pool) && now.Sub(p.pool[evict].lastUsed) > dnsPoolIdleTTL {
+		expired = append(expired, p.pool[evict].conn)
+		evict++
+	}
+	if evict > 0 {
+		remaining := copy(p.pool, p.pool[evict:])
+		for i := remaining; i < len(p.pool); i++ {
+			p.pool[i] = pooledDNSConn{}
+		}
+		p.pool = p.pool[:remaining]
+	}
 	if p.closed || len(p.pool) >= dnsPoolMaxIdle {
 		p.mu.Unlock()
+		for _, c := range expired {
+			_ = c.Close()
+		}
 		_ = conn.Close()
 		return
 	}
-	p.pool = append(p.pool, pooledDNSConn{conn: conn, lastUsed: time.Now()})
+	p.pool = append(p.pool, pooledDNSConn{conn: conn, lastUsed: now})
 	p.mu.Unlock()
+
+	for _, c := range expired {
+		_ = c.Close()
+	}
 }
 
 func (p *DNSProxy) serve(conn *net.UDPConn) {

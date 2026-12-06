@@ -18,13 +18,14 @@ const (
 	udpPacketConcurrency = 1024
 	udpSessionIdle       = 2 * time.Minute
 	udpSessionGCPeriod   = 30 * time.Second
+	sessionTouchInterval = int64(time.Second)
 )
 
 var errSessionEvicted = errors.New("UDP session evicted before initialization completed")
 
 var udpBufPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, udpPacketMaxSize+22)
+		buf := make([]byte, udpPacketMaxSize+socks5UDPMaxHeaderLen)
 		return &buf
 	},
 }
@@ -34,7 +35,7 @@ func getUDPBuf() *[]byte {
 }
 
 func putUDPBuf(p *[]byte) {
-	if p != nil && cap(*p) >= udpPacketMaxSize {
+	if p != nil && cap(*p) >= udpPacketMaxSize+socks5UDPMaxHeaderLen {
 		udpBufPool.Put(p)
 	}
 }
@@ -42,6 +43,17 @@ func putUDPBuf(p *[]byte) {
 type udpForwarder interface {
 	Write([]byte) error
 	Close() error
+}
+
+type headroomUDPForwarder interface {
+	WriteWithHeadroom(buf []byte, headroom, payloadLen int) error
+}
+
+func writeForwarderWithHeadroom(f udpForwarder, buf []byte, headroom, payloadLen int) error {
+	if hw, ok := f.(headroomUDPForwarder); ok {
+		return hw.WriteWithHeadroom(buf, headroom, payloadLen)
+	}
+	return f.Write(buf[headroom : headroom+payloadLen])
 }
 
 type udpSessionKey struct {
@@ -66,6 +78,13 @@ type udpSession struct {
 
 func (s *udpSession) touch(now time.Time) {
 	s.lastSeen.Store(now.UnixNano())
+}
+
+func (s *udpSession) touchIfStale(now time.Time) {
+	nowNano := now.UnixNano()
+	if prev := s.lastSeen.Load(); nowNano < prev || nowNano-prev >= sessionTouchInterval {
+		s.lastSeen.Store(nowNano)
+	}
 }
 
 // UDPProxy forwards local UDP packets to their registered destinations.
@@ -214,10 +233,10 @@ func (p *UDPProxy) Close() error {
 }
 
 func (p *UDPProxy) serve() {
-	buf := make([]byte, udpPacketMaxSize)
+	buf := make([]byte, socks5UDPMaxHeaderLen+udpPacketMaxSize)
 	oob := make([]byte, pktinfoOOBSpace)
 	for {
-		n, oobn, _, src, err := p.conn.ReadMsgUDPAddrPort(buf, oob)
+		n, oobn, _, src, err := p.conn.ReadMsgUDPAddrPort(buf[socks5UDPMaxHeaderLen:], oob)
 		if err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				log.Errorf("UDP proxy read err: %s", err.Error())
@@ -255,8 +274,8 @@ func (p *UDPProxy) serve() {
 		session := p.sessions[key]
 		p.mu.RUnlock()
 		if session != nil && session.readyFlag.Load() {
-			session.touch(time.Now())
-			if err := session.forwarder.Write(buf[:n]); err != nil {
+			session.touchIfStale(time.Now())
+			if err := writeForwarderWithHeadroom(session.forwarder, buf, socks5UDPMaxHeaderLen, n); err != nil {
 				if logEnabled() {
 					log.Errorf("UDP proxy write for %s -> %s err: %s",
 						client.String(), dest.String(), err.Error())
@@ -269,14 +288,13 @@ func (p *UDPProxy) serve() {
 		select {
 		case p.packetSem <- struct{}{}:
 			pktBuf := getUDPBuf()
-			payload := (*pktBuf)[:n]
-			copy(payload, buf[:n])
+			copy((*pktBuf)[socks5UDPMaxHeaderLen:socks5UDPMaxHeaderLen+n], buf[socks5UDPMaxHeaderLen:socks5UDPMaxHeaderLen+n])
 			go func() {
 				defer func() {
 					putUDPBuf(pktBuf)
 					<-p.packetSem
 				}()
-				p.handlePacketResolved(client, token, dest, payload)
+				p.handlePacketResolved(client, token, dest, *pktBuf, socks5UDPMaxHeaderLen, n)
 			}()
 		default:
 			if logEnabled() {
@@ -302,10 +320,10 @@ func (p *UDPProxy) handlePacket(clientAddr *net.UDPAddr, tokenIP net.IP, payload
 	}
 	ap := clientAddr.AddrPort()
 	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	p.handlePacketResolved(client, token, dest, payload)
+	p.handlePacketResolved(client, token, dest, payload, 0, len(payload))
 }
 
-func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, dest netip.AddrPort, payload []byte) {
+func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, dest netip.AddrPort, buf []byte, headroom, payloadLen int) {
 	session, err := p.getSessionAddrPort(client, token, dest)
 	if err != nil {
 		if !errors.Is(err, net.ErrClosed) && logEnabled() {
@@ -324,7 +342,7 @@ func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, des
 		}
 		return
 	}
-	if err := session.forwarder.Write(payload); err != nil {
+	if err := writeForwarderWithHeadroom(session.forwarder, buf, headroom, payloadLen); err != nil {
 		if logEnabled() {
 			log.Errorf("UDP proxy write for %s -> %s err: %s", client.String(), dest.String(), err.Error())
 		}
@@ -549,7 +567,7 @@ func (f *directUDPForwarder) readLoop() {
 			}
 			return
 		}
-		f.session.touch(time.Now())
+		f.session.touchIfStale(time.Now())
 		if err := f.proxy.sendToClient(buf[:n], f.session.tokenOOB, f.session.client); err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				log.Errorf("UDP proxy response write to %s err: %s", f.session.client.String(), err.Error())

@@ -92,6 +92,9 @@ func (h *httpDialer) Dial(network, addr string) (net.Conn, error) {
 }
 
 func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if addr == "" || strings.ContainsAny(addr, "\r\n \t") {
+		return nil, fmt.Errorf("invalid HTTP CONNECT target %q", addr)
+	}
 	conn, err := (proxyHandshakeTransport{h.forward}).DialContext(ctx, "tcp", h.host)
 	if err != nil {
 		return nil, err

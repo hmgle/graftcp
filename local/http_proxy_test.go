@@ -344,3 +344,22 @@ func TestBufferedConnImplementsWriterToAndReaderFrom(t *testing.T) {
 		t.Fatal("bufferedConn does not implement io.ReaderFrom")
 	}
 }
+
+func TestHTTPProxyRejectsInvalidTargetAddr(t *testing.T) {
+	called := false
+	dialer := &httpDialer{
+		host: "proxy.test:8080",
+		forward: dialerFunc(func(network, addr string) (net.Conn, error) {
+			called = true
+			return nil, errors.New("should not dial")
+		}),
+	}
+	for _, bad := range []string{"", "target:443\r\nX-Injected: 1", "target:443 HTTP/1.1", "target:443\n"} {
+		if _, err := dialer.Dial("tcp", bad); err == nil {
+			t.Fatalf("Dial(%q) unexpectedly succeeded", bad)
+		}
+	}
+	if called {
+		t.Fatal("forward dialer was called for invalid target address")
+	}
+}
