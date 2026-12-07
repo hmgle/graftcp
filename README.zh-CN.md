@@ -120,7 +120,7 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
 
 对 IPv6 `connect(2)`，当前实现会改写为 IPv4-mapped Loopback 地址 `::ffff:127.x.y.z`，从而复用同一套 token 路由逻辑。
 
-启用 DNS 代理时，`graftcp` 还会启动一个内嵌 UDP DNS listener（IPv6 回环可用时会独立绑定 `[::1]` 端口，否则回退到 IPv4 DNS 端口对应的 `::ffff:127.0.0.1`）。UDP `connect()`、`sendto()`、`sendmsg()` 和 `sendmmsg()` 中端口为 53 的目标地址会被改写到这个 listener，每个 DNS payload 再通过同一套 SOCKS5 / HTTP / direct 选择策略，以 TCP 方式转发到配置的上游 DNS 服务器。DNS sockaddr 改写会在 syscall 返回后刻意保留，使 musl 这类会用发送侧 sockaddr 缓冲区校验响应来源的 resolver，继续把内嵌 DNS proxy 视为预期 peer。当 `sendmmsg()` 部分成功或失败时，仅内核确定未触达的尾部 DNS 条目会被恢复；返回短计数 `n > 0` 时的第 `n + 1` 条（以及返回 `EFAULT` 时的第 1 条）因内核可能已发送却在回写 `msg_len` 时出错，即便实际发送失败也会保守保留改写。
+启用 DNS 代理时，`graftcp` 还会启动一个内嵌 UDP DNS listener（IPv6 回环可用时会独立绑定 `[::1]` 端口，否则回退到 IPv4 DNS 端口对应的 `::ffff:127.0.0.1`）。UDP `connect()`、`sendto()`、`sendmsg()` 和 `sendmmsg()` 中端口为 53 的目标地址会被改写到这个 listener，每个 DNS payload 再通过同一套 SOCKS5 / HTTP / direct 选择策略，以 TCP 方式转发到配置的上游 DNS 服务器。DNS sockaddr 改写会在 syscall 返回后刻意保留，使 musl 这类会用发送侧 sockaddr 缓冲区校验响应来源的 resolver，继续把内嵌 DNS proxy 视为预期 peer。
 
 启用通用 UDP 代理时，`graftcp` 会启动另一个内嵌 UDP listener。UDP `connect()`、`sendto()`、`sendmsg()` 和 `sendmmsg()` 的目标地址会被改写成 loopback token endpoint；内嵌 listener 再把 token 映射回原始目标地址，并在选中 SOCKS5 时通过 SOCKS5 UDP ASSOCIATE 转发，或在 `direct` 模式和 fallback 场景下用 direct UDP 转发。
 

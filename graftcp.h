@@ -135,7 +135,6 @@ struct saved_sockaddr {
 	unsigned char data[sizeof(struct sockaddr_in6)];
 	uint32_t token;		/* nonzero if the kernel may retain it */
 	unsigned int index;	/* first message sent to this address */
-	bool is_dns;		/* restore only if unattempted by kernel */
 };
 
 enum tracee_queue_state {

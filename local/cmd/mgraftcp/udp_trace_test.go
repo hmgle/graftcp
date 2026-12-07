@@ -433,26 +433,53 @@ func TestSendmmsgRouting(t *testing.T) {
 			}
 		})
 	}
-	t.Run("concurrent-exposed-route", func(t *testing.T) {
-		proxyListener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	for _, mode := range []string{"concurrent"} {
+		t.Run(mode, func(t *testing.T) {
+			proxyListener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer proxyListener.Close()
+			port := strconv.Itoa(proxyListener.LocalAddr().(*net.UDPAddr).Port)
+			registry := local.NewDatagramRouteRegistry()
+
+			if code := traceUDPProbe(t, registry, port, probe, mode, port); code != 0 {
+				t.Fatalf("tracee exit status = %d", code)
+			}
+			if err := proxyListener.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var tokenBytes [4]byte
+			n, _, err := proxyListener.ReadFromUDP(tokenBytes[:])
+			if err != nil || n != len(tokenBytes) {
+				t.Fatalf("proxy listener read = %d, %v, want 4-byte token IP", n, err)
+			}
+			tokenIP := net.IPv4(tokenBytes[0], tokenBytes[1], tokenBytes[2], tokenBytes[3])
+			if got, ok := registry.Lookup(tokenIP); !ok || got != "127.0.0.9:7002" {
+				t.Fatalf("exposed route for %s after failed %s sendmmsg = %q, %v, want 127.0.0.9:7002", tokenIP, mode, got, ok)
+			}
+			registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+			if _, ok := registry.Lookup(tokenIP); ok {
+				t.Errorf("exposed failed %s sendmmsg route survived idle sweep", mode)
+			}
+		})
+	}
+
+	t.Run("concurrent-dns", func(t *testing.T) {
+		dns, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer proxyListener.Close()
-		port := strconv.Itoa(proxyListener.LocalAddr().(*net.UDPAddr).Port)
-		registry := local.NewDatagramRouteRegistry()
-
-		if code := traceUDPProbe(t, registry, port, probe, "concurrent", port); code != 0 {
-			t.Fatalf("tracee exit status = %d", code)
-		}
-		checkBatchPayload(t, proxyListener, "race")
-		tokenIP := proxyListener.LocalAddr().(*net.UDPAddr).IP
-		if got, ok := registry.Lookup(tokenIP); !ok || got != "127.0.0.9:7002" {
-			t.Fatalf("exposed route after failed uncorked sendmmsg = %q, %v, want 127.0.0.9:7002", got, ok)
-		}
-		registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
-		if _, ok := registry.Lookup(tokenIP); ok {
-			t.Error("exposed uncorked sendmmsg route survived idle sweep")
+		defer dns.Close()
+		go func() {
+			var q [1]byte
+			if n, from, err := dns.ReadFromUDP(q[:]); err == nil && n == 1 && q[0] == 'Q' {
+				_, _ = dns.WriteToUDP([]byte{'R'}, from)
+			}
+		}()
+		port := strconv.Itoa(dns.LocalAddr().(*net.UDPAddr).Port)
+		if code := traceProbe(t, nil, "--dns-port", port, "--", probe, "concurrent-dns", port); code != 0 {
+			t.Fatalf("tracee exit status = %d (concurrent DNS source validation failed)", code)
 		}
 	})
 }

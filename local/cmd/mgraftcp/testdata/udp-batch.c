@@ -62,6 +62,7 @@ struct concurrent_race_ctx {
 	int fd_b;
 	int proxy_port;
 	struct sockaddr_in *shared;
+	int ready;
 	int captured;
 	int done;
 };
@@ -70,14 +71,16 @@ static void *concurrent_sender(void *arg)
 {
 	struct concurrent_race_ctx *ctx = arg;
 	uint16_t want_port = htons((uint16_t)ctx->proxy_port);
-	uint32_t want_addr = htonl(INADDR_LOOPBACK);
+	uint32_t orig_addr = htonl(0x7f000009);
 	struct sockaddr_in snap = {0};
 
+	__atomic_store_n(&ctx->ready, 1, __ATOMIC_RELEASE);
 	for (;;) {
 		uint16_t port = __atomic_load_n(&ctx->shared->sin_port, __ATOMIC_ACQUIRE);
 		uint32_t addr = __atomic_load_n(&ctx->shared->sin_addr.s_addr, __ATOMIC_ACQUIRE);
 
-		if (port == want_port && addr == want_addr) {
+		if (port == want_port && addr != orig_addr &&
+		    (ntohl(addr) & 0xff000000U) == 0x7f000000U) {
 			snap.sin_family = AF_INET;
 			snap.sin_port = port;
 			snap.sin_addr.s_addr = addr;
@@ -88,16 +91,20 @@ static void *concurrent_sender(void *arg)
 			return arg;
 		sched_yield();
 	}
-	if (sendto(ctx->fd_b, "race", 4, 0, (struct sockaddr *)&snap, sizeof(snap)) != 4)
+	/* Send the observed 4-byte token IP so the test can look up the exact
+	 * token regardless of which iteration won the race. */
+	if (sendto(ctx->fd_b, &snap.sin_addr.s_addr, sizeof(snap.sin_addr.s_addr),
+		   0, (struct sockaddr *)&snap, sizeof(snap)) !=
+	    sizeof(snap.sin_addr.s_addr))
 		return arg;
 	return NULL;
 }
 
 /* Rewrites in sendmmsg expose loopback tokens to sibling threads sharing the
  * address buffer before the syscall enters the kernel. Even if the batch stops
- * early, a concurrent sendto() that observed the exposed token must remain
- * routable until idle expiry. */
-static int check_concurrent_exposed_route(int fd_a, int proxy_port)
+ * early (uncorked or MSG_MORE), a concurrent sendto() that observed the exposed
+ * token must remain routable until idle expiry. */
+static int check_concurrent_exposed_route(int fd_a, int proxy_port, int flags)
 {
 	static struct sockaddr_in dummies[UIO_MAXIOV - 2];
 	static struct mmsghdr msgs[UIO_MAXIOV];
@@ -127,15 +134,102 @@ static int check_concurrent_exposed_route(int fd_a, int proxy_port)
 		msgs[i + 2] = message(&dummies[i], sizeof(dummies[i]), &part);
 	}
 	CHECK(pthread_create(&thread, NULL, concurrent_sender, &ctx) == 0);
+	while (!__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE))
+		sched_yield();
 	for (int iter = 0; iter < 500 && !__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE); iter++) {
 		/* Unconnected slot 0 makes the kernel fail the batch immediately. */
-		CHECK(syscall(SYS_sendmmsg, fd_a, msgs, UIO_MAXIOV, 0) == -1 &&
+		CHECK(syscall(SYS_sendmmsg, fd_a, msgs, UIO_MAXIOV, flags) == -1 &&
 		      errno == EDESTADDRREQ);
 	}
 	__atomic_store_n(&ctx.done, 1, __ATOMIC_RELEASE);
 	CHECK(pthread_join(thread, &res) == 0 && res == NULL);
 	CHECK(__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE) == 1);
 	CHECK(memcmp(&shared, &orig, sizeof(shared)) == 0);
+	close(fd_b);
+	return 0;
+}
+
+static void *concurrent_dns_querier(void *arg)
+{
+	struct concurrent_race_ctx *ctx = arg;
+	uint16_t want_port = htons((uint16_t)ctx->proxy_port);
+	uint32_t want_addr = htonl(INADDR_LOOPBACK);
+	struct sockaddr_in snap = {0};
+
+	__atomic_store_n(&ctx->ready, 1, __ATOMIC_RELEASE);
+	for (;;) {
+		uint16_t port = __atomic_load_n(&ctx->shared->sin_port, __ATOMIC_ACQUIRE);
+		uint32_t addr = __atomic_load_n(&ctx->shared->sin_addr.s_addr, __ATOMIC_ACQUIRE);
+
+		if (port == want_port && addr == want_addr) {
+			snap.sin_family = AF_INET;
+			snap.sin_port = port;
+			snap.sin_addr.s_addr = addr;
+			__atomic_store_n(&ctx->captured, 1, __ATOMIC_RELEASE);
+			break;
+		}
+		if (__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE))
+			return arg;
+		sched_yield();
+	}
+	/* Send DNS query using the rewritten address, wait for Thread A's failing
+	 * sendmmsg to complete, then validate the reply source against shared. */
+	if (sendto(ctx->fd_b, "Q", 1, 0, (struct sockaddr *)&snap, sizeof(snap)) != 1)
+		return arg;
+	while (!__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE))
+		sched_yield();
+
+	char reply = 0;
+	struct sockaddr_in from = {0};
+	socklen_t fromlen = sizeof(from);
+	if (recvfrom(ctx->fd_b, &reply, 1, 0, (struct sockaddr *)&from, &fromlen) != 1 ||
+	    reply != 'R')
+		return arg;
+	/* Resolver source validation: reply peer must still match shared. */
+	if (from.sin_addr.s_addr != ctx->shared->sin_addr.s_addr ||
+	    from.sin_port != ctx->shared->sin_port)
+		return arg;
+	return NULL;
+}
+
+static int check_concurrent_dns_reply(int fd_a, int dns_port)
+{
+	static struct sockaddr_in dummies[UIO_MAXIOV - 2];
+	static struct mmsghdr msgs[UIO_MAXIOV];
+	struct sockaddr_in shared = {
+		.sin_family = AF_INET,
+		.sin_port = htons(53),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	struct iovec part = {"q", 1};
+	int fd_b = socket(AF_INET, SOCK_DGRAM, 0);
+	struct concurrent_race_ctx ctx = {
+		.fd_b = fd_b,
+		.proxy_port = dns_port,
+		.shared = &shared,
+	};
+	pthread_t thread;
+	void *res = NULL;
+
+	CHECK(fd_b >= 0);
+	msgs[0] = message(NULL, 0, &part);
+	msgs[1] = message(&shared, sizeof(shared), &part);
+	for (int i = 0; i < UIO_MAXIOV - 2; i++) {
+		dummies[i].sin_family = AF_INET;
+		dummies[i].sin_port = htons((uint16_t)dns_port);
+		dummies[i].sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		msgs[i + 2] = message(&dummies[i], sizeof(dummies[i]), &part);
+	}
+	CHECK(pthread_create(&thread, NULL, concurrent_dns_querier, &ctx) == 0);
+	while (!__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE))
+		sched_yield();
+	for (int iter = 0; iter < 500 && !__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE); iter++) {
+		CHECK(syscall(SYS_sendmmsg, fd_a, msgs, UIO_MAXIOV, 0) == -1 &&
+		      errno == EDESTADDRREQ);
+	}
+	__atomic_store_n(&ctx.done, 1, __ATOMIC_RELEASE);
+	CHECK(pthread_join(thread, &res) == 0 && res == NULL);
+	CHECK(__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE) == 1);
 	close(fd_b);
 	return 0;
 }
@@ -154,7 +248,11 @@ int main(int argc, char **argv)
 	if (strcmp(argv[1], "limit") == 0)
 		return check_batch_limit(fd, atoi(argv[2]));
 	if (strcmp(argv[1], "concurrent") == 0)
-		return check_concurrent_exposed_route(fd, atoi(argv[2]));
+		return check_concurrent_exposed_route(fd, atoi(argv[2]), 0);
+	if (strcmp(argv[1], "concurrent-more") == 0)
+		return check_concurrent_exposed_route(fd, atoi(argv[2]), MSG_MORE);
+	if (strcmp(argv[1], "concurrent-dns") == 0)
+		return check_concurrent_dns_reply(fd, atoi(argv[2]));
 
 	/* Use the syscall directly. Some libcs implement the wrapper as a
 	 * loop of sendmsg calls, which would miss the tracer path under test. */
@@ -190,8 +288,11 @@ int main(int argc, char **argv)
 		CHECK(syscall(SYS_sendmmsg, fd, msgs, 4, 0) == 1);
 		CHECK(msgs[0].msg_len == 1 && msgs[1].msg_len == 999 &&
 		      msgs[2].msg_len == 999 && msgs[3].msg_len == 999);
-		CHECK(memcmp(original, dest, sizeof(dest)) == 0);
-		/* A definite error in a fresh MSG_MORE entry releases its reservation. */
+		/* Generic addresses are restored; DNS rewrite stays in place so
+		 * concurrent resolvers sharing the sockaddr still match replies. */
+		CHECK(memcmp(original, dest, 2 * sizeof(dest[0])) == 0);
+		CHECK(ntohs(dest[2].v4.sin_port) == atoi(argv[2]));
+		/* A definite error in a fresh MSG_MORE entry restores its sockaddr. */
 		struct sockaddr_in more_dest = dest[1].v4, more_orig;
 		more_dest.sin_port = htons(7003);
 		more_orig = more_dest;
