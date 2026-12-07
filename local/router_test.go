@@ -205,7 +205,7 @@ func TestDatagramRouteRegistryReclaimsIdleSendTokens(t *testing.T) {
 	registry.StartUse(failedToken)
 	registry.FinishUse(failedToken, false)
 
-	registry.SweepIdle(now, idle)
+	registry.SweepIdle(time.Now().Add(idle+time.Second), idle)
 	if _, ok := registry.Lookup(tokenToIP(sendToken)); ok {
 		t.Fatal("Lookup() found the expired send route")
 	}
@@ -375,5 +375,44 @@ func TestDatagramRouteRegistryRejectedUseExpiresOnIdleSweep(t *testing.T) {
 	tok2, _, _, err := reg.ReserveAddrPortFast(dest2, false)
 	if err != nil || tok2 != tok {
 		t.Fatalf("reused ReserveAddrPortFast() = (%v, %v), want token %v", tok2, err, tok)
+	}
+}
+
+func TestDatagramRouteRegistryRejectedUseRefreshesExistingRoute(t *testing.T) {
+	reg := &DatagramRouteRegistry{
+		allocator: newLoopbackGen(loopbackStartToken, loopbackStartToken),
+	}
+	const idle = 2 * time.Minute
+	dest := netip.MustParseAddrPort("198.51.100.79:7003")
+
+	tok, already, pinned, err := reg.ReserveAddrPortFast(dest, false)
+	if err != nil || already || pinned {
+		t.Fatalf("initial ReserveAddrPortFast() = (%v, %v, %v, %v)", tok, already, pinned, err)
+	}
+	reg.FinishRewrite(tok, true)
+	reg.transient[tok].lastSeenNano.Store(time.Now().Add(-idle - time.Second).UnixNano())
+
+	// Re-exposing an about-to-expire route in a retaining syscall that fails
+	// must refresh lastSeenNano so SweepIdle cannot reclaim it before LookupToken.
+	reused, already, pinned, err := reg.ReserveAddrPortFast(dest, true)
+	if err != nil || reused != tok || already || pinned {
+		t.Fatalf("reused ReserveAddrPortFast(true) = (%v, %v, %v, %v), want token %v", reused, already, pinned, err, tok)
+	}
+	reg.StartUse(reused)
+	reg.FinishUse(reused, false)
+
+	reg.SweepIdle(time.Now(), idle)
+	if got, ok := reg.LookupToken(tok); !ok || got != dest {
+		t.Fatalf("LookupToken() after immediate SweepIdle = (%v, %v), want %v", got, ok, dest)
+	}
+
+	reg.SweepIdle(time.Now().Add(idle+time.Second), idle)
+	if _, ok := reg.LookupToken(tok); ok {
+		t.Fatal("rejected re-exposure pinned existing route")
+	}
+	dest2 := netip.MustParseAddrPort("198.51.100.80:7004")
+	tok2, _, _, err := reg.ReserveAddrPortFast(dest2, false)
+	if err != nil || tok2 != tok {
+		t.Fatalf("ReserveAddrPortFast() after reclaim = (%v, %v), want token %v", tok2, err, tok)
 	}
 }

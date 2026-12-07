@@ -371,9 +371,9 @@ func (r *DatagramRouteRegistry) StartUse(token uint32) {
 }
 
 // FinishUse pins a route when the kernel accepts a syscall that can retain the
-// rewritten address. A rejected syscall leaves the exposed route transient so
-// concurrent sends that observed the rewritten sockaddr remain routable until
-// idle expiry, without extending an already-committed route's idle timestamp.
+// rewritten address. A rejected syscall leaves the exposed route transient and
+// refreshes its idle timestamp so concurrent sends that observed the rewritten
+// sockaddr remain routable until idle expiry.
 func (r *DatagramRouteRegistry) FinishUse(token uint32, accepted bool) {
 	if r == nil || token == 0 {
 		return
@@ -395,10 +395,8 @@ func (r *DatagramRouteRegistry) FinishUse(token uint32, accepted bool) {
 		return
 	}
 	route.inFlight--
-	if !route.committed {
-		route.committed = true
-		route.lastSeenNano.Store(time.Now().UnixNano())
-	}
+	route.committed = true
+	route.lastSeenNano.Store(time.Now().UnixNano())
 }
 
 // FinishRewrite completes a rewrite for an individual datagram.
