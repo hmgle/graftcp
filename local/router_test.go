@@ -348,3 +348,48 @@ func TestDatagramRouteRegistryReserveAddrPortFast(t *testing.T) {
 		}
 	}
 }
+
+func TestDatagramRouteRegistryFinishSend(t *testing.T) {
+	reg := &DatagramRouteRegistry{
+		allocator: newLoopbackGen(loopbackStartToken, loopbackStartToken),
+	}
+	dest := netip.MustParseAddrPort("198.51.100.77:7001")
+
+	// Unsent batch entry releases an uncommitted reservation immediately.
+	tok, already, pinned, err := reg.ReserveAddrPortFast(dest, false)
+	if err != nil || already || pinned {
+		t.Fatalf("ReserveAddrPortFast() = (%v, %v, %v, %v)", tok, already, pinned, err)
+	}
+	reg.StartUse(tok)
+	if got, ok := reg.LookupToken(tok); !ok || got != dest {
+		t.Fatalf("LookupToken() while in-flight = (%v, %v), want %v", got, ok, dest)
+	}
+	reg.FinishSend(tok, false)
+	if _, ok := reg.LookupToken(tok); ok {
+		t.Fatal("LookupToken() found route after unsent FinishSend")
+	}
+
+	// Token slot is immediately reusable after release.
+	dest2 := netip.MustParseAddrPort("198.51.100.78:7002")
+	tok2, already, pinned, err := reg.ReserveAddrPortFast(dest2, false)
+	if err != nil || already || pinned || tok2 != tok {
+		t.Fatalf("reused ReserveAddrPortFast() = (%v, %v, %v, %v), want %v", tok2, already, pinned, err, tok)
+	}
+	tok2b, already, pinned, err := reg.ReserveAddrPortFast(dest2, false)
+	if err != nil || already || pinned || tok2b != tok2 {
+		t.Fatalf("second ReserveAddrPortFast() = (%v, %v, %v, %v), want %v", tok2b, already, pinned, err, tok2)
+	}
+	reg.StartUse(tok2)
+	reg.StartUse(tok2b)
+	// First entry unattempted, second entry sent -> stays committed (transient).
+	reg.FinishSend(tok2b, false)
+	reg.FinishSend(tok2, true)
+	if got, ok := reg.LookupToken(tok2); !ok || got != dest2 {
+		t.Fatalf("LookupToken() after sent FinishSend = (%v, %v), want %v", got, ok, dest2)
+	}
+	// Committed route must not be pinned: idle sweep reclaims it.
+	reg.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+	if _, ok := reg.LookupToken(tok2); ok {
+		t.Fatal("FinishSend(true) unexpectedly pinned a transient route")
+	}
+}

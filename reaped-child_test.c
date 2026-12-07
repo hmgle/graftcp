@@ -16,7 +16,7 @@ uint64_t mgraftcp_reserve_udp(int family, const void *addr, uint16_t port, int m
 void mgraftcp_forget_connect(uint32_t token) { abort(); }
 void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten) { abort(); }
 void mgraftcp_start_udp_use(uint32_t token) { abort(); }
-void mgraftcp_finish_udp_use(uint32_t token, int accepted) { abort(); }
+void mgraftcp_finish_udp_use(uint32_t token, int accepted, int may_retain) { (void)token; (void)accepted; (void)may_retain; abort(); }
 
 /* Replay the real event with an unqueued creator. Check both possible
  * registry states without depending on a race in shared clone3 arguments. */

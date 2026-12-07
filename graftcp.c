@@ -66,7 +66,7 @@ extern uint64_t mgraftcp_reserve_udp(int family, const void *addr,
 extern void mgraftcp_forget_connect(uint32_t token);
 extern void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten);
 extern void mgraftcp_start_udp_use(uint32_t token);
-extern void mgraftcp_finish_udp_use(uint32_t token, int accepted);
+extern void mgraftcp_finish_udp_use(uint32_t token, int accepted, int may_retain);
 
 static const uint16_t DEFAULT_LOCAL_PORT = 2233;
 static const bool DEFAULT_IGNORE_LOCAL = true;
@@ -923,11 +923,15 @@ static bool dest_endpoint_equal(const struct dest_endpoint *a,
 }
 
 /* Rewrites a UDP destination sockaddr. Returns true and populates saved_out
- * when the caller must restore the original sockaddr and/or settle a retained
- * UDP route token on syscall exit. DNS rewrites are intentionally left in place.
+ * when the caller must restore the original sockaddr and/or settle a UDP
+ * route token on syscall exit. For single-datagram calls (in_batch == false),
+ * DNS rewrites are left in place and do not require an exit stop; for
+ * sendmmsg (in_batch == true), DNS entries are saved so unattempted tail
+ * entries can be restored if the batch stops early.
  */
 static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 				 long addrlen, bool may_retain_dest,
+				 bool in_batch,
 				 struct saved_sockaddr *saved_out)
 {
 	struct dest_endpoint dest;
@@ -948,8 +952,19 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 
 	dns_len = build_dns_rewrite_sockaddr(&dest, &dns_sa);
 	if (dns_len != 0) {
-		if (putdata(pinfp->pid, addr, &dns_sa, dns_len) < 0)
+		if (putdata(pinfp->pid, addr, &dns_sa, dns_len) < 0) {
 			fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
+			return false;
+		}
+		if (in_batch) {
+			saved_out->addr = addr;
+			saved_out->len = dns_len;
+			memcpy(saved_out->data, &dest.sa, dns_len);
+			saved_out->token = 0;
+			saved_out->index = 0;
+			saved_out->is_dns = true;
+			return true;
+		}
 		return false;
 	}
 
@@ -986,7 +1001,7 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 
 	if (no_finish) {
 		saved_out->token = 0;
-	} else if (may_retain_dest) {
+	} else if (may_retain_dest || in_batch) {
 		mgraftcp_start_udp_use(loopback_token);
 		saved_out->token = loopback_token;
 	} else {
@@ -997,6 +1012,7 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	saved_out->len = (size_t)dest.len;
 	memcpy(saved_out->data, &dest.sa, saved_out->len);
 	saved_out->index = 0;
+	saved_out->is_dns = false;
 	return true;
 }
 
@@ -1053,7 +1069,7 @@ static void connect_pre_handle(struct proc_info *pinfp,
 		return;
 
 	if (rewrite_udp_sockaddr(pinfp, info->args[1], (long)info->args[2],
-				 true, &saved))
+				 true, false, &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
 }
@@ -1075,7 +1091,7 @@ static void sendto_pre_handle(struct proc_info *pinfp,
 		return;
 	if (rewrite_udp_sockaddr(pinfp, info->args[4], (long)info->args[5],
 				 udp_send_may_retain_dest(sock, info->args[3]),
-				 &saved))
+				 false, &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
 }
@@ -1101,7 +1117,7 @@ static void sendmsg_pre_handle(struct proc_info *pinfp,
 	if (rewrite_udp_sockaddr(pinfp, (unsigned long)msg.msg_name,
 				 (long)msg.msg_namelen,
 				 udp_send_may_retain_dest(sock, info->args[2]),
-				 &saved))
+				 false, &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
 }
@@ -1111,46 +1127,61 @@ static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep,
 			     bool restore)
 {
 	unsigned int remaining = pinfp->batch_restore_count;
+	bool may_retain = pinfp->batch_may_retain;
 
+	pinfp->batch_may_retain = false;
+	pinfp->batch_needs_retval = false;
 	if (remaining == 0)
 		return;
 	pinfp->batch_restore_count = 0;
 
 	/* Restore in reverse order so overlapping buffers get their original
-	 * bytes. Use a single batched process_vm_writev per 64-entry chunk,
-	 * falling back to per-entry putdata if any target is read-only. */
+	 * bytes. Resolvers compare DNS replies against the rewritten address,
+	 * so restore DNS only for entries the kernel never reached. Use a
+	 * single batched process_vm_writev per 64-entry chunk, falling back
+	 * to per-entry putdata if any target is read-only. */
 	if (restore) {
 		unsigned int pos = remaining;
+		bool tracee_gone = false;
 
-		while (pos > 0) {
-			unsigned int chunk = pos > 64 ? 64 : pos;
-			if (chunk > 1) {
-				struct iovec local_iov[64];
-				struct iovec remote_iov[64];
-				size_t total = 0;
+		while (pos > 0 && !tracee_gone) {
+			struct iovec local_iov[64];
+			struct iovec remote_iov[64];
+			const struct saved_sockaddr *chunk_entries[64];
+			unsigned int nchunk = 0;
+			size_t total = 0;
 
-				for (unsigned int k = 0; k < chunk; k++) {
-					struct saved_sockaddr *s =
-						&pinfp->batch_restore[pos - 1 - k];
-					local_iov[k].iov_base = s->data;
-					local_iov[k].iov_len = s->len;
-					remote_iov[k].iov_base = (void *)s->addr;
-					remote_iov[k].iov_len = s->len;
-					total += s->len;
-				}
-				if (putdata_iov(pinfp->pid, local_iov,
-						remote_iov, chunk, total) == 0) {
-					pos -= chunk;
+			while (pos > 0 && nchunk < 64) {
+				const struct saved_sockaddr *s =
+					&pinfp->batch_restore[--pos];
+
+				if (s->is_dns && s->index < keep)
 					continue;
+				chunk_entries[nchunk] = s;
+				local_iov[nchunk].iov_base = (void *)s->data;
+				local_iov[nchunk].iov_len = s->len;
+				remote_iov[nchunk].iov_base = (void *)s->addr;
+				remote_iov[nchunk].iov_len = s->len;
+				total += s->len;
+				nchunk++;
+			}
+			if (nchunk == 0)
+				break;
+			if (nchunk > 1 &&
+			    putdata_iov(pinfp->pid, local_iov, remote_iov,
+					nchunk, total) == 0)
+				continue;
+			for (unsigned int k = 0; k < nchunk; k++) {
+				const struct saved_sockaddr *s = chunk_entries[k];
+
+				if (putdata(pinfp->pid, s->addr, s->data, s->len) < 0) {
+					if (errno == ESRCH) {
+						tracee_gone = true;
+						break;
+					}
+					fprintf(stderr, "graftcp restore sockaddr failed\n");
 				}
 			}
-			for (unsigned int k = 0; k < chunk; k++) {
-				struct saved_sockaddr *s =
-					&pinfp->batch_restore[pos - 1 - k];
-				if (putdata(pinfp->pid, s->addr, s->data, s->len) < 0)
-					fprintf(stderr, "graftcp restore sockaddr failed\n");
-			}
-			pos -= chunk;
 		}
 	}
 
@@ -1158,7 +1189,8 @@ static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep,
 		struct saved_sockaddr *s = &pinfp->batch_restore[--remaining];
 
 		if (s->token != 0)
-			mgraftcp_finish_udp_use(s->token, s->index < keep);
+			mgraftcp_finish_udp_use(s->token, s->index < keep,
+						may_retain);
 	}
 }
 
@@ -1181,6 +1213,8 @@ static void append_batch_restore(struct proc_info *pinfp,
 		pinfp->batch_restore = buf;
 		pinfp->batch_restore_cap = new_cap;
 	}
+	if (saved->token != 0 || saved->is_dns)
+		pinfp->batch_needs_retval = true;
 	pinfp->batch_restore[pinfp->batch_restore_count++] = *saved;
 }
 
@@ -1274,8 +1308,6 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	struct iovec write_local[64], write_remote[64];
 	struct saved_sockaddr pending_saved[64];
 	uint32_t finish_tokens[64];
-	bool finish_retained[64];
-	bool is_dns[64];
 	unsigned int nwrite = 0;
 	size_t write_total = 0;
 
@@ -1300,9 +1332,13 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 			write_remote[nwrite].iov_base = (void *)addrs[c];
 			write_remote[nwrite].iov_len = dns_len;
 			write_total += dns_len;
-			is_dns[nwrite] = true;
 			finish_tokens[nwrite] = 0;
-			finish_retained[nwrite] = false;
+			pending_saved[nwrite].addr = addrs[c];
+			pending_saved[nwrite].len = dns_len;
+			memcpy(pending_saved[nwrite].data, &dest->sa, dns_len);
+			pending_saved[nwrite].token = 0;
+			pending_saved[nwrite].index = msg_indices[c];
+			pending_saved[nwrite].is_dns = true;
 			nwrite++;
 			continue;
 		}
@@ -1351,14 +1387,13 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		write_remote[nwrite].iov_base = (void *)addrs[c];
 		write_remote[nwrite].iov_len = (size_t)dest->len;
 		write_total += (size_t)dest->len;
-		is_dns[nwrite] = false;
 		finish_tokens[nwrite] = no_finish ? 0 : token;
-		finish_retained[nwrite] = !no_finish && may_retain;
 		pending_saved[nwrite].addr = addrs[c];
 		pending_saved[nwrite].len = (size_t)dest->len;
 		memcpy(pending_saved[nwrite].data, &dest->sa, (size_t)dest->len);
-		pending_saved[nwrite].token = finish_retained[nwrite] ? token : 0;
+		pending_saved[nwrite].token = no_finish ? 0 : token;
 		pending_saved[nwrite].index = msg_indices[c];
+		pending_saved[nwrite].is_dns = false;
 		nwrite++;
 	}
 
@@ -1368,14 +1403,9 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	if (nwrite > 1 &&
 	    putdata_iov(pinfp->pid, write_local, write_remote, nwrite, write_total) == 0) {
 		for (unsigned int w = 0; w < nwrite; w++) {
-			if (finish_tokens[w] != 0) {
-				if (finish_retained[w])
-					mgraftcp_start_udp_use(finish_tokens[w]);
-				else
-					mgraftcp_finish_udp_rewrite(finish_tokens[w], true);
-			}
-			if (!is_dns[w])
-				append_batch_restore(pinfp, &pending_saved[w], total_count);
+			if (finish_tokens[w] != 0)
+				mgraftcp_start_udp_use(finish_tokens[w]);
+			append_batch_restore(pinfp, &pending_saved[w], total_count);
 		}
 		return true;
 	}
@@ -1388,7 +1418,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 				  write_local[w].iov_base,
 				  write_local[w].iov_len) == 0;
 		if (!ok) {
-			if (is_dns[w])
+			if (pending_saved[w].is_dns)
 				fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
 			else
 				fprintf(stderr, "graftcp rewrite UDP failed\n");
@@ -1396,14 +1426,9 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 				mgraftcp_finish_udp_rewrite(finish_tokens[w], false);
 			continue;
 		}
-		if (finish_tokens[w] != 0) {
-			if (finish_retained[w])
-				mgraftcp_start_udp_use(finish_tokens[w]);
-			else
-				mgraftcp_finish_udp_rewrite(finish_tokens[w], true);
-		}
-		if (!is_dns[w])
-			append_batch_restore(pinfp, &pending_saved[w], total_count);
+		if (finish_tokens[w] != 0)
+			mgraftcp_start_udp_use(finish_tokens[w]);
+		append_batch_restore(pinfp, &pending_saved[w], total_count);
 	}
 	return true;
 }
@@ -1420,14 +1445,16 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 	bool may_retain;
 
 	finish_udp_batch(pinfp, UINT_MAX, false);
-	if (count > 1024)
-		count = 1024;
+	if (count > UIO_MAXIOV)
+		count = UIO_MAXIOV;
 	if (count == 0 || base_addr == 0)
 		return;
 	sock = find_tracked_socket(pinfp, fd);
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
 	may_retain = udp_send_may_retain_dest(sock, info->args[3]);
+	pinfp->batch_may_retain = may_retain;
+	pinfp->batch_needs_retval = false;
 
 	unsigned int i = 0;
 	unsigned long addr = base_addr;
@@ -1469,7 +1496,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 					if (!rewrite_udp_sockaddr(pinfp,
 								  (unsigned long)chunk_msgs[k].msg_hdr.msg_name,
 								  (long)chunk_msgs[k].msg_hdr.msg_namelen,
-								  may_retain, &saved))
+								  may_retain, true, &saved))
 						continue;
 					saved.index = i;
 					append_batch_restore(pinfp, &saved, count);
@@ -1488,7 +1515,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 				    rewrite_udp_sockaddr(pinfp,
 							 (unsigned long)hdr.msg_name,
 							 (long)hdr.msg_namelen,
-							 may_retain, &saved)) {
+							 may_retain, true, &saved)) {
 					saved.index = i;
 					append_batch_restore(pinfp, &saved, count);
 				}
@@ -1510,7 +1537,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 				if (!rewrite_udp_sockaddr(pinfp,
 							  (unsigned long)hdr.msg_name,
 							  (long)hdr.msg_namelen,
-							  may_retain, &saved))
+							  may_retain, true, &saved))
 					continue;
 				saved.index = i;
 				append_batch_restore(pinfp, &saved, count);
@@ -2055,7 +2082,8 @@ static void finish_pending_udp_use(struct proc_info *pinfp, bool accepted)
 {
 	if (pinfp->exit_op == EXIT_SOCKADDR_RESTORE &&
 	    pinfp->pending.sockaddr.udp_token != 0) {
-		mgraftcp_finish_udp_use(pinfp->pending.sockaddr.udp_token, accepted);
+		mgraftcp_finish_udp_use(pinfp->pending.sockaddr.udp_token,
+					accepted, 1);
 		pinfp->pending.sockaddr.udp_token = 0;
 	}
 }
@@ -2132,11 +2160,15 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 			fprintf(stderr, "graftcp restore sockaddr failed\n");
 		break;
 	case EXIT_UDP_BATCH:
+		if (!pinfp->batch_needs_retval) {
+			finish_udp_batch(pinfp, UINT_MAX, true);
+			break;
+		}
 		child_ret = get_retval(pinfp->pid);
 		if (errno != 0) {
-			/* An unreadable result may have sent the whole batch,
-			 * and its tracee is most likely gone: skip the restore. */
-			finish_udp_batch(pinfp, UINT_MAX, false);
+			/* An unreadable result may have sent the whole batch.
+			 * Skip restore only if the tracee is gone (ESRCH). */
+			finish_udp_batch(pinfp, UINT_MAX, errno != ESRCH);
 			break;
 		}
 		/* The kernel queues a message before it stores msg_len, and does
