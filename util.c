@@ -12,15 +12,24 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#include <assert.h>
 #include <stdlib.h>
 
 #include "graftcp.h"
+
+#define DIRECT_FD_INITIAL_CAP 32U
+#define DIRECT_FD_MAX_CAP     65536U
 
 struct socket_table {
 	unsigned int refs;
 	unsigned int count;
 	unsigned int cap;
 	struct tracked_socket *sockets;
+	/* Direct fd -> dense sockets[] index (-1 when absent) for fd < map_cap. */
+	unsigned int map_cap;
+	int32_t *fd_map;
+	/* Number of tracked sockets with (unsigned int)fd >= map_cap. */
+	unsigned int high_count;
 };
 
 /* Shared by the tracked descriptors referring to one UDP socket. */
@@ -35,50 +44,92 @@ static void release_udp_socket_state(struct udp_socket_state *udp)
 		free(udp);
 }
 
-static int find_tracked_socket_fd(const struct proc_info *pinfp, int fd)
+static int find_tracked_socket_idx(const struct socket_table *files, int fd)
 {
-	unsigned int i;
-
-	if (pinfp == NULL || fd < 0)
+	if (files == NULL || fd < 0)
 		return -1;
-
-	for (i = 0; i < pinfp->files->count; i++) {
-		if (pinfp->files->sockets[i].fd == fd)
+	if ((unsigned int)fd < files->map_cap)
+		return (int)files->fd_map[fd];
+	if (files->high_count == 0)
+		return -1;
+	for (unsigned int i = 0; i < files->count; i++) {
+		if (files->sockets[i].fd == fd)
 			return (int)i;
 	}
 	return -1;
 }
 
+static void ensure_fd_map(struct socket_table *files, unsigned int fd)
+{
+	unsigned int old_cap = files->map_cap;
+	unsigned int new_cap = old_cap ? old_cap : DIRECT_FD_INITIAL_CAP;
+	int32_t *fd_map;
+
+	if (fd >= DIRECT_FD_MAX_CAP || fd < old_cap)
+		return;
+	while (new_cap <= fd)
+		new_cap *= 2;
+	fd_map = realloc(files->fd_map, (size_t)new_cap * sizeof(*fd_map));
+	if (fd_map == NULL)
+		return; /* Fallback cleanly to high_count scan on OOM. */
+	for (unsigned int i = old_cap; i < new_cap; i++)
+		fd_map[i] = -1;
+	if (files->high_count > 0) {
+		for (unsigned int i = 0; i < files->count; i++) {
+			unsigned int sfd = (unsigned int)files->sockets[i].fd;
+
+			if (sfd >= old_cap && sfd < new_cap) {
+				fd_map[sfd] = (int32_t)i;
+				files->high_count--;
+			}
+		}
+	}
+	files->fd_map = fd_map;
+	files->map_cap = new_cap;
+}
+
 static int set_tracked_socket(struct proc_info *pinfp, struct tracked_socket socket)
 {
-	struct tracked_socket *sockets;
-	unsigned int new_cap;
-	int idx = find_tracked_socket_fd(pinfp, socket.fd);
+	struct socket_table *files = pinfp->files;
+	int idx = find_tracked_socket_idx(files, socket.fd);
 
 	if (idx < 0) {
-		if (pinfp->files->count >= pinfp->files->cap) {
-			new_cap = pinfp->files->cap ?
-				  pinfp->files->cap * 2 : TRACKED_SOCKET_INITIAL_CAP;
-			sockets = realloc(pinfp->files->sockets,
-					  new_cap * sizeof(*pinfp->files->sockets));
+		if (files->count >= files->cap) {
+			unsigned int new_cap;
+			size_t bytes;
+			struct tracked_socket *sockets;
+
+			if (files->cap > UINT_MAX / 2)
+				return -1;
+			new_cap = files->cap ?
+				  files->cap * 2 : TRACKED_SOCKET_INITIAL_CAP;
+			bytes = (size_t)new_cap * sizeof(*files->sockets);
+			if (bytes / sizeof(*files->sockets) != (size_t)new_cap)
+				return -1;
+			sockets = realloc(files->sockets, bytes);
 			if (sockets == NULL)
 				return -1;
-			pinfp->files->sockets = sockets;
-			pinfp->files->cap = new_cap;
+			files->sockets = sockets;
+			files->cap = new_cap;
 		}
-		idx = pinfp->files->count++;
-		pinfp->files->sockets[idx].udp = NULL;
+		ensure_fd_map(files, (unsigned int)socket.fd);
+		idx = (int)files->count++;
+		files->sockets[idx].udp = NULL;
+		if ((unsigned int)socket.fd < files->map_cap)
+			files->fd_map[socket.fd] = (int32_t)idx;
+		else
+			files->high_count++;
 	}
 	if (socket.udp != NULL)
 		socket.udp->refs++;
-	release_udp_socket_state(pinfp->files->sockets[idx].udp);
-	pinfp->files->sockets[idx] = socket;
+	release_udp_socket_state(files->sockets[idx].udp);
+	files->sockets[idx] = socket;
 	return 0;
 }
 
-int track_socket_fd(struct proc_info *pinfp, int fd, int domain, int type)
+int track_socket_fd(struct proc_info *pinfp, int fd, int type)
 {
-	struct tracked_socket socket = {.fd = fd, .domain = domain, .type = type};
+	struct tracked_socket socket = {.fd = fd, .type = type};
 
 	if (pinfp == NULL || fd < 0)
 		return -1;
@@ -102,7 +153,7 @@ int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 
 	if (dst == NULL || src == NULL || oldfd < 0 || newfd < 0)
 		return -1;
-	idx = find_tracked_socket_fd(src, oldfd);
+	idx = find_tracked_socket_idx(src->files, oldfd);
 	if (idx < 0)
 		return 0;
 	socket = src->files->sockets[idx];
@@ -110,18 +161,28 @@ int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 	return set_tracked_socket(dst, socket);
 }
 
+struct tracked_socket *find_tracked_socket(const struct proc_info *pinfp, int fd)
+{
+	int idx;
+
+	if (pinfp == NULL)
+		return NULL;
+	idx = find_tracked_socket_idx(pinfp->files, fd);
+	if (idx < 0)
+		return NULL;
+	return &pinfp->files->sockets[idx];
+}
+
 bool is_tracked_socket_fd(struct proc_info *pinfp, int fd)
 {
-	return find_tracked_socket_fd(pinfp, fd) >= 0;
+	return find_tracked_socket(pinfp, fd) != NULL;
 }
 
 static bool is_tracked_socket_type(struct proc_info *pinfp, int fd, int type)
 {
-	int idx = find_tracked_socket_fd(pinfp, fd);
+	struct tracked_socket *sock = find_tracked_socket(pinfp, fd);
 
-	if (idx < 0)
-		return false;
-	return (pinfp->files->sockets[idx].type & SOCK_TYPE_MASK) == type;
+	return sock != NULL && (sock->type & SOCK_TYPE_MASK) == type;
 }
 
 bool is_tracked_stream_socket_fd(struct proc_info *pinfp, int fd)
@@ -136,32 +197,65 @@ bool is_tracked_dgram_socket_fd(struct proc_info *pinfp, int fd)
 
 void mark_socket_may_cork(struct proc_info *pinfp, int fd)
 {
-	int idx = find_tracked_socket_fd(pinfp, fd);
+	struct tracked_socket *sock = find_tracked_socket(pinfp, fd);
 
-	if (idx >= 0 && pinfp->files->sockets[idx].udp != NULL)
-		pinfp->files->sockets[idx].udp->may_cork = true;
+	if (sock != NULL && sock->udp != NULL)
+		sock->udp->may_cork = true;
+}
+
+bool tracked_socket_may_cork(const struct tracked_socket *sock)
+{
+	return sock != NULL && sock->udp != NULL && sock->udp->may_cork;
 }
 
 bool socket_may_cork(struct proc_info *pinfp, int fd)
 {
-	int idx = find_tracked_socket_fd(pinfp, fd);
+	return tracked_socket_may_cork(find_tracked_socket(pinfp, fd));
+}
 
-	return idx >= 0 && pinfp->files->sockets[idx].udp != NULL &&
-	       pinfp->files->sockets[idx].udp->may_cork;
+unsigned int tracked_socket_count(const struct proc_info *pinfp)
+{
+	if (pinfp == NULL || pinfp->files == NULL)
+		return 0;
+	return pinfp->files->count;
+}
+
+bool tracked_socket_table_shared(const struct proc_info *pinfp)
+{
+	return pinfp != NULL && pinfp->files != NULL && pinfp->files->refs > 1;
 }
 
 static void untrack_socket_at(struct socket_table *files, unsigned int idx)
 {
+	int old_fd = files->sockets[idx].fd;
+	unsigned int last;
+
 	release_udp_socket_state(files->sockets[idx].udp);
-	files->sockets[idx] = files->sockets[--files->count];
+	if ((unsigned int)old_fd < files->map_cap)
+		files->fd_map[old_fd] = -1;
+	else
+		files->high_count--;
+
+	last = --files->count;
+	if (idx != last) {
+		int moved_fd;
+
+		files->sockets[idx] = files->sockets[last];
+		moved_fd = files->sockets[idx].fd;
+		if ((unsigned int)moved_fd < files->map_cap)
+			files->fd_map[moved_fd] = (int32_t)idx;
+	}
 }
 
 void untrack_socket_fd(struct proc_info *pinfp, int fd)
 {
-	int idx = find_tracked_socket_fd(pinfp, fd);
+	int idx;
 
+	if (pinfp == NULL)
+		return;
+	idx = find_tracked_socket_idx(pinfp->files, fd);
 	if (idx >= 0)
-		untrack_socket_at(pinfp->files, idx);
+		untrack_socket_at(pinfp->files, (unsigned int)idx);
 }
 
 static void release_socket_table(struct socket_table *files)
@@ -170,6 +264,7 @@ static void release_socket_table(struct socket_table *files)
 		return;
 	for (unsigned int i = 0; i < files->count; i++)
 		release_udp_socket_state(files->sockets[i].udp);
+	free(files->fd_map);
 	free(files->sockets);
 	free(files);
 }
@@ -181,7 +276,9 @@ static struct socket_table *clone_socket_table(const struct socket_table *src)
 	if (files == NULL)
 		return NULL;
 	if (src->count != 0) {
-		size_t size = src->count * sizeof(*files->sockets);
+		size_t size = (size_t)src->count * sizeof(*files->sockets);
+		bool has_low = false;
+		unsigned int max_low_fd = 0;
 
 		files->sockets = malloc(size);
 		if (!files->sockets) {
@@ -190,8 +287,35 @@ static struct socket_table *clone_socket_table(const struct socket_table *src)
 		}
 		memcpy(files->sockets, src->sockets, size);
 		for (unsigned int i = 0; i < src->count; i++) {
+			unsigned int sfd = (unsigned int)files->sockets[i].fd;
+
 			if (files->sockets[i].udp != NULL)
 				files->sockets[i].udp->refs++;
+			if (sfd < DIRECT_FD_MAX_CAP) {
+				if (!has_low || sfd > max_low_fd)
+					max_low_fd = sfd;
+				has_low = true;
+			}
+		}
+		if (has_low) {
+			unsigned int map_cap = DIRECT_FD_INITIAL_CAP;
+
+			while (map_cap <= max_low_fd)
+				map_cap *= 2;
+			files->fd_map = malloc((size_t)map_cap * sizeof(*files->fd_map));
+			if (files->fd_map != NULL) {
+				for (unsigned int i = 0; i < map_cap; i++)
+					files->fd_map[i] = -1;
+				files->map_cap = map_cap;
+			}
+		}
+		for (unsigned int i = 0; i < src->count; i++) {
+			unsigned int sfd = (unsigned int)files->sockets[i].fd;
+
+			if (sfd < files->map_cap)
+				files->fd_map[sfd] = (int32_t)i;
+			else
+				files->high_count++;
 		}
 	}
 	files->count = files->cap = src->count;
@@ -229,13 +353,13 @@ int unshare_tracked_sockets(struct proc_info *p)
 
 void set_socket_cloexec(struct proc_info *p, int fd, bool enabled)
 {
-	int idx = find_tracked_socket_fd(p, fd);
+	struct tracked_socket *sock = find_tracked_socket(p, fd);
 
-	if (idx < 0)
+	if (sock == NULL)
 		return;
-	p->files->sockets[idx].type &= ~SOCK_CLOEXEC;
+	sock->type &= ~SOCK_CLOEXEC;
 	if (enabled)
-		p->files->sockets[idx].type |= SOCK_CLOEXEC;
+		sock->type |= SOCK_CLOEXEC;
 }
 
 void close_tracked_range(struct proc_info *p, unsigned int first,
@@ -314,8 +438,21 @@ void free_proc_info(struct proc_info *p)
 {
 	if (p == NULL)
 		return;
+	/* The tracer must settle outstanding route reservations first. */
+	assert(p->batch_restore_count == 0 &&
+	       !(p->exit_op == EXIT_SOCKADDR_RESTORE &&
+		 p->pending.sockaddr.udp_token != 0));
 	del_proc_info(p);
 	release_socket_table(p->files);
 	free(p->batch_restore);
 	free(p);
+}
+
+void free_all_proc_info(void)
+{
+	struct proc_info *p, *tmp;
+
+	HASH_ITER(hh, PROC_INFO_TAB, p, tmp) {
+		free_proc_info(p);
+	}
 }

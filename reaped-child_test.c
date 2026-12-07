@@ -11,12 +11,13 @@ static int fork_status, death_status;
 static bool report_stop, unqueued;
 
 /* The tracee does not open sockets. */
-uint32_t mgraftcp_register_connect(int family, const char *addr, uint16_t port) { abort(); }
-uint32_t mgraftcp_reserve_udp(int family, const char *addr, uint16_t port) { abort(); }
+uint32_t mgraftcp_register_connect(int family, const void *addr, uint16_t port) { abort(); }
+uint64_t mgraftcp_reserve_udp(int family, const void *addr, uint16_t port, int may_retain) { (void)family; (void)addr; (void)port; (void)may_retain; abort(); }
 void mgraftcp_forget_connect(uint32_t token) { abort(); }
 void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten) { abort(); }
 void mgraftcp_start_udp_use(uint32_t token) { abort(); }
-void mgraftcp_finish_udp_use(uint32_t token, int accepted) { abort(); }
+int mgraftcp_start_exposed_udp_use(uint32_t token) { (void)token; abort(); }
+void mgraftcp_finish_udp_use(uint32_t token, int accepted) { (void)token; (void)accepted; abort(); }
 
 /* Replay the real event with an unqueued creator. Check both possible
  * registry states without depending on a race in shared clone3 arguments. */
@@ -25,17 +26,18 @@ static void check_unqueued_event(void)
 	struct proc_info parent = *find_proc_info(root);
 	struct proc_info *live;
 
-	parent.flags &= ~FLAG_CREATING_CHILD;
+	parent.queue_state = QUEUE_NONE;
 #ifdef SYS_clone3
 	parent.csn = SYS_clone3;
-	parent.clone_flags = CLONE_UNTRACED | CLONE_FILES;
+	parent.exit_op = EXIT_CHILD_CREATE;
+	parent.pending.create.clone_flags = CLONE_UNTRACED | CLONE_FILES;
 #endif
 	if (inherit_child_proc_info(&parent, PTRACE_EVENT_FORK) < 0 || find_proc_info(child)) {
 		fprintf(stderr, "unqueued creator recreated a reaped child\n");
 		exit(1);
 	}
 	live = alloc_proc_info(child);
-	if (!live || track_socket_fd(live, 17, AF_INET, SOCK_DGRAM) < 0 ||
+	if (!live || track_socket_fd(live, 17, SOCK_DGRAM) < 0 ||
 	    inherit_child_proc_info(&parent, PTRACE_EVENT_FORK) < 0 ||
 	    !is_tracked_dgram_socket_fd(live, 17)) {
 		fprintf(stderr, "unqueued creator replaced a live child's socket table\n");
@@ -168,10 +170,9 @@ static int test_untraced_vfork(void)
 	if (remember_reaped_child(live.pid, creation_seq) < 0)
 		return 1;
 	live.creation_seq = creation_seq;
-	live.waiting_for_parent = true;
-	enqueue_tracee(&waiting_children, &live);
+	enqueue_tracee(&waiting_children, &live, QUEUE_WAITING_CHILD);
 	if (!finish_child_creation(&b, live.pid) || !finish_child_creation(&a, live.pid) ||
-	    resume_unmatched_children() < 0 || live.waiting_for_parent) {
+	    resume_unmatched_children() < 0 || live.queue_state != QUEUE_NONE) {
 		fprintf(stderr, "untraced vfork held the waiting child\n");
 		return 1;
 	}
@@ -194,9 +195,339 @@ static int test_untraced_vfork(void)
 }
 #endif
 
+#ifdef ENABLE_SECCOMP_BPF
+static uint32_t eval_cbpf(const struct sock_filter *insns, unsigned int len,
+			  const struct seccomp_data *data)
+{
+	const unsigned char *pkt = (const unsigned char *)data;
+	uint32_t A = 0;
+
+	for (unsigned int pc = 0; pc < len; ) {
+		const struct sock_filter *f = &insns[pc++];
+
+		switch (f->code) {
+		case BPF_LD | BPF_W | BPF_ABS: {
+			uint32_t v;
+			if (f->k + sizeof(v) > sizeof(*data))
+				return UINT32_MAX;
+			memcpy(&v, pkt + f->k, sizeof(v));
+			A = v;
+			break;
+		}
+		case BPF_ALU | BPF_AND | BPF_K:
+			A &= f->k;
+			break;
+		case BPF_JMP | BPF_JA:
+			pc += f->k;
+			break;
+		case BPF_JMP | BPF_JEQ | BPF_K:
+			pc += (A == f->k) ? f->jt : f->jf;
+			break;
+		case BPF_JMP | BPF_JGE | BPF_K:
+			pc += (A >= f->k) ? f->jt : f->jf;
+			break;
+		case BPF_JMP | BPF_JSET | BPF_K:
+			pc += (A & f->k) ? f->jt : f->jf;
+			break;
+		case BPF_RET | BPF_K:
+			return f->k;
+		default:
+			return UINT32_MAX;
+		}
+	}
+	return UINT32_MAX;
+}
+
+static uint32_t run_filter(const struct bpf_builder *b, uint32_t arch,
+			   uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2)
+{
+	struct seccomp_data d = {0};
+
+	d.arch = arch;
+	d.nr = (int)nr;
+	d.args[0] = a0;
+	d.args[1] = a1;
+	d.args[2] = a2;
+	return eval_cbpf(b->insns, b->len, &d);
+}
+
+static int verify_kernel_accepts_filter(const struct bpf_builder *b)
+{
+	pid_t pid = fork();
+	int status;
+
+	if (pid < 0)
+		return 1;
+	if (pid == 0) {
+		struct sock_fprog prog = {
+			.len = (unsigned short)b->len,
+			.filter = (struct sock_filter *)b->insns,
+		};
+		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+			_exit(2);
+		if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0)
+			_exit(3);
+		_exit(0);
+	}
+	return waitpid(pid, &status, 0) == pid &&
+	       WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
+}
+
+static int test_seccomp_filter(void)
+{
+	struct bpf_builder tcp, dns, udp;
+	uint32_t native_arch =
+#ifdef GRAFTCP_AUDIT_ARCH
+		GRAFTCP_AUDIT_ARCH;
+#else
+		0;
+#endif
+
+	if (build_seccomp_filter(&tcp, false, false) == 0 ||
+	    build_seccomp_filter(&dns, true, false) == 0 ||
+	    build_seccomp_filter(&udp, false, true) == 0) {
+		fprintf(stderr, "build_seccomp_filter failed\n");
+		return 1;
+	}
+	if (verify_kernel_accepts_filter(&tcp) != 0 ||
+	    verify_kernel_accepts_filter(&dns) != 0 ||
+	    verify_kernel_accepts_filter(&udp) != 0) {
+		fprintf(stderr, "kernel rejected built seccomp filter\n");
+		return 1;
+	}
+
+#define EXPECT(b, nr, a0, a1, a2, want) do { \
+	uint32_t got = run_filter(&(b), native_arch, (uint32_t)(nr), (uint64_t)(a0), (uint64_t)(a1), (uint64_t)(a2)); \
+	if (got != (want)) { \
+		fprintf(stderr, "seccomp mismatch at line %d: got %#x want %#x\n", __LINE__, got, (want)); \
+		return 1; \
+	} \
+} while (0)
+
+#ifdef GRAFTCP_AUDIT_ARCH
+	/* Wrong architecture must be allowed rather than mis-matched. */
+	if (run_filter(&udp, native_arch ^ 1U, SYS_close, 0, 0, 0) != SECCOMP_RET_ALLOW) {
+		fprintf(stderr, "wrong arch was not allowed\n");
+		return 1;
+	}
+#endif
+	/* Hot unrelated syscalls. */
+	EXPECT(tcp, SYS_getpid, 0, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_read, 0, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_write, 0, 0, 0, SECCOMP_RET_ALLOW);
+
+	/* fcntl argument filtering. */
+	EXPECT(tcp, SYS_fcntl, 3, F_GETFL, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_fcntl, 3, F_SETFL, O_NONBLOCK, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_fcntl, 3, F_GETFD, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_fcntl, 3, F_DUPFD, 3, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_fcntl, 3, F_DUPFD_CLOEXEC, 3, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_fcntl, 3, F_SETFD, FD_CLOEXEC, SECCOMP_RET_TRACE);
+
+	/* ioctl & unshare argument filtering. */
+	EXPECT(tcp, SYS_ioctl, 3, 0x5413, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_ioctl, 3, FIOCLEX, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_ioctl, 3, FIONCLEX, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_unshare, CLONE_NEWNS, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_unshare, CLONE_FILES | CLONE_NEWNS, 0, 0, SECCOMP_RET_TRACE);
+
+	/* socket filtering across modes. */
+	EXPECT(tcp, SYS_socket, AF_UNIX, SOCK_STREAM, 0, SECCOMP_RET_ALLOW);
+	EXPECT(tcp, SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_socket, AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_socket, AF_INET, SOCK_DGRAM, 0, SECCOMP_RET_ALLOW);
+	EXPECT(dns, SYS_socket, AF_INET, SOCK_DGRAM, 0, SECCOMP_RET_TRACE);
+	EXPECT(dns, SYS_socket, AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP, SECCOMP_RET_TRACE);
+	EXPECT(udp, SYS_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMP, SECCOMP_RET_ALLOW);
+
+	/* send* and setsockopt filtering across modes. */
+	EXPECT(tcp, SYS_sendto, 3, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT(dns, SYS_sendto, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(udp, SYS_sendmmsg, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_ALLOW);
+	EXPECT(dns, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_setsockopt, 3, IPPROTO_TCP, 1, SECCOMP_RET_ALLOW);
+	EXPECT(udp, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_TRACE);
+
+	/* Always-traced syscalls. */
+	EXPECT(tcp, SYS_close, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_connect, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_clone, 0, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_dup, 3, 0, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_dup3, 3, 4, 0, SECCOMP_RET_TRACE);
+#undef EXPECT
+	return 0;
+}
+#endif
+
+static int test_dns_rewrite(void)
+{
+	struct dest_endpoint v4_dns = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 53};
+	struct dest_endpoint v4_other = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 443};
+	struct dest_endpoint v6_dns = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 53};
+	struct dest_endpoint mapped_dns = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 53};
+	struct dest_endpoint unix_ep = {.family = AF_UNIX, .len = sizeof(struct sockaddr_in), .port = 53};
+	union inet_sockaddr out;
+	struct sockaddr_in6 ep6;
+	struct in6_addr expected_mapped = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}}};
+	int errpipe[2];
+	pid_t pid;
+	int status;
+	char errbuf[256];
+	ssize_t nread;
+
+	v4_dns.sa.v4.sin_family = AF_INET;
+	v4_dns.sa.v4.sin_port = htons(53);
+	if (inet_pton(AF_INET, "8.8.8.8", &v4_dns.sa.v4.sin_addr) != 1)
+		return 1;
+	v4_other.sa.v4.sin_family = AF_INET;
+	v4_other.sa.v4.sin_port = htons(443);
+	v4_other.sa.v4.sin_addr = v4_dns.sa.v4.sin_addr;
+	v6_dns.sa.v6.sin6_family = AF_INET6;
+	v6_dns.sa.v6.sin6_port = htons(53);
+	if (inet_pton(AF_INET6, "2001:4860:4860::8888", &v6_dns.sa.v6.sin6_addr) != 1)
+		return 2;
+	mapped_dns.sa.v6.sin6_family = AF_INET6;
+	mapped_dns.sa.v6.sin6_port = htons(53);
+	if (inet_pton(AF_INET6, "::ffff:8.8.8.8", &mapped_dns.sa.v6.sin6_addr) != 1)
+		return 3;
+
+	/* Disabled IPv4 DNS never rewrites, even if DNS_PROXY_PORT6 is non-zero. */
+	DNS_PROXY_PORT = 0;
+	DNS_PROXY_PORT6 = 5355;
+	UDP_PROXY_PORT = 0;
+	if (build_dns_rewrite_sockaddr(&v4_dns, &out) != 0 ||
+	    build_dns_rewrite_sockaddr(&v6_dns, &out) != 0 ||
+	    build_dns_rewrite_sockaddr(&mapped_dns, &out) != 0)
+		return 4;
+
+	/* IPv4 DNS only: IPv6 and v4-mapped DNS both fall back to ::ffff:127.0.0.1:5353. */
+	DNS_PROXY_PORT = 5353;
+	DNS_PROXY_PORT6 = 0;
+	if (build_dns_rewrite_sockaddr(&v4_other, &out) != 0 ||
+	    build_dns_rewrite_sockaddr(&unix_ep, &out) != 0)
+		return 5;
+	if (build_dns_rewrite_sockaddr(&v4_dns, &out) != sizeof(out.v4) ||
+	    out.v4.sin_family != AF_INET ||
+	    out.v4.sin_port != htons(5353) ||
+	    out.v4.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+		return 6;
+	if (build_dns_rewrite_sockaddr(&v6_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5353) ||
+	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
+		return 7;
+	if (build_dns_rewrite_sockaddr(&mapped_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5353) ||
+	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
+		return 8;
+
+	memset(&ep6, 0, sizeof(ep6));
+	ep6.sin6_family = AF_INET6;
+	ep6.sin6_addr = in6addr_loopback;
+	ep6.sin6_port = htons(5353);
+	if (is_internal_proxy_endpoint6(&ep6, false))
+		return 9;
+	ep6.sin6_addr = expected_mapped;
+	if (!is_internal_proxy_endpoint6(&ep6, false))
+		return 10;
+
+	/* Both IPv4 and IPv6 DNS bound: native IPv6 uses [::1]:5355, mapped stays on 5353. */
+	DNS_PROXY_PORT6 = 5355;
+	if (build_dns_rewrite_sockaddr(&v6_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5355) ||
+	    !IN6_IS_ADDR_LOOPBACK(&out.v6.sin6_addr))
+		return 11;
+	if (build_dns_rewrite_sockaddr(&mapped_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5353) ||
+	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
+		return 12;
+
+	ep6.sin6_addr = in6addr_loopback;
+	ep6.sin6_port = htons(5355);
+	if (!is_internal_proxy_endpoint6(&ep6, false))
+		return 13;
+	ep6.sin6_port = htons(5353);
+	if (is_internal_proxy_endpoint6(&ep6, false))
+		return 14;
+	ep6.sin6_addr = expected_mapped;
+	ep6.sin6_port = htons(5355);
+	if (is_internal_proxy_endpoint6(&ep6, false))
+		return 15;
+
+	/* dest_internal_udp_token extracts loopback tokens only for UDP_PROXY_PORT. */
+	UDP_PROXY_PORT = 45678;
+	{
+		struct dest_endpoint udp4 = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 45678};
+		struct dest_endpoint udp6_mapped = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 45678};
+		struct dest_endpoint udp6_loop = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 45678};
+		struct dest_endpoint non_loop = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 45678};
+
+		build_loopback_sockaddr4(&udp4.sa.v4, 0x7f00002aU, 45678);
+		build_loopback_sockaddr6(&udp6_mapped.sa.v6, 0x7f00002bU, 45678);
+		build_dns_sockaddr6(&udp6_loop.sa.v6, 45678);
+		non_loop.sa.v4.sin_family = AF_INET;
+		non_loop.sa.v4.sin_port = htons(45678);
+		non_loop.sa.v4.sin_addr = v4_dns.sa.v4.sin_addr;
+		if (dest_internal_udp_token(&udp4) != 0x7f00002aU ||
+		    dest_internal_udp_token(&udp6_mapped) != 0x7f00002bU ||
+		    dest_internal_udp_token(&udp6_loop) != 0 ||
+		    dest_internal_udp_token(&non_loop) != 0 ||
+		    dest_internal_udp_token(&v4_dns) != 0)
+			return 20;
+		udp4.port = 5353;
+		if (dest_internal_udp_token(&udp4) != 0)
+			return 21;
+		udp4.port = 45678;
+		UDP_PROXY_PORT = 0;
+		if (dest_internal_udp_token(&udp4) != 0)
+			return 22;
+	}
+
+	/* client_prepare must reject --dns6-port without --dns-port. */
+	if (pipe(errpipe) < 0)
+		return 16;
+	pid = fork();
+	if (pid < 0)
+		return 17;
+	if (pid == 0) {
+		char *bad_argv[] = {"graftcp", "--dns6-port", "5355", "--", "/bin/true", NULL};
+
+		close(errpipe[0]);
+		if (dup2(errpipe[1], STDERR_FILENO) < 0)
+			_exit(98);
+		close(errpipe[1]);
+		client_prepare(5, bad_argv);
+		_exit(99);
+	}
+	close(errpipe[1]);
+	nread = read(errpipe[0], errbuf, sizeof(errbuf) - 1);
+	close(errpipe[0]);
+	if (nread < 0)
+		return 18;
+	errbuf[nread] = '\0';
+	if (waitpid(pid, &status, 0) != pid ||
+	    !WIFEXITED(status) || WEXITSTATUS(status) != 1 ||
+	    strstr(errbuf, "--dns6-port requires --dns-port") == NULL)
+		return 19;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	alarm(10);
+	if (argc == 2 && strcmp(argv[1], "dns-rewrite") == 0)
+		return test_dns_rewrite();
+	if (argc == 2 && strcmp(argv[1], "seccomp-filter") == 0) {
+#ifdef ENABLE_SECCOMP_BPF
+		return test_seccomp_filter();
+#else
+		return 0;
+#endif
+	}
 	if (argc == 2 && strcmp(argv[1], "untraced-vfork") == 0) {
 #if defined(SYS_clone3) && defined(CLONE_ARGS_SIZE_VER0)
 		return test_untraced_vfork();

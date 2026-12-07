@@ -37,7 +37,9 @@ CROSS_COMPILE ?=
 CC = $(CROSS_COMPILE)gcc
 CXX = $(CROSS_COMPILE)g++
 AR = $(CROSS_COMPILE)ar
-ARFLAGS ?= rcs
+ifeq ($(origin ARFLAGS),default)
+	ARFLAGS := rcs
+endif
 GO ?= go
 
 DEBUG ?= 0
@@ -71,11 +73,13 @@ GO_MOD_CACHE_DIR ?= $(CURDIR)/.gomodcache
 CC_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
 TARGET_GOARCH :=
 TARGET_GOARM :=
-ifneq ($(findstring aarch64,$(CC_MACHINE)),)
+ifneq ($(findstring x86_64,$(CC_MACHINE)),)
+	TARGET_GOARCH := amd64
+else ifneq ($(findstring aarch64,$(CC_MACHINE)),)
 	TARGET_GOARCH := arm64
 else ifneq ($(findstring arm,$(CC_MACHINE)),)
 	TARGET_GOARCH := arm
-	ifneq ($(findstring gnueabihf,$(CC_MACHINE)),)
+	ifneq ($(or $(findstring gnueabihf,$(CC_MACHINE)),$(findstring musleabihf,$(CC_MACHINE))),)
 		TARGET_GOARM := 7
 	endif
 else ifneq ($(or $(findstring i386,$(CC_MACHINE)),$(findstring i486,$(CC_MACHINE)),$(findstring i586,$(CC_MACHINE)),$(findstring i686,$(CC_MACHINE))),)
@@ -91,8 +95,8 @@ endif
 
 # Go does not track external C library changes in its build/test cache.
 # Hash the archive and its objects because thin archives only reference them.
-GO_ENV = GOTOOLCHAIN=local GOCACHE=$(GO_CACHE_DIR) GOMODCACHE=$(GO_MOD_CACHE_DIR) \
-	CGO_ENABLED=1 CC=$(CC) CXX=$(CXX) AR=$(AR) \
+GO_ENV = GOTOOLCHAIN=local GOCACHE=$(call shell_quote,$(GO_CACHE_DIR)) GOMODCACHE=$(call shell_quote,$(GO_MOD_CACHE_DIR)) \
+	CGO_ENABLED=1 CC=$(call shell_quote,$(CC)) CXX=$(call shell_quote,$(CXX)) AR=$(call shell_quote,$(AR)) \
 	CGO_CPPFLAGS=$(call shell_quote,$(CGO_CPPFLAGS))" -DGRAFTCP_ARCHIVE_HASH=$$(sha256sum libgraftcp.a $(LIB_OBJS) | sha256sum | cut -d ' ' -f 1)"
 ifdef TARGET_GOARCH
 	GO_ENV += GOOS=linux GOARCH=$(TARGET_GOARCH)
@@ -166,27 +170,43 @@ test-go: libgraftcp.a
 
 CIDR_TRIE_TEST_BIN := cidr-trie_test
 CIDR_TRIE_TEST_OBJS := cidr-trie_test.o cidr-trie.o
+SOCKET_TABLE_TEST_BIN := socket-table_test
+SOCKET_TABLE_TEST_OBJS := socket-table_test.o util.o
+PTRACE_OPS_TEST_BIN := ptrace-ops_test
+PTRACE_OPS_TEST_OBJS := ptrace-ops_test.o
 
-$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
+$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) $(SOCKET_TABLE_TEST_OBJS) $(PTRACE_OPS_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
 
 $(CIDR_TRIE_TEST_BIN): $(CIDR_TRIE_TEST_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^
+
+$(SOCKET_TABLE_TEST_BIN): $(SOCKET_TABLE_TEST_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^
+
+$(PTRACE_OPS_TEST_BIN): $(PTRACE_OPS_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
 reaped-child_test: reaped-child_test.o $(filter-out graftcp.o,$(LIB_OBJS))
 	$(CC) $(CFLAGS) -o $@ $^
 
-test-c: $(CIDR_TRIE_TEST_BIN) reaped-child_test
+test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) $(PTRACE_OPS_TEST_BIN) reaped-child_test
 	./$(CIDR_TRIE_TEST_BIN)
+	./$(SOCKET_TABLE_TEST_BIN)
+	./$(PTRACE_OPS_TEST_BIN)
 	./reaped-child_test stop-first
 	./reaped-child_test death-first
 	./reaped-child_test unqueued
 	./reaped-child_test overlap
 	./reaped-child_test untraced-vfork
+	./reaped-child_test seccomp-filter
+	./reaped-child_test dns-rewrite
 
 clean:
 	$(RM) $(LIB_OBJS) $(LIB_DEPS) libgraftcp.a $(TARGET) $(ALIAS_TARGET) \
 		$(CIDR_TRIE_TEST_BIN) $(CIDR_TRIE_TEST_OBJS) cidr-trie_test.d \
+		$(SOCKET_TABLE_TEST_BIN) $(SOCKET_TABLE_TEST_OBJS) socket-table_test.d \
+		$(PTRACE_OPS_TEST_BIN) $(PTRACE_OPS_TEST_OBJS) ptrace-ops_test.d \
 		reaped-child_test reaped-child_test.o reaped-child_test.d \
 		$(C_CONFIG_STAMP) $(AR_CONFIG_STAMP)
 
--include $(LIB_DEPS) cidr-trie_test.d reaped-child_test.d
+-include $(LIB_DEPS) cidr-trie_test.d socket-table_test.d ptrace-ops_test.d reaped-child_test.d

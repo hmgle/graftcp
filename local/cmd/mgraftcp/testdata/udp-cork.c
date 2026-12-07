@@ -154,13 +154,24 @@ int main(int argc, char **argv)
 			.msg_iov = &part, .msg_iovlen = 1,
 		};
 		sent = sendmsg(fd, &msg, MSG_MORE);
-	} else if (strcmp(argv[1], "sendmmsg") == 0) {
-		struct iovec part = {.iov_base = "first", .iov_len = 5};
-		struct mmsghdr msg = {.msg_hdr = {
-			.msg_name = &dest, .msg_namelen = sizeof(dest),
-			.msg_iov = &part, .msg_iovlen = 1,
-		}};
-		sent = sendmmsg(fd, &msg, 1, MSG_MORE) == 1 ? 5 : -1;
+	} else if (strcmp(argv[1], "sendmmsg") == 0 ||
+		   strcmp(argv[1], "sendmmsg-cork") == 0) {
+		struct iovec parts[] = {{"fi", 2}, {"rst", 3}};
+		struct mmsghdr msgs[2] = {0};
+
+		corked = strcmp(argv[1], "sendmmsg-cork") == 0;
+		if (corked && setsockopt(fd, IPPROTO_UDP, UDP_CORK, &flag, sizeof(flag)) < 0)
+			goto fail;
+		for (int i = 0; i < 2; i++) {
+			msgs[i].msg_hdr.msg_name = &dest;
+			msgs[i].msg_hdr.msg_namelen = sizeof(dest);
+			msgs[i].msg_hdr.msg_iov = &parts[i];
+			msgs[i].msg_hdr.msg_iovlen = 1;
+		}
+		if (syscall(SYS_sendmmsg, fd, msgs, 2, corked ? 0 : MSG_MORE) != 2 ||
+		    msgs[0].msg_len != 2 || msgs[1].msg_len != 3)
+			goto fail;
+		sent = 5;
 	} else if (strcmp(argv[1], "sendmmsg-fault") == 0) {
 		/* The kernel queues the payload, then fails to store msg_len. */
 		struct iovec part = {.iov_base = "first", .iov_len = 5};

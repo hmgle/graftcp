@@ -1,74 +1,129 @@
 package local
 
 import (
-	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
+	"sync"
 	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 const (
-	socks5Version       = 0x05
-	socks5AuthNone      = 0x00
-	socks5AuthUserPass  = 0x02
-	socks5AuthNoAccept  = 0xff
-	socks5CmdUDP        = 0x03
-	socks5AtypIPv4      = 0x01
-	socks5AtypDomain    = 0x03
-	socks5AtypIPv6      = 0x04
-	socks5HandshakeTime = 10 * time.Second
+	socks5Version         = 0x05
+	socks5AuthNone        = 0x00
+	socks5AuthUserPass    = 0x02
+	socks5AuthNoAccept    = 0xff
+	socks5CmdUDP          = 0x03
+	socks5AtypIPv4        = 0x01
+	socks5AtypDomain      = 0x03
+	socks5AtypIPv6        = 0x04
+	socks5HandshakeTime   = 10 * time.Second
+	socks5UDPMaxHeaderLen = 22
 )
 
 type socks5UDPForwarder struct {
 	proxy       *UDPProxy
-	clientAddr  *net.UDPAddr
-	tokenIP     net.IP
-	destUDPAddr *net.UDPAddr
+	session     *udpSession
+	header      [socks5UDPMaxHeaderLen]byte // pre-encoded RFC 1928 UDP header (10B IPv4 or 22B IPv6)
+	headerLen   int
 	association *socks5UDPAssociation
 }
 
 type socks5UDPAssociation struct {
 	tcp       net.Conn
 	udp       *net.UDPConn
-	relayAddr *net.UDPAddr
+	relayAddr netip.AddrPort
+	closeOnce sync.Once
 }
 
-func (l *Local) newSocks5UDPForwarder(proxy *UDPProxy, clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (udpForwarder, error) {
+func encodeSocks5UDPHeader(dest netip.AddrPort, dst []byte) (int, error) {
+	if !dest.IsValid() {
+		return 0, fmt.Errorf("invalid SOCKS5 UDP destination")
+	}
+	addr := dest.Addr()
+	dst[0] = 0x00
+	dst[1] = 0x00
+	dst[2] = 0x00
+	if addr.Is4() || addr.Is4In6() {
+		v4 := addr.As4()
+		dst[3] = socks5AtypIPv4
+		copy(dst[4:8], v4[:])
+		binary.BigEndian.PutUint16(dst[8:10], dest.Port())
+		return 10, nil
+	}
+	v6 := addr.As16()
+	dst[3] = socks5AtypIPv6
+	copy(dst[4:20], v6[:])
+	binary.BigEndian.PutUint16(dst[20:22], dest.Port())
+	return 22, nil
+}
+
+func (l *Local) newSocks5UDPForwarder(proxy *UDPProxy, session *udpSession) (udpForwarder, error) {
 	if l.socks5Addr == "" {
 		return nil, fmt.Errorf("SOCKS5 proxy is not configured")
 	}
 	if l.socks5Network != "tcp" {
 		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE over %s proxy transport is unsupported", l.socks5Network)
 	}
-	destUDPAddr, err := net.ResolveUDPAddr("udp", destAddr)
+	var header [22]byte
+	headerLen, err := encodeSocks5UDPHeader(session.dest, header[:])
 	if err != nil {
-		return nil, fmt.Errorf("resolve UDP destination %q: %w", destAddr, err)
+		return nil, err
 	}
-	association, err := newSocks5UDPAssociation(l.socks5Addr, l.socks5Username, l.socks5Password)
+	forward := l.directDialer
+	if forward == nil {
+		forward = timeoutDialer{timeout: socks5HandshakeTime}
+	}
+	association, err := newSocks5UDPAssociation(forward, l.socks5Addr, l.socks5Username, l.socks5Password)
 	if err != nil {
 		return nil, err
 	}
 	forwarder := &socks5UDPForwarder{
 		proxy:       proxy,
-		clientAddr:  cloneUDPAddr(clientAddr),
-		tokenIP:     cloneIP(tokenIP),
-		destUDPAddr: destUDPAddr,
+		session:     session,
+		header:      header,
+		headerLen:   headerLen,
 		association: association,
 	}
+	go forwarder.watchControl()
 	go forwarder.readLoop()
 	return forwarder, nil
 }
 
 func (f *socks5UDPForwarder) Write(payload []byte) error {
-	packet, err := encodeSocks5UDPDatagram(f.destUDPAddr, payload)
-	if err != nil {
+	total := f.headerLen + len(payload)
+	if total <= udpPacketMaxSize+socks5UDPMaxHeaderLen {
+		bufPtr := getUDPBuf()
+		pkt := (*bufPtr)[:total]
+		copy(pkt, f.header[:f.headerLen])
+		copy(pkt[f.headerLen:], payload)
+		_, err := f.association.udp.WriteToUDPAddrPort(pkt, f.association.relayAddr)
+		putUDPBuf(bufPtr)
 		return err
 	}
-	_, err = f.association.udp.WriteToUDP(packet, f.association.relayAddr)
+	pkt := make([]byte, total)
+	copy(pkt, f.header[:f.headerLen])
+	copy(pkt[f.headerLen:], payload)
+	_, err := f.association.udp.WriteToUDPAddrPort(pkt, f.association.relayAddr)
+	return err
+}
+
+// WriteWithHeadroom prepends the pre-encoded SOCKS5 UDP header into the
+// caller-reserved prefix of buf[:headroom] to avoid copying the payload.
+func (f *socks5UDPForwarder) WriteWithHeadroom(buf []byte, headroom, payloadLen int) error {
+	if headroom < f.headerLen {
+		return f.Write(buf[headroom : headroom+payloadLen])
+	}
+	start := headroom - f.headerLen
+	copy(buf[start:headroom], f.header[:f.headerLen])
+	_, err := f.association.udp.WriteToUDPAddrPort(buf[start:headroom+payloadLen], f.association.relayAddr)
 	return err
 }
 
@@ -76,19 +131,30 @@ func (f *socks5UDPForwarder) Close() error {
 	return f.association.Close()
 }
 
-func (f *socks5UDPForwarder) readLoop() {
-	buf := make([]byte, udpPacketMaxSize)
+// RFC 1928 section 7: a UDP association terminates when its TCP control
+// connection closes. Tear down the session immediately on control EOF/error.
+func (f *socks5UDPForwarder) watchControl() {
+	var buf [1]byte
 	for {
-		if err := f.association.udp.SetReadDeadline(time.Now().Add(udpSessionReadLimit)); err != nil {
+		_, err := f.association.tcp.Read(buf[:])
+		if err != nil {
+			_ = f.association.Close()
+			f.proxy.removeSession(f.session)
 			return
 		}
-		n, _, err := f.association.udp.ReadFromUDP(buf)
+	}
+}
+
+func (f *socks5UDPForwarder) readLoop() {
+	bufPtr := getUDPBuf()
+	defer putUDPBuf(bufPtr)
+	buf := (*bufPtr)[:udpPacketMaxSize]
+	for {
+		n, _, err := f.association.udp.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				continue
-			}
-			if !isClosedNetworkError(err) {
+			if !errors.Is(err, net.ErrClosed) {
 				log.Errorf("SOCKS5 UDP read err: %s", err.Error())
+				f.proxy.removeSession(f.session)
 			}
 			return
 		}
@@ -97,8 +163,12 @@ func (f *socks5UDPForwarder) readLoop() {
 			log.Errorf("SOCKS5 UDP response parse err: %s", err.Error())
 			continue
 		}
-		if err := f.proxy.sendToClient(payload, f.tokenIP, f.clientAddr); err != nil {
-			log.Errorf("SOCKS5 UDP response write to %s err: %s", f.clientAddr.String(), err.Error())
+		f.session.touchIfStale(time.Now())
+		if err := f.proxy.sendToClient(payload, f.session.tokenOOB, f.session.client); err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				log.Errorf("SOCKS5 UDP response write to %s err: %s", f.session.client.String(), err.Error())
+				f.proxy.removeSession(f.session)
+			}
 			return
 		}
 	}
@@ -109,25 +179,31 @@ func (a *socks5UDPAssociation) Close() error {
 	if a == nil {
 		return nil
 	}
-	if a.udp != nil {
-		if err := a.udp.Close(); err != nil && closeErr == nil {
-			closeErr = err
+	a.closeOnce.Do(func() {
+		if a.udp != nil {
+			if err := a.udp.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
 		}
-	}
-	if a.tcp != nil {
-		if err := a.tcp.Close(); err != nil && closeErr == nil {
-			closeErr = err
+		if a.tcp != nil {
+			if err := a.tcp.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
 		}
-	}
+	})
 	return closeErr
 }
 
-func newSocks5UDPAssociation(proxyAddr, username, password string) (*socks5UDPAssociation, error) {
-	tcpConn, err := net.DialTimeout("tcp", proxyAddr, socks5HandshakeTime)
+func newSocks5UDPAssociation(forward proxy.Dialer, proxyAddr, username, password string) (*socks5UDPAssociation, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), socks5HandshakeTime)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+
+	tcpConn, err := dialWithContext(ctx, forward, "tcp", proxyAddr)
 	if err != nil {
 		return nil, fmt.Errorf("dial SOCKS5 proxy %q: %w", proxyAddr, err)
 	}
-	if err := tcpConn.SetDeadline(time.Now().Add(socks5HandshakeTime)); err != nil {
+	if err := tcpConn.SetDeadline(deadline); err != nil {
 		_ = tcpConn.Close()
 		return nil, err
 	}
@@ -146,9 +222,8 @@ func newSocks5UDPAssociation(proxyAddr, username, password string) (*socks5UDPAs
 		_ = tcpConn.Close()
 		return nil, err
 	}
-	if err := tcpConn.SetDeadline(time.Time{}); err != nil {
+	if err := clearProxyDeadline(tcpConn); err != nil {
 		_ = udpConn.Close()
-		_ = tcpConn.Close()
 		return nil, err
 	}
 	return &socks5UDPAssociation{
@@ -160,10 +235,11 @@ func newSocks5UDPAssociation(proxyAddr, username, password string) (*socks5UDPAs
 
 func listenSocks5UDP(proxyAddr string) (*net.UDPConn, error) {
 	network := "udp"
-	if tcpAddr, err := net.ResolveTCPAddr("tcp", proxyAddr); err == nil && tcpAddr.IP != nil {
-		if tcpAddr.IP.To4() != nil {
+	if ap, err := netip.ParseAddrPort(proxyAddr); err == nil {
+		addr := ap.Addr().Unmap()
+		if addr.Is4() {
 			network = "udp4"
-		} else if tcpAddr.IP.To16() != nil {
+		} else if addr.Is6() {
 			network = "udp6"
 		}
 	}
@@ -171,13 +247,19 @@ func listenSocks5UDP(proxyAddr string) (*net.UDPConn, error) {
 }
 
 func socks5NegotiateAuth(conn net.Conn, username, password string) error {
-	methods := []byte{socks5AuthNone}
+	var req [4]byte
+	req[0] = socks5Version
+	n := 3
 	if username != "" {
-		methods = append(methods, socks5AuthUserPass)
+		req[1] = 2
+		req[2] = socks5AuthNone
+		req[3] = socks5AuthUserPass
+		n = 4
+	} else {
+		req[1] = 1
+		req[2] = socks5AuthNone
 	}
-	req := []byte{socks5Version, byte(len(methods))}
-	req = append(req, methods...)
-	if _, err := conn.Write(req); err != nil {
+	if _, err := conn.Write(req[:n]); err != nil {
 		return err
 	}
 
@@ -204,7 +286,8 @@ func socks5UsernamePasswordAuth(conn net.Conn, username, password string) error 
 	if len(username) > 255 || len(password) > 255 {
 		return fmt.Errorf("SOCKS5 username/password is too long")
 	}
-	req := []byte{0x01, byte(len(username))}
+	req := make([]byte, 0, 3+len(username)+len(password))
+	req = append(req, 0x01, byte(len(username)))
 	req = append(req, username...)
 	req = append(req, byte(len(password)))
 	req = append(req, password...)
@@ -224,24 +307,32 @@ func socks5UsernamePasswordAuth(conn net.Conn, username, password string) error 
 	return nil
 }
 
-func socks5UDPAssociate(conn net.Conn, proxyAddr string, bindAddr *net.UDPAddr) (*net.UDPAddr, error) {
+func socks5UDPAssociate(conn net.Conn, proxyAddr string, bindAddr *net.UDPAddr) (netip.AddrPort, error) {
 	req, err := encodeSocks5UDPAssociateRequest(bindAddr)
 	if err != nil {
-		return nil, err
+		return netip.AddrPort{}, err
 	}
 	if _, err := conn.Write(req); err != nil {
-		return nil, err
+		return netip.AddrPort{}, err
 	}
 	_, host, port, err := readSocks5Reply(conn)
 	if err != nil {
-		return nil, err
+		return netip.AddrPort{}, err
 	}
 	if isUnspecifiedHost(host) {
 		if proxyHost, _, splitErr := net.SplitHostPort(proxyAddr); splitErr == nil {
 			host = proxyHost
 		}
 	}
-	return net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return netip.AddrPortFrom(ip.Unmap(), uint16(port)), nil
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	ap := udpAddr.AddrPort()
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
 // isUnspecifiedHost reports whether host is empty or refers to the IPv4/IPv6
@@ -251,7 +342,7 @@ func isUnspecifiedHost(host string) bool {
 	if host == "" {
 		return true
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
 		return true
 	}
 	return false
@@ -272,15 +363,14 @@ func encodeSocks5UDPAssociateRequest(bindAddr *net.UDPAddr) ([]byte, error) {
 			return nil, fmt.Errorf("invalid SOCKS5 UDP bind IP %q", bindAddr.IP.String())
 		}
 	}
-	var buf bytes.Buffer
-	buf.Grow(3 + 1 + len(addr) + 2)
-	buf.WriteByte(socks5Version)
-	buf.WriteByte(socks5CmdUDP)
-	buf.WriteByte(0x00)
-	buf.WriteByte(atyp)
-	buf.Write(addr)
-	_ = binary.Write(&buf, binary.BigEndian, port)
-	return buf.Bytes(), nil
+	buf := make([]byte, 4+len(addr)+2)
+	buf[0] = socks5Version
+	buf[1] = socks5CmdUDP
+	buf[2] = 0x00
+	buf[3] = atyp
+	copy(buf[4:], addr)
+	binary.BigEndian.PutUint16(buf[4+len(addr):], port)
+	return buf, nil
 }
 
 func readSocks5Reply(conn net.Conn) (byte, string, int, error) {
@@ -313,13 +403,13 @@ func readSocks5Address(r io.Reader, atyp byte) (string, error) {
 		if _, err := io.ReadFull(r, ip[:]); err != nil {
 			return "", err
 		}
-		return net.IP(ip[:]).String(), nil
+		return netip.AddrFrom4(ip).String(), nil
 	case socks5AtypIPv6:
 		var ip [16]byte
 		if _, err := io.ReadFull(r, ip[:]); err != nil {
 			return "", err
 		}
-		return net.IP(ip[:]).String(), nil
+		return netip.AddrFrom16(ip).String(), nil
 	case socks5AtypDomain:
 		var lenBuf [1]byte
 		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
@@ -339,24 +429,15 @@ func encodeSocks5UDPDatagram(dest *net.UDPAddr, payload []byte) ([]byte, error) 
 	if dest == nil {
 		return nil, fmt.Errorf("nil SOCKS5 UDP destination")
 	}
-	var atyp byte
-	var addr []byte
-	if ip4 := dest.IP.To4(); ip4 != nil {
-		atyp = socks5AtypIPv4
-		addr = ip4
-	} else if ip16 := dest.IP.To16(); ip16 != nil {
-		atyp = socks5AtypIPv6
-		addr = ip16
-	} else {
-		return nil, fmt.Errorf("invalid SOCKS5 UDP destination IP %q", dest.IP.String())
+	var header [22]byte
+	n, err := encodeSocks5UDPHeader(dest.AddrPort(), header[:])
+	if err != nil {
+		return nil, err
 	}
-	var buf bytes.Buffer
-	buf.Grow(3 + 1 + len(addr) + 2 + len(payload))
-	buf.Write([]byte{0x00, 0x00, 0x00, atyp})
-	buf.Write(addr)
-	_ = binary.Write(&buf, binary.BigEndian, uint16(dest.Port))
-	buf.Write(payload)
-	return buf.Bytes(), nil
+	out := make([]byte, n+len(payload))
+	copy(out, header[:n])
+	copy(out[n:], payload)
+	return out, nil
 }
 
 // The returned payload shares the packet's backing array.
@@ -389,8 +470,4 @@ func parseSocks5UDPDatagram(packet []byte) ([]byte, error) {
 		return nil, fmt.Errorf("short SOCKS5 UDP address header")
 	}
 	return packet[offset:], nil
-}
-
-func isClosedNetworkError(err error) bool {
-	return errors.Is(err, net.ErrClosed)
 }

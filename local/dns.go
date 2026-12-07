@@ -1,11 +1,13 @@
 package local
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -14,17 +16,43 @@ const (
 	dnsPacketMaxSize     = 65535
 	dnsTCPTimeout        = 10 * time.Second
 	dnsPacketConcurrency = 1024
+	dnsPoolMaxIdle       = 8
+	dnsPoolIdleTTL       = 30 * time.Second
 )
+
+var dnsBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 2+dnsPacketMaxSize)
+		return &buf
+	},
+}
+
+type pooledDNSConn struct {
+	conn     net.Conn
+	lastUsed time.Time
+}
 
 // DNSProxy forwards local UDP DNS queries to an upstream DNS server over TCP.
 type DNSProxy struct {
 	local    *Local
 	upstream string
+	ipv6Port int
 
 	startOnce sync.Once
 	mu        sync.Mutex
+	closed    bool
 	conns     []*net.UDPConn
+	pool      []pooledDNSConn
 	packetSem chan struct{}
+}
+
+// IPv6Port returns the bound [::1] UDP listener port, or 0 when IPv6 DNS
+// listening is disabled.
+func (p *DNSProxy) IPv6Port() int {
+	if p == nil {
+		return 0
+	}
+	return p.ipv6Port
 }
 
 // ListenDNSProxy binds DNS UDP listeners on 127.0.0.1 and best-effort ::1.
@@ -48,10 +76,11 @@ func (l *Local) ListenDNSProxy(upstream string) (*DNSProxy, int, error) {
 		packetSem: make(chan struct{}, dnsPacketConcurrency),
 	}
 
-	if udp6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: port}); err == nil {
+	if udp6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback}); err == nil {
 		p.conns = append(p.conns, udp6)
+		p.ipv6Port = udp6.LocalAddr().(*net.UDPAddr).Port
 	} else {
-		log.Warnf("DNS udp6 listener disabled on [::1]:%d: %s", port, err.Error())
+		log.Warnf("DNS udp6 listener disabled on [::1]: %s (IPv6 DNS queries will fall back to 127.0.0.1:%d)", err.Error(), port)
 	}
 
 	return p, port, nil
@@ -82,19 +111,26 @@ func (p *DNSProxy) Start() {
 		}
 		if len(conns) > 0 {
 			port := conns[0].LocalAddr().(*net.UDPAddr).Port
-			log.Infof("graftcp DNS proxy started on 127.0.0.1:%d, upstream %s", port, p.upstream)
+			if p.ipv6Port > 0 {
+				log.Infof("graftcp DNS proxy started on 127.0.0.1:%d and [::1]:%d, upstream %s", port, p.ipv6Port, p.upstream)
+			} else {
+				log.Infof("graftcp DNS proxy started on 127.0.0.1:%d, upstream %s", port, p.upstream)
+			}
 		}
 	})
 }
 
-// Close stops all UDP listeners owned by the DNS proxy.
+// Close stops all UDP listeners and closes idle upstream TCP connections.
 func (p *DNSProxy) Close() error {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
+	p.closed = true
 	conns := p.conns
 	p.conns = nil
+	pool := p.pool
+	p.pool = nil
 	p.mu.Unlock()
 
 	var closeErr error
@@ -103,13 +139,101 @@ func (p *DNSProxy) Close() error {
 			closeErr = err
 		}
 	}
+	for _, entry := range pool {
+		_ = entry.conn.Close()
+	}
 	return closeErr
+}
+
+func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
+	if allowReuse {
+		now := time.Now()
+		var expired []net.Conn
+
+		p.mu.Lock()
+		for len(p.pool) > 0 {
+			last := p.pool[len(p.pool)-1]
+			p.pool[len(p.pool)-1] = pooledDNSConn{}
+			p.pool = p.pool[:len(p.pool)-1]
+			if now.Sub(last.lastUsed) <= dnsPoolIdleTTL {
+				p.mu.Unlock()
+				for _, c := range expired {
+					_ = c.Close()
+				}
+				return last.conn, true, nil
+			}
+			expired = append(expired, last.conn)
+		}
+		closed := p.closed
+		p.mu.Unlock()
+
+		for _, c := range expired {
+			_ = c.Close()
+		}
+		if closed {
+			return nil, false, net.ErrClosed
+		}
+	} else {
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return nil, false, net.ErrClosed
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), dnsTCPTimeout)
+	defer cancel()
+	conn, err := p.local.dialTCPContext(ctx, p.upstream)
+	if err != nil {
+		return nil, false, err
+	}
+	return conn, false, nil
+}
+
+func (p *DNSProxy) releaseTCPConn(conn net.Conn) {
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return
+	}
+	now := time.Now()
+	var expired []net.Conn
+
+	p.mu.Lock()
+	// Trim expired entries from the oldest (front) end of the LIFO pool so
+	// idle sockets at the bottom do not linger or consume pool capacity.
+	evict := 0
+	for evict < len(p.pool) && now.Sub(p.pool[evict].lastUsed) > dnsPoolIdleTTL {
+		expired = append(expired, p.pool[evict].conn)
+		evict++
+	}
+	if evict > 0 {
+		remaining := copy(p.pool, p.pool[evict:])
+		for i := remaining; i < len(p.pool); i++ {
+			p.pool[i] = pooledDNSConn{}
+		}
+		p.pool = p.pool[:remaining]
+	}
+	if p.closed || len(p.pool) >= dnsPoolMaxIdle {
+		p.mu.Unlock()
+		for _, c := range expired {
+			_ = c.Close()
+		}
+		_ = conn.Close()
+		return
+	}
+	p.pool = append(p.pool, pooledDNSConn{conn: conn, lastUsed: now})
+	p.mu.Unlock()
+
+	for _, c := range expired {
+		_ = c.Close()
+	}
 }
 
 func (p *DNSProxy) serve(conn *net.UDPConn) {
 	buf := make([]byte, dnsPacketMaxSize)
 	for {
-		n, addr, err := conn.ReadFromUDP(buf)
+		n, addr, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				log.Errorf("DNS udp read err: %s", err.Error())
@@ -121,59 +245,85 @@ func (p *DNSProxy) serve(conn *net.UDPConn) {
 		}
 		select {
 		case p.packetSem <- struct{}{}:
-			query := make([]byte, n)
-			copy(query, buf[:n])
+			// Leave 2 leading bytes for the RFC 7766 TCP length prefix.
+			framePtr := dnsBufPool.Get().(*[]byte)
+			frame := (*framePtr)[:2+n]
+			binary.BigEndian.PutUint16(frame[:2], uint16(n))
+			copy(frame[2:], buf[:n])
 			go func() {
-				defer func() { <-p.packetSem }()
-				p.handle(conn, addr, query)
+				defer func() {
+					dnsBufPool.Put(framePtr)
+					<-p.packetSem
+				}()
+				p.handleFramed(conn, addr, frame)
 			}()
 		default:
-			log.Warnf("DNS proxy dropping query from %s: handlers busy", addr.String())
+			if logEnabled() {
+				log.Warnf("DNS proxy dropping query from %s: handlers busy", addr.String())
+			}
 		}
 	}
 }
 
-func (p *DNSProxy) handle(udpConn *net.UDPConn, clientAddr *net.UDPAddr, query []byte) {
-	response, err := p.exchangeTCP(query)
+func (p *DNSProxy) handleFramed(udpConn *net.UDPConn, clientAddr netip.AddrPort, frame []byte) {
+	respPtr := dnsBufPool.Get().(*[]byte)
+	defer dnsBufPool.Put(respPtr)
+
+	response, err := p.exchangeTCPFramed(frame, *respPtr)
 	if err != nil {
-		log.Errorf("DNS exchange for %s err: %s", clientAddr.String(), err.Error())
+		if !errors.Is(err, net.ErrClosed) && logEnabled() {
+			log.Errorf("DNS exchange for %s err: %s", clientAddr.String(), err.Error())
+		}
 		return
 	}
-	if _, err := udpConn.WriteToUDP(response, clientAddr); err != nil {
-		log.Errorf("DNS udp write to %s err: %s", clientAddr.String(), err.Error())
+	if _, err := udpConn.WriteToUDPAddrPort(response, clientAddr); err != nil && !errors.Is(err, net.ErrClosed) {
+		if logEnabled() {
+			log.Errorf("DNS udp write to %s err: %s", clientAddr.String(), err.Error())
+		}
 	}
 }
 
-func (p *DNSProxy) exchangeTCP(query []byte) ([]byte, error) {
-	if len(query) > dnsPacketMaxSize {
-		return nil, fmt.Errorf("DNS query too large: %d", len(query))
+func (p *DNSProxy) exchangeTCPFramed(frame []byte, respBuf []byte) ([]byte, error) {
+	if len(frame) < 2 || len(frame)-2 > dnsPacketMaxSize {
+		return nil, fmt.Errorf("DNS query invalid size: %d", len(frame)-2)
 	}
 
-	conn, err := p.local.dialTCP(p.upstream)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := range 2 {
+		conn, reused, err := p.acquireTCPConn(attempt == 0)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := doDNSTCPExchange(conn, frame, respBuf)
+		if err == nil {
+			p.releaseTCPConn(conn)
+			return resp, nil
+		}
+		_ = conn.Close()
+		lastErr = err
+		if !reused {
+			break
+		}
 	}
-	defer conn.Close()
+	return nil, lastErr
+}
+
+func doDNSTCPExchange(conn net.Conn, frame []byte, respBuf []byte) ([]byte, error) {
 	if err := conn.SetDeadline(time.Now().Add(dnsTCPTimeout)); err != nil {
 		return nil, err
 	}
-
+	if _, err := conn.Write(frame); err != nil {
+		return nil, err
+	}
 	var lenBuf [2]byte
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(query)))
-	if _, err := conn.Write(lenBuf[:]); err != nil {
-		return nil, err
-	}
-	if _, err := conn.Write(query); err != nil {
-		return nil, err
-	}
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
 		return nil, err
 	}
-	respLen := binary.BigEndian.Uint16(lenBuf[:])
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 	if respLen == 0 {
 		return nil, fmt.Errorf("empty DNS TCP response")
 	}
-	response := make([]byte, respLen)
+	response := respBuf[:respLen]
 	if _, err := io.ReadFull(conn, response); err != nil {
 		return nil, err
 	}

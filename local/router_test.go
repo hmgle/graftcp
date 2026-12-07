@@ -1,6 +1,8 @@
 package local
 
 import (
+	"net/netip"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -203,7 +205,7 @@ func TestDatagramRouteRegistryReclaimsIdleSendTokens(t *testing.T) {
 	registry.StartUse(failedToken)
 	registry.FinishUse(failedToken, false)
 
-	registry.SweepIdle(now, idle)
+	registry.SweepIdle(time.Now().Add(idle+time.Second), idle)
 	if _, ok := registry.Lookup(tokenToIP(sendToken)); ok {
 		t.Fatal("Lookup() found the expired send route")
 	}
@@ -228,8 +230,7 @@ func TestDatagramRouteRegistryLookupRefreshesIdleTime(t *testing.T) {
 	const idle = 2 * time.Minute
 	now := time.Now()
 	route := registry.transient[token]
-	route.lastSeen = now.Add(-idle - time.Second)
-	registry.transient[token] = route
+	route.lastSeenNano.Store(now.Add(-idle - time.Second).UnixNano())
 	if _, ok := registry.Lookup(tokenToIP(token)); !ok {
 		t.Fatal("Lookup() missed the route before the sweep")
 	}
@@ -275,4 +276,221 @@ func TestDatagramRouteRegistryPinWithOutstandingReservations(t *testing.T) {
 	if got, ok := registry.Lookup(tokenToIP(token)); !ok || got != host+":53" {
 		t.Fatalf("Lookup() after token wrap = %q, %v", got, ok)
 	}
+}
+
+func TestRouteRegistryAddrPortAndConcurrentDatagramLookup(t *testing.T) {
+	tcpReg := NewRouteRegistry()
+	wantTCP := netip.MustParseAddrPort("[2001:db8::42]:443")
+	tok, err := tcpReg.RegisterAddrPort(wantTCP)
+	if err != nil {
+		t.Fatalf("RegisterAddrPort() error = %v", err)
+	}
+	gotTCP, ok := tcpReg.ConsumeAddrPort(tokenToIP(tok))
+	if !ok || gotTCP != wantTCP {
+		t.Fatalf("ConsumeAddrPort() = %v, %v; want %v", gotTCP, ok, wantTCP)
+	}
+
+	udpReg := NewDatagramRouteRegistry()
+	wantUDP := netip.MustParseAddrPort("198.51.100.7:5353")
+	uTok, err := udpReg.ReserveAddrPort(wantUDP)
+	if err != nil {
+		t.Fatalf("ReserveAddrPort() error = %v", err)
+	}
+	udpReg.FinishRewrite(uTok, true)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				got, ok := udpReg.LookupToken(uTok)
+				if !ok || got != wantUDP {
+					t.Errorf("LookupToken() = %v, %v; want %v", got, ok, wantUDP)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestDatagramRouteRegistryReserveAddrPortFast(t *testing.T) {
+	reg := NewDatagramRouteRegistry()
+	dest := netip.MustParseAddrPort("198.51.100.42:9000")
+
+	// First reservation is uncommitted: caller must report FinishRewrite.
+	tok1, already, pinned, err := reg.ReserveAddrPortFast(dest, false)
+	if err != nil || already || pinned {
+		t.Fatalf("first ReserveAddrPortFast() = (%v, %v, %v, %v), want uncommitted", tok1, already, pinned, err)
+	}
+	reg.FinishRewrite(tok1, true)
+
+	// Committed non-retaining reservation skips FinishRewrite.
+	tok2, already, pinned, err := reg.ReserveAddrPortFast(dest, false)
+	if err != nil || tok2 != tok1 || !already || pinned {
+		t.Fatalf("committed ReserveAddrPortFast(false) = (%v, %v, %v, %v)", tok2, already, pinned, err)
+	}
+
+	// Retaining reservation on a non-pinned route still requires StartUse/FinishUse.
+	tok3, already, pinned, err := reg.ReserveAddrPortFast(dest, true)
+	if err != nil || tok3 != tok1 || already || pinned {
+		t.Fatalf("committed ReserveAddrPortFast(true) = (%v, %v, %v, %v)", tok3, already, pinned, err)
+	}
+	reg.StartUse(tok3)
+	reg.FinishUse(tok3, true)
+
+	// Once pinned, both retaining and non-retaining report alreadyActive && pinned.
+	for _, retain := range []bool{false, true} {
+		tok, already, pinned, err := reg.ReserveAddrPortFast(dest, retain)
+		if err != nil || tok != tok1 || !already || !pinned {
+			t.Fatalf("pinned ReserveAddrPortFast(%v) = (%v, %v, %v, %v)", retain, tok, already, pinned, err)
+		}
+	}
+}
+
+func TestDatagramRouteRegistryRejectedUseExpiresOnIdleSweep(t *testing.T) {
+	reg := &DatagramRouteRegistry{
+		allocator: newLoopbackGen(loopbackStartToken, loopbackStartToken),
+	}
+	dest := netip.MustParseAddrPort("198.51.100.77:7001")
+
+	tok, already, pinned, err := reg.ReserveAddrPortFast(dest, true)
+	if err != nil || already || pinned {
+		t.Fatalf("ReserveAddrPortFast() = (%v, %v, %v, %v)", tok, already, pinned, err)
+	}
+	reg.StartUse(tok)
+	reg.FinishUse(tok, false)
+
+	// Exposed route stays transiently routable for concurrent senders.
+	if got, ok := reg.LookupToken(tok); !ok || got != dest {
+		t.Fatalf("LookupToken() after rejected FinishUse = (%v, %v), want %v", got, ok, dest)
+	}
+	// Rejected route must not be pinned and is reclaimed by idle sweep.
+	reg.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+	if _, ok := reg.LookupToken(tok); ok {
+		t.Fatal("rejected FinishUse route survived idle sweep")
+	}
+	dest2 := netip.MustParseAddrPort("198.51.100.78:7002")
+	tok2, _, _, err := reg.ReserveAddrPortFast(dest2, false)
+	if err != nil || tok2 != tok {
+		t.Fatalf("reused ReserveAddrPortFast() = (%v, %v), want token %v", tok2, err, tok)
+	}
+}
+
+func TestDatagramRouteRegistryRejectedUseRefreshesExistingRoute(t *testing.T) {
+	reg := &DatagramRouteRegistry{
+		allocator: newLoopbackGen(loopbackStartToken, loopbackStartToken),
+	}
+	const idle = 2 * time.Minute
+	dest := netip.MustParseAddrPort("198.51.100.79:7003")
+
+	tok, already, pinned, err := reg.ReserveAddrPortFast(dest, false)
+	if err != nil || already || pinned {
+		t.Fatalf("initial ReserveAddrPortFast() = (%v, %v, %v, %v)", tok, already, pinned, err)
+	}
+	reg.FinishRewrite(tok, true)
+	reg.transient[tok].lastSeenNano.Store(time.Now().Add(-idle - time.Second).UnixNano())
+
+	// Re-exposing an about-to-expire route in a retaining syscall that fails
+	// must refresh lastSeenNano so SweepIdle cannot reclaim it before LookupToken.
+	reused, already, pinned, err := reg.ReserveAddrPortFast(dest, true)
+	if err != nil || reused != tok || already || pinned {
+		t.Fatalf("reused ReserveAddrPortFast(true) = (%v, %v, %v, %v), want token %v", reused, already, pinned, err, tok)
+	}
+	reg.StartUse(reused)
+	reg.FinishUse(reused, false)
+
+	reg.SweepIdle(time.Now(), idle)
+	if got, ok := reg.LookupToken(tok); !ok || got != dest {
+		t.Fatalf("LookupToken() after immediate SweepIdle = (%v, %v), want %v", got, ok, dest)
+	}
+
+	reg.SweepIdle(time.Now().Add(idle+time.Second), idle)
+	if _, ok := reg.LookupToken(tok); ok {
+		t.Fatal("rejected re-exposure pinned existing route")
+	}
+	dest2 := netip.MustParseAddrPort("198.51.100.80:7004")
+	tok2, _, _, err := reg.ReserveAddrPortFast(dest2, false)
+	if err != nil || tok2 != tok {
+		t.Fatalf("ReserveAddrPortFast() after reclaim = (%v, %v), want token %v", tok2, err, tok)
+	}
+}
+
+func TestDatagramRouteRegistryStartExposedUse(t *testing.T) {
+	const idle = 2 * time.Minute
+
+	t.Run("rejects-unknown-uncommitted-and-pinned", func(t *testing.T) {
+		reg := NewDatagramRouteRegistry()
+		if reg.StartExposedUse(0) || reg.StartExposedUse(loopbackStartToken) {
+			t.Fatal("StartExposedUse() accepted zero or unknown token")
+		}
+
+		dest := netip.MustParseAddrPort("198.51.100.81:7001")
+		tok, err := reg.ReserveAddrPort(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reg.StartExposedUse(tok) {
+			t.Fatal("StartExposedUse() accepted an uncommitted rewriting token")
+		}
+
+		// Once in flight, another thread's retaining syscall can track and pin it.
+		reg.StartUse(tok)
+		if !reg.StartExposedUse(tok) {
+			t.Fatal("StartExposedUse() rejected an in-flight token")
+		}
+		// Original caller fails; the second caller keeps it alive until it finishes.
+		reg.FinishUse(tok, false)
+		reg.SweepIdle(time.Now().Add(idle+time.Second), idle)
+		if got, ok := reg.LookupToken(tok); !ok || got != dest {
+			t.Fatalf("LookupToken() while exposed use in flight = (%v, %v), want %v", got, ok, dest)
+		}
+		reg.FinishUse(tok, true)
+		reg.SweepIdle(time.Now().Add(idle+time.Second), idle)
+		if got, ok := reg.LookupToken(tok); !ok || got != dest {
+			t.Fatalf("LookupToken() after exposed use pinned = (%v, %v), want %v", got, ok, dest)
+		}
+		if reg.StartExposedUse(tok) {
+			t.Fatal("StartExposedUse() returned true for an already-pinned token")
+		}
+	})
+
+	t.Run("committed-accept-pins-and-reject-refreshes", func(t *testing.T) {
+		reg := NewDatagramRouteRegistry()
+		destAccept := netip.MustParseAddrPort("198.51.100.82:7002")
+		tokAccept, err := reg.ReserveAddrPort(destAccept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg.FinishRewrite(tokAccept, true)
+		if !reg.StartExposedUse(tokAccept) {
+			t.Fatal("StartExposedUse() rejected a committed transient token")
+		}
+		reg.FinishUse(tokAccept, true)
+		reg.SweepIdle(time.Now().Add(idle+time.Second), idle)
+		if got, ok := reg.LookupToken(tokAccept); !ok || got != destAccept {
+			t.Fatalf("pinned exposed token = (%v, %v), want %v", got, ok, destAccept)
+		}
+
+		destReject := netip.MustParseAddrPort("198.51.100.83:7003")
+		tokReject, err := reg.ReserveAddrPort(destReject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg.FinishRewrite(tokReject, true)
+		reg.transient[tokReject].lastSeenNano.Store(time.Now().Add(-idle - time.Second).UnixNano())
+		if !reg.StartExposedUse(tokReject) {
+			t.Fatal("StartExposedUse() rejected a committed stale token")
+		}
+		reg.FinishUse(tokReject, false)
+		reg.SweepIdle(time.Now(), idle)
+		if got, ok := reg.LookupToken(tokReject); !ok || got != destReject {
+			t.Fatalf("LookupToken() after rejected exposed use = (%v, %v), want %v", got, ok, destReject)
+		}
+		reg.SweepIdle(time.Now().Add(idle+time.Second), idle)
+		if _, ok := reg.LookupToken(tokReject); ok {
+			t.Fatal("rejected exposed use pinned transient token")
+		}
+	})
 }

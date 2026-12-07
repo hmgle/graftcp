@@ -7,8 +7,8 @@ import (
 	"io"
 	"math/rand"
 	"net"
-	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -74,6 +74,8 @@ type socks5ProxyEndpoint struct {
 }
 
 // SOCKS5.Dial returns the raw transport, preserving CloseWrite and splice.
+// SOCKS5.DialContext wraps the transport in *socks.Conn, so only use it when
+// a caller supplies a cancellable/deadline context (such as DNS-over-TCP).
 type socks5ConnectDialer struct{ proxy.Dialer }
 
 func (d socks5ConnectDialer) Dial(network, addr string) (net.Conn, error) {
@@ -85,6 +87,30 @@ func (d socks5ConnectDialer) Dial(network, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+func (d socks5ConnectDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if ctx.Done() == nil {
+		return d.Dial(network, addr)
+	}
+	conn, err := dialWithContext(ctx, d.Dialer, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := clearProxyDeadline(conn); err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+func dialWithContext(ctx context.Context, dialer proxy.Dialer, network, addr string) (net.Conn, error) {
+	if cd, ok := dialer.(proxy.ContextDialer); ok {
+		return cd.DialContext(ctx, network, addr)
+	}
+	if ctx.Done() == nil {
+		return dialer.Dial(network, addr)
+	}
+	return dialProxyContext(ctx, dialer, network, addr)
 }
 
 func (e socks5ProxyEndpoint) String() string {
@@ -149,12 +175,12 @@ func NewLocalListener(listenAddr string) (*Local, error) {
 }
 
 // NewLocal ...
-func NewLocal(listenAddr, socks5Addr, socks5Username, socks5PassWord, httpProxyAddr string) (*Local, error) {
+func NewLocal(listenAddr, socks5Addr, socks5Username, socks5Password, httpProxyAddr string) (*Local, error) {
 	local, err := NewLocalListener(listenAddr)
 	if err != nil {
 		return nil, err
 	}
-	if err := local.ConfigureProxy(socks5Addr, socks5Username, socks5PassWord, httpProxyAddr); err != nil {
+	if err := local.ConfigureProxy(socks5Addr, socks5Username, socks5Password, httpProxyAddr); err != nil {
 		return nil, err
 	}
 	return local, nil
@@ -164,9 +190,9 @@ func NewLocal(listenAddr, socks5Addr, socks5Username, socks5PassWord, httpProxyA
 // listener. Both halves are independent; passing an empty address clears the
 // corresponding dialer without touching the other one. Errors leave the
 // affected dialer unset and are returned to the caller.
-func (l *Local) ConfigureProxy(socks5Addr, socks5Username, socks5PassWord, httpProxyAddr string) error {
+func (l *Local) ConfigureProxy(socks5Addr, socks5Username, socks5Password, httpProxyAddr string) error {
 	var errs []error
-	if err := l.ConfigureSOCKS5(socks5Addr, socks5Username, socks5PassWord); err != nil {
+	if err := l.ConfigureSOCKS5(socks5Addr, socks5Username, socks5Password); err != nil {
 		errs = append(errs, err)
 	}
 	if err := l.ConfigureHTTPProxy(httpProxyAddr); err != nil {
@@ -224,19 +250,14 @@ func (l *Local) ConfigureHTTPProxy(addr string) error {
 	if err != nil {
 		return fmt.Errorf("resolve http proxy %q: %w", addr, err)
 	}
-	uri, err := url.Parse("http://" + tcpAddr.String())
-	if err != nil {
-		return fmt.Errorf("parse http proxy URL %q: %w", tcpAddr.String(), err)
-	}
 	forward := l.directDialer
 	if forward == nil {
 		forward = timeoutDialer{timeout: tcpDialTimeout}
 	}
-	dialer, err := proxy.FromURL(uri, forward)
-	if err != nil {
-		return fmt.Errorf("create HTTP proxy %q: %w", uri.String(), err)
+	l.httpProxyDialer = &httpDialer{
+		host:    tcpAddr.String(),
+		forward: forward,
 	}
-	l.httpProxyDialer = dialer
 	return nil
 }
 
@@ -317,39 +338,44 @@ func (l *Local) proxySelector() proxy.Dialer {
 }
 
 func (l *Local) dialTCP(destAddr string) (net.Conn, error) {
+	return l.dialTCPContext(context.Background(), destAddr)
+}
+
+func (l *Local) dialTCPContext(ctx context.Context, destAddr string) (net.Conn, error) {
 	dialer := l.proxySelector()
 	if dialer == nil {
 		return nil, errBadDialer
 	}
-	destConn, err := dialer.Dial("tcp", destAddr)
+	destConn, err := dialWithContext(ctx, dialer, "tcp", destAddr)
 	if err != nil && l.selectMode == AutoSelectMode {
 		if l.httpProxyDialer != nil && dialer != l.httpProxyDialer {
 			log.Infof("try http_proxy for %s", destAddr)
-			destConn, err = l.httpProxyDialer.Dial("tcp", destAddr)
+			destConn, err = dialWithContext(ctx, l.httpProxyDialer, "tcp", destAddr)
 		}
-		if err != nil {
+		if err != nil && dialer != l.directDialer {
 			log.Infof("dial %s direct", destAddr)
-			destConn, err = timeoutDialer{timeout: tcpDialTimeout}.Dial("tcp", destAddr)
+			direct := l.directDialer
+			if direct == nil {
+				direct = timeoutDialer{timeout: tcpDialTimeout}
+			}
+			destConn, err = dialWithContext(ctx, direct, "tcp", destAddr)
 		}
 	}
 	return destConn, err
 }
 
 // StartListen start listening.
-func (l *Local) StartListen() (ln *net.TCPListener, err error) {
-	ln, err = net.ListenTCP("tcp", l.faddr)
+func (l *Local) StartListen() (*net.TCPListener, error) {
+	ln, err := net.ListenTCP("tcp", l.faddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", l.faddr.String(), err)
 	}
-	log.Infof("graftcp local listener started on %s", l.faddr.String())
-	if l.faddr.Port == 0 {
-		l.faddrString = ln.Addr().String()
-		l.faddr, err = net.ResolveTCPAddr("tcp", l.faddrString)
-		if err != nil {
-			log.Errorf("net.ResolveTCPAddr err: %s", err.Error())
-		}
+	if bound, ok := ln.Addr().(*net.TCPAddr); ok {
+		l.faddr = bound
+		l.faddrString = bound.String()
 	}
-	return
+	log.Infof("graftcp local listener started on %s", l.faddrString)
+	return ln, nil
 }
 
 // StartService start service.
@@ -397,19 +423,23 @@ func (l *Local) Start() {
 
 // HandleConn handle conn.
 func (l *Local) HandleConn(conn *net.TCPConn) error {
-	raddr, laddr := conn.RemoteAddr().(*net.TCPAddr), conn.LocalAddr().(*net.TCPAddr)
-	destAddr, ok := l.routes.Consume(laddr.IP)
+	laddr := conn.LocalAddr().(*net.TCPAddr)
+	dest, ok := l.routes.ConsumeAddrPort(laddr.IP)
 	if !ok {
+		raddr := conn.RemoteAddr().(*net.TCPAddr)
 		log.Errorf("route lookup failed for source %s, local %s", raddr.String(), laddr.String())
 		conn.Close()
 		return fmt.Errorf("can't find the destAddr for %s", raddr.String())
 	}
-
-	log.Infof("Request Token: %s, Source Addr: %s, Dest Addr: %s", laddr.IP.String(), raddr.String(), destAddr)
+	destAddr := dest.String()
+	if logEnabled() {
+		raddr := conn.RemoteAddr().(*net.TCPAddr)
+		log.Infof("Request Token: %s, Source Addr: %s, Dest Addr: %s", laddr.IP.String(), raddr.String(), destAddr)
+	}
 
 	destConn, err := l.dialTCP(destAddr)
 	if errors.Is(err, errBadDialer) {
-		log.Errorf("bad dialer,  please check the config for proxy")
+		log.Errorf("bad dialer, please check the config for proxy")
 		conn.Close()
 		return err
 	}
@@ -426,15 +456,24 @@ func (l *Local) HandleConn(conn *net.TCPConn) error {
 
 // A clean EOF ends one direction. Keep the reverse stream open for replies.
 func relay(a, b net.Conn) {
-	errc := make(chan error, 2)
-	go func() { errc <- copyAndCloseWrite(a, b) }()
-	go func() { errc <- copyAndCloseWrite(b, a) }()
-
-	if err := <-errc; err != nil {
-		_ = a.Close()
-		_ = b.Close()
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = a.Close()
+			_ = b.Close()
+		})
 	}
-	<-errc
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := copyAndCloseWrite(a, b); err != nil {
+			closeBoth()
+		}
+	}()
+	if err := copyAndCloseWrite(b, a); err != nil {
+		closeBoth()
+	}
+	<-done
 }
 
 func copyAndCloseWrite(dst, src net.Conn) error {

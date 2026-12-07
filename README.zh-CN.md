@@ -120,7 +120,7 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
 
 对 IPv6 `connect(2)`，当前实现会改写为 IPv4-mapped Loopback 地址 `::ffff:127.x.y.z`，从而复用同一套 token 路由逻辑。
 
-启用 DNS 代理时，`graftcp` 还会启动一个内嵌 UDP DNS listener。目标端口为 53 的 UDP `connect()` 和 `sendto()` 会被改写到这个 listener，每个 DNS payload 再通过同一套 SOCKS5 / HTTP / direct 选择策略，以 TCP 方式转发到配置的上游 DNS 服务器。DNS sockaddr 改写会在 syscall 返回后刻意保留，使 musl 这类会用发送侧 sockaddr 缓冲区校验响应来源的 resolver，继续把内嵌 DNS proxy 视为预期 peer。
+启用 DNS 代理时，`graftcp` 还会启动一个内嵌 UDP DNS listener（IPv6 回环可用时会独立绑定 `[::1]` 端口，否则回退到 IPv4 DNS 端口对应的 `::ffff:127.0.0.1`）。UDP `connect()`、`sendto()`、`sendmsg()` 和 `sendmmsg()` 中端口为 53 的目标地址会被改写到这个 listener，每个 DNS payload 再通过同一套 SOCKS5 / HTTP / direct 选择策略，以 TCP 方式转发到配置的上游 DNS 服务器。DNS sockaddr 改写会在 syscall 返回后刻意保留，使 musl 这类会用发送侧 sockaddr 缓冲区校验响应来源的 resolver，继续把内嵌 DNS proxy 视为预期 peer。
 
 启用通用 UDP 代理时，`graftcp` 会启动另一个内嵌 UDP listener。UDP `connect()`、`sendto()`、`sendmsg()` 和 `sendmmsg()` 的目标地址会被改写成 loopback token endpoint；内嵌 listener 再把 token 映射回原始目标地址，并在选中 SOCKS5 时通过 SOCKS5 UDP ASSOCIATE 转发，或在 `direct` 模式和 fallback 场景下用 direct UDP 转发。
 
@@ -133,14 +133,14 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
 - 默认忽略本地目标地址；如果希望本地连接也走代理，使用 `--not-ignore-local`。
 - DNS 代理默认关闭；使用 `--enable-dns` 启用 UDP/53 DNS-over-TCP 路径，使用 `--dns-server` 指定上游服务器。
 - 通用 UDP 代理默认关闭；使用 `--enable-udp` 启用。
-- 通用 UDP 在成功执行 `connect()` 或使用 cork 发送后，内核可能保留目的地址。即使 socket 已关闭，相应映射仍保留到 graftcp 退出。长时间运行的命令如果以这种方式访问大量不同的 IP:port，映射会累积。空闲清理仅扫描临时路由。
+- 通用 UDP 在成功执行 `connect()` 或使用 cork 发送后，内核可能保留目的地址。即使 socket 已关闭，相应映射仍保留到 graftcp 退出。graftcp 观察到 socket 启用 `UDP_CORK` 后，即使随后关闭 cork，也会保留该 socket 后续发送使用的映射。内核可能已发送数据却未能回写 `msg_len`，因此 `sendmmsg()` 部分成功时，使用 cork 的批次可能多保留一条映射。长时间运行的命令如果以这种方式访问大量不同的 IP:port，映射会累积。空闲清理仅扫描临时路由。
 - HTTP 代理模式不支持通用 UDP。`auto` 会优先尝试 SOCKS5 UDP，失败时回退 direct UDP；`only_http_proxy` 会拒绝通用 UDP session。
 - SOCKS5 可以使用 TCP endpoint（`127.0.0.1:1080`），也可以用 Unix socket endpoint（`unix:/path/tor.sock` 或 `/path/tor.sock`）承载 TCP CONNECT 流量。SOCKS5 UDP ASSOCIATE 仍然要求 TCP SOCKS5 endpoint。
 - 当 `--socks5` 和 `--http_proxy` 都没有配置时，graftcp 会回退到 SOCKS5 `127.0.0.1:1080`。只要配置了任意一个代理，这个隐含默认值就不再生效，因此单独使用 `--http_proxy` 时不会去连接任何 SOCKS5 endpoint。
 - 同时启用 DNS 和通用 UDP 时，UDP/53 优先走 DNS-over-TCP 路径。
 - 配置文件支持代理地址和常见路由选项；命令行参数仍然覆盖配置文件。
 - TCP 和通用 UDP syscall 地址缓冲区会在 `connect()` / `sendto()` / `sendmsg()` / `sendmmsg()` 返回后 best-effort 恢复；DNS proxy 改写会保留下来，以兼容 resolver 的来源地址校验。如果客户端强依赖 `recvfrom()` 返回原始远端地址，透明性仍可能不完整。
-- IPv6 故意统一走 IPv4-mapped loopback；依赖 `IPV6_V6ONLY=1` 的 socket 不在当前设计目标内。
+- IPv6 token 路由使用 IPv4-mapped loopback 地址，需要双栈 socket；强依赖 `IPV6_V6ONLY=1` 的 socket 不在 token 路由（TCP/通用 UDP）的设计目标内（原生 IPv6 UDP/53 DNS 在可用时会走独立的 `[::1]` listener）。UDP socket 连接到 mapped token 后只能向 IPv4 目标发送数据，批量发送也受此限制。
 - graftcp 根据观察到的描述符操作跟踪 socket，包括由 `dup*` 和 `fcntl(F_DUPFD*)` 创建的别名。`unshare(CLONE_FILES)` 成功后，调用者使用独立的跟踪表。若编译时的头文件提供 `close_range()` 系统调用号，graftcp 会处理成功的区间关闭操作，包括 `CLOSE_RANGE_UNSHARE` 和 `CLOSE_RANGE_CLOEXEC`。通过 `SCM_RIGHTS` 接收的描述符可能漏跟踪。
 - loopback token 会在本地 listener 成功 `accept()` 或空闲清理时回收，不保证覆盖每一个失败或放弃的连接。
 - 当前设计有意优先采用单进程 tracer/proxy 与 loopback token 路由，不再使用旧的守护进程、FIFO 和 socket 反查模型。

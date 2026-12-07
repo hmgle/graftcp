@@ -125,3 +125,22 @@ func TestConfigureProxyReturnsAddressErrors(t *testing.T) {
 		t.Fatalf("ConfigureProxy() err = %v, want both address errors", err)
 	}
 }
+
+func TestDialTCPAutoDoesNotDoubleDialDirect(t *testing.T) {
+	l, err := NewLocalListener(":0")
+	if err != nil {
+		t.Fatalf("NewLocalListener() error = %v", err)
+	}
+	if err := l.SetSelectMode("auto"); err != nil {
+		t.Fatalf("SetSelectMode() error = %v", err)
+	}
+	direct := &counterDialer{err: errBadDialer}
+	l.directDialer = direct
+
+	if _, err := l.dialTCP("127.0.0.1:1"); err == nil {
+		t.Fatal("dialTCP() unexpectedly succeeded")
+	}
+	if got := direct.called.Load(); got != 1 {
+		t.Fatalf("direct dialer called %d times, want 1", got)
+	}
+}

@@ -292,3 +292,74 @@ func TestHTTPProxyDialNon200StatusReturnsErrorWithoutPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPProxyUsesProxyAuthorizationHeader(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	gotAuth := make(chan string, 1)
+	go func() {
+		defer clientConn.Close()
+		_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+		req, err := http.ReadRequest(bufio.NewReader(clientConn))
+		if err != nil {
+			t.Errorf("ReadRequest() error = %v", err)
+			return
+		}
+		gotAuth <- req.Header.Get("Proxy-Authorization")
+		if req.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected Authorization header: %q", req.Header.Get("Authorization"))
+		}
+		_, _ = io.WriteString(clientConn, "HTTP/1.1 200 OK\r\n\r\n")
+	}()
+
+	dialer := &httpDialer{
+		host:     "proxy.test:8080",
+		isAuth:   true,
+		username: "alice",
+		password: "secret",
+		forward: dialerFunc(func(network, addr string) (net.Conn, error) {
+			return serverConn, nil
+		}),
+	}
+	conn, err := dialer.Dial("tcp", "target.test:443")
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	defer conn.Close()
+
+	const want = "Basic YWxpY2U6c2VjcmV0"
+	if got := <-gotAuth; got != want {
+		t.Fatalf("Proxy-Authorization = %q, want %q", got, want)
+	}
+}
+
+func TestBufferedConnImplementsWriterToAndReaderFrom(t *testing.T) {
+	var conn net.Conn = &bufferedConn{}
+	if _, ok := conn.(io.WriterTo); !ok {
+		t.Fatal("bufferedConn does not implement io.WriterTo")
+	}
+	if _, ok := conn.(io.ReaderFrom); !ok {
+		t.Fatal("bufferedConn does not implement io.ReaderFrom")
+	}
+}
+
+func TestHTTPProxyRejectsInvalidTargetAddr(t *testing.T) {
+	called := false
+	dialer := &httpDialer{
+		host: "proxy.test:8080",
+		forward: dialerFunc(func(network, addr string) (net.Conn, error) {
+			called = true
+			return nil, errors.New("should not dial")
+		}),
+	}
+	for _, bad := range []string{"", "target:443\r\nX-Injected: 1", "target:443 HTTP/1.1", "target:443\n"} {
+		if _, err := dialer.Dial("tcp", bad); err == nil {
+			t.Fatalf("Dial(%q) unexpectedly succeeded", bad)
+		}
+	}
+	if called {
+		t.Fatal("forward dialer was called for invalid target address")
+	}
+}
