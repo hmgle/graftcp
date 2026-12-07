@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.10.0] - 2026-12-07
+
+### Added
+
+- Proxy UDP and DNS traffic sent through Linux `sendmmsg(2)` batches, including
+  corked datagrams and batches that partially succeed (#96).
+- Publish each stable release to the `graftcp` AUR package after an Arch Linux
+  `x86_64` build verifies the packaging recipe.
+
+### Fixed
+
+- Keep UDP routes usable when traced threads share a rewritten socket address.
+  Retain DNS address rewrites so resolvers can validate replies, and track
+  exposed UDP routes when a later socket operation can retain them.
+- Bind the IPv6 DNS listener independently of IPv4. When the IPv6 listener is
+  unavailable, use IPv4 loopback for dual-stack sockets and preserve
+  fail-closed behavior for IPv6-only sockets.
+- Respect the longest match in IP lists and make an empty whitelist bypass
+  proxying. Keep ptrace reads and writes within mapped memory, and stop
+  restoring socket addresses after a traced thread disappears.
+- Send proxy credentials using `Proxy-Authorization`. Skip duplicate direct
+  dial attempts and clean up UDP sessions when the SOCKS5 control connection
+  closes.
+
+### Changed
+
+- Reduce tracing overhead by filtering syscalls by architecture and enabled
+  features, reading syscall arguments in one call, and batching tracee memory
+  access. Keep ptrace fallbacks for older kernels and read-only memory.
+- Reduce routing and relay overhead with indexed socket tracking, pooled DNS
+  connections, and fewer allocations and copies in UDP and SOCKS5 forwarding.
+- Register the HTTP CONNECT dialer only for `http://` proxy URLs. TLS to the
+  proxy endpoint is unsupported.
+
 ## [v0.9.0] - 2026-11-19
 
 ### Fixed
@@ -111,5 +145,6 @@ graftcp --socks5 127.0.0.1:1080 curl https://example.com
 graftcp --enable-debug-log ... 2>>/var/log/graftcp.log
 ```
 
-[Unreleased]: https://github.com/hmgle/graftcp/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/hmgle/graftcp/compare/v0.10.0...HEAD
+[v0.10.0]: https://github.com/hmgle/graftcp/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/hmgle/graftcp/compare/v0.8.3...v0.9.0

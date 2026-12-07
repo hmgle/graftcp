@@ -22,6 +22,9 @@ Linux `amd64`、`arm64`、`armv7` 和 `386` 的 `.deb`、`.rpm` 和 `.tar.gz`
 安装包及 `SHA256SUMS` 校验文件可在
 [GitHub 最新版本页面](https://github.com/hmgle/graftcp/releases/latest)下载。
 
+Arch Linux `x86_64` 用户可通过 [AUR 的 `graftcp` 包](https://aur.archlinux.org/packages/graftcp)
+安装稳定版。
+
 从源码构建需要 Linux、[`local/go.mod`](./local/go.mod) 中指定版本的 Go 和 C 工具链。
 
 ```sh

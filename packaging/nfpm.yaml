@@ -9,7 +9,7 @@ maintainer: Hmgle <dustgle@gmail.com>
 vendor: hmgle
 homepage: https://github.com/hmgle/graftcp
 license: GPL-3.0-or-later
-description: Redirect TCP connections from Linux processes to SOCKS5 or HTTP proxies.
+description: Redirect TCP, UDP, and DNS traffic from Linux processes through proxies.
 
 contents:
   - src: ./build/package-root/usr/bin/graftcp

@@ -22,6 +22,9 @@ Download `.deb`, `.rpm`, or `.tar.gz` packages for Linux `amd64`, `arm64`,
 `armv7`, and `386`, along with `SHA256SUMS`, from the
 [latest GitHub release](https://github.com/hmgle/graftcp/releases/latest).
 
+Arch Linux `x86_64` users can install the stable release from
+[the `graftcp` AUR package](https://aur.archlinux.org/packages/graftcp).
+
 Building from source requires Linux, the Go version specified in
 [`local/go.mod`](./local/go.mod), and a C toolchain.
 
