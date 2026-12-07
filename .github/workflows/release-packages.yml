@@ -18,9 +18,17 @@ on:
         type: boolean
         required: true
         default: true
+      aur:
+        description: AUR publishing mode
+        type: choice
+        default: skip
+        options:
+          - skip
+          - check
+          - publish
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   NFPM_VERSION: v2.46.3
@@ -30,6 +38,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ubuntu-24.04
+    if: github.event_name != 'workflow_dispatch' || inputs.aur != 'check' || inputs.upload_to_release
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +65,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -90,8 +100,18 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_to_release }}
+    permissions:
+      contents: write
 
     steps:
+      - name: Check out release notes
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
       - name: Download package artifacts
         uses: actions/download-artifact@v4
         with:
@@ -109,8 +129,144 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            notes=$(mktemp)
+            awk -v heading="## [$RELEASE_TAG]" '
+              index($0, heading) == 1 { release = 1; next }
+              release && /^## / { exit }
+              release { print }
+            ' CHANGELOG.md > "$notes"
+            options=(--generate-notes)
+            if grep -q '[^[:space:]]' "$notes"; then
+              options=(--notes-file "$notes")
+            fi
             gh release create "${RELEASE_TAG}" \
+              --verify-tag \
               --title "graftcp ${RELEASE_TAG}" \
-              --generate-notes
+              "${options[@]}"
           fi
           gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+
+  prepare_aur:
+    name: Validate AUR package
+    runs-on: ubuntu-24.04
+    needs: publish
+    if: >-
+      ${{ !cancelled() && github.repository == 'hmgle/graftcp' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.aur == 'check') ||
+           (needs.publish.result == 'success' &&
+            (github.event_name != 'workflow_dispatch' || inputs.aur == 'publish'))) }}
+    outputs:
+      update: ${{ steps.prepare.outputs.update }}
+
+    steps:
+      - name: Check release eligibility
+        id: eligible
+        env:
+          AUR_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.aur || 'publish' }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping AUR packaging for $RELEASE_TAG"
+            exit 0
+          fi
+          if [[ "$AUR_MODE" == publish ]]; then
+            if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+              echo '::error::Run AUR publishing from the target release tag.'
+              exit 1
+            fi
+            stable=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease \
+              --jq '.isDraft == false and .isPrerelease == false')
+            if [[ "$stable" != true ]]; then
+              echo "Skipping AUR packaging until $RELEASE_TAG is a public stable release"
+              exit 0
+            fi
+          fi
+          echo 'eligible=true' >> "$GITHUB_OUTPUT"
+
+      - name: Check out preparation script
+        if: steps.eligible.outputs.eligible == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Build on Arch Linux
+        id: prepare
+        if: steps.eligible.outputs.eligible == 'true'
+        env:
+          AUR_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.aur || 'publish' }}
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/aur.XXXXXXXX")
+          docker run --rm \
+            --volume "$work:/work" \
+            --volume "$GITHUB_WORKSPACE/scripts/prepare-aur-package.sh:/prepare-aur-package.sh:ro" \
+            archlinux:base-devel bash -euc '
+              pacman -Syu --noconfirm --needed curl git go
+              useradd --uid "$1" --no-create-home --home-dir /work builder
+              runuser -u builder -- bash /prepare-aur-package.sh "$2" "$3" /work
+            ' -- "$(id -u)" "$RELEASE_TAG" "$AUR_MODE"
+          if [[ -f "$work/update/base-commit" ]]; then
+            echo 'update=true' >> "$GITHUB_OUTPUT"
+            echo "path=$work/update" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload validated AUR metadata
+        if: steps.prepare.outputs.update == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: aur-update-${{ env.RELEASE_TAG }}
+          path: ${{ steps.prepare.outputs.path }}
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  publish_aur:
+    name: Publish to AUR
+    runs-on: ubuntu-24.04
+    needs: prepare_aur
+    if: needs.prepare_aur.outputs.update == 'true'
+    environment: aur
+    permissions: {}
+    concurrency:
+      group: graftcp-aur
+      cancel-in-progress: false
+
+    steps:
+      - name: Download validated AUR metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aur-update-${{ env.RELEASE_TAG }}
+          path: ${{ runner.temp }}/aur-update
+
+      - name: Commit and push AUR metadata
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          update="$RUNNER_TEMP/aur-update"
+          work=$(mktemp -d "$RUNNER_TEMP/aur-push.XXXXXXXX")
+          git clone --branch master --single-branch https://aur.archlinux.org/graftcp.git "$work/pkg"
+          cd "$work/pkg"
+          if cmp -s PKGBUILD "$update/PKGBUILD" && cmp -s .SRCINFO "$update/.SRCINFO"; then
+            echo "AUR already has the validated update for $RELEASE_TAG"
+            exit 0
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$(cat "$update/base-commit")" ]]; then
+            echo '::error::AUR advanced after validation. Re-run the Validate AUR package job.'
+            exit 1
+          fi
+          cp -- "$update/PKGBUILD" "$update/.SRCINFO" .
+          git add -- PKGBUILD .SRCINFO
+          git -c user.name='graftcp release CI' \
+            -c user.email='hmgle@users.noreply.github.com' commit -m "Update to $RELEASE_TAG"
+
+          : "${AUR_SSH_PRIVATE_KEY:?Configure the AUR_SSH_PRIVATE_KEY environment secret}"
+          umask 077
+          key="$work/identity"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$key"
+          unset AUR_SSH_PRIVATE_KEY
+          cat > "$work/known_hosts" <<'EOF'
+          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+          EOF
+          git -c core.sshCommand="ssh -F /dev/null -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$work/known_hosts'" \
+            push ssh://aur@aur.archlinux.org/graftcp.git HEAD:refs/heads/master
