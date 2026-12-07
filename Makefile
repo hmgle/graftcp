@@ -199,6 +199,7 @@ test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) $(PTRACE_OPS_TEST_BIN) re
 	./reaped-child_test overlap
 	./reaped-child_test untraced-vfork
 	./reaped-child_test seccomp-filter
+	./reaped-child_test dns-rewrite
 
 clean:
 	$(RM) $(LIB_OBJS) $(LIB_DEPS) libgraftcp.a $(TARGET) $(ALIAS_TARGET) \

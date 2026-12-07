@@ -262,15 +262,9 @@ func TestSendmmsgUDP(t *testing.T) {
 		defer dns4.Close()
 		port4 := dns4.LocalAddr().(*net.UDPAddr).Port
 
-		dns6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
-		if err != nil {
-			t.Skipf("IPv6 loopback is unavailable: %v", err)
-		}
-		defer dns6.Close()
-		port6 := dns6.LocalAddr().(*net.UDPAddr).Port
-
-		// Bind a decoy listener on [::1]:port4 when possible to prove IPv6
-		// queries never hit [::1]:port4 when --dns6-port is absent.
+		// Bind the decoy on [::1]:port4 before binding dns6 on [::1]:0 so
+		// port6 is guaranteed distinct from port4 and IPv6 queries never
+		// hit [::1]:port4 when --dns6-port is absent.
 		var decoyHit atomic.Bool
 		if decoy, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: port4}); err == nil {
 			defer decoy.Close()
@@ -282,16 +276,35 @@ func TestSendmmsgUDP(t *testing.T) {
 			}()
 		}
 
+		dns6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+		if err != nil {
+			t.Skipf("IPv6 loopback is unavailable: %v", err)
+		}
+		defer dns6.Close()
+		port6 := dns6.LocalAddr().(*net.UDPAddr).Port
+
 		go func() {
 			var q [1]byte
-			if n, from, err := dns4.ReadFromUDP(q[:]); err == nil && n == 1 {
-				_, _ = dns4.WriteToUDP([]byte{'A'}, from)
+			for {
+				n, from, err := dns4.ReadFromUDP(q[:])
+				if err != nil {
+					return
+				}
+				if n == 1 {
+					_, _ = dns4.WriteToUDP([]byte{'4'}, from)
+				}
 			}
 		}()
 		go func() {
 			var q [1]byte
-			if n, from, err := dns6.ReadFromUDP(q[:]); err == nil && n == 1 {
-				_, _ = dns6.WriteToUDP([]byte{'A'}, from)
+			for {
+				n, from, err := dns6.ReadFromUDP(q[:])
+				if err != nil {
+					return
+				}
+				if n == 1 {
+					_, _ = dns6.WriteToUDP([]byte{'6'}, from)
+				}
 			}
 		}()
 
@@ -310,6 +323,10 @@ func TestSendmmsgUDP(t *testing.T) {
 		// 3. With --dns6-port, IPV6_V6ONLY=1 routes to [::1]:port6.
 		if code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--dns6-port", strconv.Itoa(port6), "--", probe, "dns6-v6only"); code != 0 {
 			t.Fatalf("dns6-v6only probe failed at step %d", code)
+		}
+		// 4. Batch sendmmsg routes native IPv6 to [::1]:port6 and v4-mapped IPv6 to ::ffff:127.0.0.1:port4.
+		if code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--dns6-port", strconv.Itoa(port6), "--", probe, "dns6-batch-mapped"); code != 0 {
+			t.Fatalf("dns6-batch-mapped probe failed at step %d", code)
 		}
 		if decoyHit.Load() {
 			t.Fatal("IPv6 DNS query unexpectedly hit unrelated listener on [::1]:port4")

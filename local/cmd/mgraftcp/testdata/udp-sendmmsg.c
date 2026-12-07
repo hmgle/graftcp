@@ -93,8 +93,8 @@ int main(int argc, char **argv)
 			  strcmp(argv[1], "dns6-v6only") == 0 ||
 			  strcmp(argv[1], "dns6-v6only-fail") == 0)) {
 		struct sockaddr_in6 dst = {.sin6_family = AF_INET6, .sin6_port = htons(53)};
-		struct sockaddr_in6 from;
-		socklen_t fromlen = sizeof(from);
+		struct sockaddr_in6 from6;
+		socklen_t from6len = sizeof(from6);
 		int v6only = strcmp(argv[1], "dns6-fallback") == 0 ? 0 : 1;
 		char q = 'Q', r = 0;
 
@@ -116,13 +116,60 @@ int main(int argc, char **argv)
 		}
 		if (sendto(fd, &q, 1, 0, (struct sockaddr *)&dst, sizeof(dst)) != 1)
 			return 4;
-		if (recvfrom(fd, &r, 1, 0, (struct sockaddr *)&from, &fromlen) != 1 || r != 'A')
+		if (recvfrom(fd, &r, 1, 0, (struct sockaddr *)&from6, &from6len) != 1)
 			return 5;
-		if (strcmp(argv[1], "dns6-fallback") == 0 && !IN6_IS_ADDR_V4MAPPED(&from.sin6_addr))
+		if (strcmp(argv[1], "dns6-fallback") == 0 &&
+		    (r != '4' || !IN6_IS_ADDR_V4MAPPED(&from6.sin6_addr)))
 			return 6;
-		if (strcmp(argv[1], "dns6-v6only") == 0 && !IN6_IS_ADDR_LOOPBACK(&from.sin6_addr))
+		if (strcmp(argv[1], "dns6-v6only") == 0 &&
+		    (r != '6' || !IN6_IS_ADDR_LOOPBACK(&from6.sin6_addr)))
 			return 7;
 		return 0;
+	}
+	if (argc == 2 && strcmp(argv[1], "dns6-batch-mapped") == 0) {
+		struct sockaddr_in6 dst_native = {.sin6_family = AF_INET6, .sin6_port = htons(53)};
+		struct sockaddr_in6 dst_mapped = {.sin6_family = AF_INET6, .sin6_port = htons(53)};
+		char q = 'Q';
+		struct iovec part = {&q, 1};
+		struct mmsghdr batch[2] = {
+			{.msg_hdr = {.msg_name = &dst_native, .msg_namelen = sizeof(dst_native), .msg_iov = &part, .msg_iovlen = 1}},
+			{.msg_hdr = {.msg_name = &dst_mapped, .msg_namelen = sizeof(dst_mapped), .msg_iov = &part, .msg_iovlen = 1}},
+		};
+		int v6only = 0;
+		int got_v4 = 0, got_v6 = 0;
+
+		if (inet_pton(AF_INET6, "2001:4860:4860::8888", &dst_native.sin6_addr) != 1 ||
+		    inet_pton(AF_INET6, "::ffff:8.8.8.8", &dst_mapped.sin6_addr) != 1)
+			return 1;
+		fd = socket(AF_INET6, SOCK_DGRAM, 0);
+		if (fd < 0 && errno == EAFNOSUPPORT)
+			return 77;
+		if (fd < 0)
+			return 2;
+		if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0)
+			return 3;
+		if (sendmmsg(fd, batch, 2, 0) != 2)
+			return 4;
+		if (!IN6_IS_ADDR_LOOPBACK(&dst_native.sin6_addr) ||
+		    !IN6_IS_ADDR_V4MAPPED(&dst_mapped.sin6_addr))
+			return 5;
+		for (int i = 0; i < 2; i++) {
+			struct sockaddr_in6 from6;
+			socklen_t from6len = sizeof(from6);
+			char r = 0;
+
+			if (recvfrom(fd, &r, 1, 0, (struct sockaddr *)&from6, &from6len) != 1)
+				return 6;
+			if (r == '4' && IN6_IS_ADDR_V4MAPPED(&from6.sin6_addr) &&
+			    from6.sin6_port == dst_mapped.sin6_port)
+				got_v4++;
+			else if (r == '6' && IN6_IS_ADDR_LOOPBACK(&from6.sin6_addr) &&
+				 from6.sin6_port == dst_native.sin6_port)
+				got_v6++;
+			else
+				return 7;
+		}
+		return got_v4 == 1 && got_v6 == 1 ? 0 : 8;
 	}
 	if (argc == 3 && strcmp(argv[1], "shared-dest") == 0) {
 		struct sockaddr_in dst = loopback(atoi(argv[2]));

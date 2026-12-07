@@ -76,11 +76,6 @@ static uint16_t DNS_PROXY_PORT;
 static uint16_t DNS_PROXY_PORT6;
 static uint16_t UDP_PROXY_PORT;
 
-static bool has_dns_proxy(void)
-{
-	return DNS_PROXY_PORT != 0 || DNS_PROXY_PORT6 != 0;
-}
-
 static bool IGNORE_LOCAL = true;
 static cidr_trie_t *BLACKLIST_IP = NULL;
 static cidr_trie_t *WHITELIST_IP = NULL;
@@ -265,33 +260,50 @@ static void build_dns_sockaddr6(struct sockaddr_in6 *sa6, uint16_t port)
 	sa6->sin6_addr.s6_addr[15] = 1;
 }
 
-/* Route IPv6 DNS queries to [::1]:DNS_PROXY_PORT6 when bound; fall back to
- * ::ffff:127.0.0.1:DNS_PROXY_PORT for v4-mapped destinations or when the IPv6
- * DNS listener could not be bound. */
-static void build_dns_rewrite_sockaddr6(struct sockaddr_in6 *sa6,
-					const struct in6_addr *orig_addr)
-{
-	if (DNS_PROXY_PORT6 != 0 && !IN6_IS_ADDR_V4MAPPED(orig_addr))
-		build_dns_sockaddr6(sa6, DNS_PROXY_PORT6);
-	else if (DNS_PROXY_PORT != 0)
-		build_loopback_sockaddr6(sa6, 0x7f000001, DNS_PROXY_PORT);
-	else
-		build_dns_sockaddr6(sa6, DNS_PROXY_PORT6);
-}
-
 static bool ip4_is_ignore(uint32_t ip);
 static bool ip6_is_ignore(const uint8_t *ip);
+
+union inet_sockaddr {
+	struct sockaddr_in v4;
+	struct sockaddr_in6 v6;
+};
 
 /* dest_endpoint holds a tracee's destination sockaddr in raw binary form. */
 struct dest_endpoint {
 	sa_family_t family;
-	union {
-		struct sockaddr_in v4;
-		struct sockaddr_in6 v6;
-	} sa;
+	union inet_sockaddr sa;
 	socklen_t len;
 	uint16_t port;
 };
+
+/* Build the local DNS proxy sockaddr when dest is a UDP/53 query and DNS
+ * proxying is enabled. Returns the rewritten sockaddr byte length, or 0 when
+ * dest is not rewritten as DNS.
+ * Native IPv6 queries route to [::1]:DNS_PROXY_PORT6 when bound; IPv4,
+ * IPv4-mapped IPv6, and unbound-IPv6 queries route to 127.0.0.1 /
+ * ::ffff:127.0.0.1 on DNS_PROXY_PORT.
+ * Invariant (enforced by client_prepare): DNS_PROXY_PORT6 != 0 implies
+ * DNS_PROXY_PORT != 0. */
+static size_t build_dns_rewrite_sockaddr(const struct dest_endpoint *dest,
+					 union inet_sockaddr *out)
+{
+	if (DNS_PROXY_PORT == 0 || dest->port != 53)
+		return 0;
+	if (dest->family == AF_INET) {
+		build_loopback_sockaddr4(&out->v4, INADDR_LOOPBACK,
+					 DNS_PROXY_PORT);
+		return sizeof(out->v4);
+	}
+	if (dest->family != AF_INET6)
+		return 0;
+	if (DNS_PROXY_PORT6 != 0 &&
+	    !IN6_IS_ADDR_V4MAPPED(&dest->sa.v6.sin6_addr))
+		build_dns_sockaddr6(&out->v6, DNS_PROXY_PORT6);
+	else
+		build_loopback_sockaddr6(&out->v6, INADDR_LOOPBACK,
+					 DNS_PROXY_PORT);
+	return sizeof(out->v6);
+}
 
 static const void *dest_raw_ip(const struct dest_endpoint *dest)
 {
@@ -367,16 +379,13 @@ static bool write_loopback_token(pid_t pid, unsigned long addr,
 				 const struct dest_endpoint *dest,
 				 uint32_t token, uint16_t loopback_port)
 {
-	if (dest->family == AF_INET) {
-		struct sockaddr_in proxy_sa;
+	union inet_sockaddr proxy_sa;
 
-		build_loopback_sockaddr4(&proxy_sa, token, loopback_port);
-		return putdata(pid, addr, &proxy_sa, sizeof(proxy_sa)) == 0;
-	}
-	struct sockaddr_in6 proxy_sa6;
-
-	build_loopback_sockaddr6(&proxy_sa6, token, loopback_port);
-	return putdata(pid, addr, &proxy_sa6, sizeof(proxy_sa6)) == 0;
+	if (dest->family == AF_INET)
+		build_loopback_sockaddr4(&proxy_sa.v4, token, loopback_port);
+	else
+		build_loopback_sockaddr6(&proxy_sa.v6, token, loopback_port);
+	return putdata(pid, addr, &proxy_sa, (size_t)dest->len) == 0;
 }
 
 static void load_ip_file(const char *path, cidr_trie_t **trie)
@@ -775,7 +784,7 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 static void install_seccomp(void)
 {
 	struct bpf_builder builder;
-	unsigned int len = build_seccomp_filter(&builder, has_dns_proxy(),
+	unsigned int len = build_seccomp_filter(&builder, DNS_PROXY_PORT != 0,
 						UDP_PROXY_PORT != 0);
 	if (len == 0) {
 		errno = EINVAL;
@@ -823,7 +832,7 @@ static void socket_pre_handle(struct proc_info *pinfp,
 	if (socket_type == SOCK_DGRAM) {
 		int protocol;
 
-		if (!has_dns_proxy() && UDP_PROXY_PORT == 0)
+		if (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0)
 			return;
 
 		protocol = (int)info->args[2];
@@ -922,12 +931,14 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 				 struct saved_sockaddr *saved_out)
 {
 	struct dest_endpoint dest;
+	union inet_sockaddr dns_sa;
+	size_t dns_len;
 	uint64_t reserved;
 	uint32_t loopback_token;
 	bool no_finish;
 	bool rewritten;
 
-	if (pinfp == NULL || (!has_dns_proxy() && UDP_PROXY_PORT == 0) ||
+	if (pinfp == NULL || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0) ||
 	    addr == 0)
 		return false;
 	if (!read_dest_endpoint(pinfp->pid, addr, addrlen, &dest))
@@ -935,22 +946,9 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	if (dest_is_internal_proxy(&dest, false))
 		return false;
 
-	if (dest.port == 53 &&
-	    (dest.family == AF_INET ? DNS_PROXY_PORT != 0 : has_dns_proxy())) {
-		bool ok;
-
-		if (dest.family == AF_INET) {
-			struct sockaddr_in dns_sa;
-
-			build_loopback_sockaddr4(&dns_sa, 0x7f000001, DNS_PROXY_PORT);
-			ok = putdata(pinfp->pid, addr, &dns_sa, sizeof(dns_sa)) == 0;
-		} else {
-			struct sockaddr_in6 dns_sa6;
-
-			build_dns_rewrite_sockaddr6(&dns_sa6, &dest.sa.v6.sin6_addr);
-			ok = putdata(pinfp->pid, addr, &dns_sa6, sizeof(dns_sa6)) == 0;
-		}
-		if (!ok)
+	dns_len = build_dns_rewrite_sockaddr(&dest, &dns_sa);
+	if (dns_len != 0) {
+		if (putdata(pinfp->pid, addr, &dns_sa, dns_len) < 0)
 			fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
 		return false;
 	}
@@ -1223,7 +1221,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	size_t read_total = 0;
 	unsigned int ncand = 0;
 
-	if (n <= 1 || (!has_dns_proxy() && UDP_PROXY_PORT == 0))
+	if (n <= 1 || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0))
 		return false;
 
 	for (unsigned int k = 0; k < n; k++) {
@@ -1272,10 +1270,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		return false;
 	}
 
-	union {
-		struct sockaddr_in v4;
-		struct sockaddr_in6 v6;
-	} rewritten_sa[64];
+	union inet_sockaddr rewritten_sa[64];
 	struct iovec write_local[64], write_remote[64];
 	struct saved_sockaddr pending_saved[64];
 	uint32_t finish_tokens[64];
@@ -1291,25 +1286,20 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 
 	for (unsigned int c = 0; c < ncand; c++) {
 		struct dest_endpoint *dest = &dests[c];
+		size_t dns_len;
 
 		if (!parse_dest_endpoint_buf(dest, read_lens[c]))
 			continue;
 		if (dest_is_internal_proxy(dest, false))
 			continue;
 
-		if (dest->port == 53 &&
-		    (dest->family == AF_INET ? DNS_PROXY_PORT != 0 : has_dns_proxy())) {
-			if (dest->family == AF_INET)
-				build_loopback_sockaddr4(&rewritten_sa[nwrite].v4,
-							 0x7f000001, DNS_PROXY_PORT);
-			else
-				build_dns_rewrite_sockaddr6(&rewritten_sa[nwrite].v6,
-							    &dest->sa.v6.sin6_addr);
+		dns_len = build_dns_rewrite_sockaddr(dest, &rewritten_sa[nwrite]);
+		if (dns_len != 0) {
 			write_local[nwrite].iov_base = &rewritten_sa[nwrite];
-			write_local[nwrite].iov_len = (size_t)dest->len;
+			write_local[nwrite].iov_len = dns_len;
 			write_remote[nwrite].iov_base = (void *)addrs[c];
-			write_remote[nwrite].iov_len = (size_t)dest->len;
-			write_total += (size_t)dest->len;
+			write_remote[nwrite].iov_len = dns_len;
+			write_total += dns_len;
 			is_dns[nwrite] = true;
 			finish_tokens[nwrite] = 0;
 			finish_retained[nwrite] = false;
@@ -2380,7 +2370,7 @@ static void usage(char **argv)
 		"  -D --dns-port=<embedded-dns-port>\n"
 		"                    Redirect UDP/53 queries to the embedded IPv4 DNS listener\n"
 		"     --dns6-port=<embedded-dns6-port>\n"
-		"                    Redirect IPv6 UDP/53 queries to the embedded [::1] DNS listener\n"
+		"                    Redirect IPv6 UDP/53 queries to [::1] (requires --dns-port)\n"
 		"  -U --udp-port=<embedded-udp-port>\n"
 		"                    Redirect generic UDP packets to the embedded UDP listener\n"
 		"  -V --version\n"
@@ -2523,6 +2513,10 @@ int client_prepare(int argc, char **argv)
 			usage(argv);
 			exit(1);
 		}
+	}
+	if (dns_proxy_port6 != 0 && dns_proxy_port == 0) {
+		fprintf(stderr, "--dns6-port requires --dns-port\n");
+		exit(1);
 	}
 	if (optind >= argc) {
 		usage(argv);

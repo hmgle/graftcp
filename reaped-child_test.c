@@ -359,9 +359,138 @@ static int test_seccomp_filter(void)
 }
 #endif
 
+static int test_dns_rewrite(void)
+{
+	struct dest_endpoint v4_dns = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 53};
+	struct dest_endpoint v4_other = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 443};
+	struct dest_endpoint v6_dns = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 53};
+	struct dest_endpoint mapped_dns = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 53};
+	struct dest_endpoint unix_ep = {.family = AF_UNIX, .len = sizeof(struct sockaddr_in), .port = 53};
+	union inet_sockaddr out;
+	struct sockaddr_in6 ep6;
+	struct in6_addr expected_mapped = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}}};
+	int errpipe[2];
+	pid_t pid;
+	int status;
+	char errbuf[256];
+	ssize_t nread;
+
+	v4_dns.sa.v4.sin_family = AF_INET;
+	v4_dns.sa.v4.sin_port = htons(53);
+	if (inet_pton(AF_INET, "8.8.8.8", &v4_dns.sa.v4.sin_addr) != 1)
+		return 1;
+	v4_other.sa.v4.sin_family = AF_INET;
+	v4_other.sa.v4.sin_port = htons(443);
+	v4_other.sa.v4.sin_addr = v4_dns.sa.v4.sin_addr;
+	v6_dns.sa.v6.sin6_family = AF_INET6;
+	v6_dns.sa.v6.sin6_port = htons(53);
+	if (inet_pton(AF_INET6, "2001:4860:4860::8888", &v6_dns.sa.v6.sin6_addr) != 1)
+		return 2;
+	mapped_dns.sa.v6.sin6_family = AF_INET6;
+	mapped_dns.sa.v6.sin6_port = htons(53);
+	if (inet_pton(AF_INET6, "::ffff:8.8.8.8", &mapped_dns.sa.v6.sin6_addr) != 1)
+		return 3;
+
+	/* Disabled IPv4 DNS never rewrites, even if DNS_PROXY_PORT6 is non-zero. */
+	DNS_PROXY_PORT = 0;
+	DNS_PROXY_PORT6 = 5355;
+	UDP_PROXY_PORT = 0;
+	if (build_dns_rewrite_sockaddr(&v4_dns, &out) != 0 ||
+	    build_dns_rewrite_sockaddr(&v6_dns, &out) != 0 ||
+	    build_dns_rewrite_sockaddr(&mapped_dns, &out) != 0)
+		return 4;
+
+	/* IPv4 DNS only: IPv6 and v4-mapped DNS both fall back to ::ffff:127.0.0.1:5353. */
+	DNS_PROXY_PORT = 5353;
+	DNS_PROXY_PORT6 = 0;
+	if (build_dns_rewrite_sockaddr(&v4_other, &out) != 0 ||
+	    build_dns_rewrite_sockaddr(&unix_ep, &out) != 0)
+		return 5;
+	if (build_dns_rewrite_sockaddr(&v4_dns, &out) != sizeof(out.v4) ||
+	    out.v4.sin_family != AF_INET ||
+	    out.v4.sin_port != htons(5353) ||
+	    out.v4.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+		return 6;
+	if (build_dns_rewrite_sockaddr(&v6_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5353) ||
+	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
+		return 7;
+	if (build_dns_rewrite_sockaddr(&mapped_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5353) ||
+	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
+		return 8;
+
+	memset(&ep6, 0, sizeof(ep6));
+	ep6.sin6_family = AF_INET6;
+	ep6.sin6_addr = in6addr_loopback;
+	ep6.sin6_port = htons(5353);
+	if (is_internal_proxy_endpoint6(&ep6, false))
+		return 9;
+	ep6.sin6_addr = expected_mapped;
+	if (!is_internal_proxy_endpoint6(&ep6, false))
+		return 10;
+
+	/* Both IPv4 and IPv6 DNS bound: native IPv6 uses [::1]:5355, mapped stays on 5353. */
+	DNS_PROXY_PORT6 = 5355;
+	if (build_dns_rewrite_sockaddr(&v6_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5355) ||
+	    !IN6_IS_ADDR_LOOPBACK(&out.v6.sin6_addr))
+		return 11;
+	if (build_dns_rewrite_sockaddr(&mapped_dns, &out) != sizeof(out.v6) ||
+	    out.v6.sin6_family != AF_INET6 ||
+	    out.v6.sin6_port != htons(5353) ||
+	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
+		return 12;
+
+	ep6.sin6_addr = in6addr_loopback;
+	ep6.sin6_port = htons(5355);
+	if (!is_internal_proxy_endpoint6(&ep6, false))
+		return 13;
+	ep6.sin6_port = htons(5353);
+	if (is_internal_proxy_endpoint6(&ep6, false))
+		return 14;
+	ep6.sin6_addr = expected_mapped;
+	ep6.sin6_port = htons(5355);
+	if (is_internal_proxy_endpoint6(&ep6, false))
+		return 15;
+
+	/* client_prepare must reject --dns6-port without --dns-port. */
+	if (pipe(errpipe) < 0)
+		return 16;
+	pid = fork();
+	if (pid < 0)
+		return 17;
+	if (pid == 0) {
+		char *bad_argv[] = {"graftcp", "--dns6-port", "5355", "--", "/bin/true", NULL};
+
+		close(errpipe[0]);
+		if (dup2(errpipe[1], STDERR_FILENO) < 0)
+			_exit(98);
+		close(errpipe[1]);
+		client_prepare(5, bad_argv);
+		_exit(99);
+	}
+	close(errpipe[1]);
+	nread = read(errpipe[0], errbuf, sizeof(errbuf) - 1);
+	close(errpipe[0]);
+	if (nread < 0)
+		return 18;
+	errbuf[nread] = '\0';
+	if (waitpid(pid, &status, 0) != pid ||
+	    !WIFEXITED(status) || WEXITSTATUS(status) != 1 ||
+	    strstr(errbuf, "--dns6-port requires --dns-port") == NULL)
+		return 19;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	alarm(10);
+	if (argc == 2 && strcmp(argv[1], "dns-rewrite") == 0)
+		return test_dns_rewrite();
 	if (argc == 2 && strcmp(argv[1], "seccomp-filter") == 0) {
 #ifdef ENABLE_SECCOMP_BPF
 		return test_seccomp_filter();
