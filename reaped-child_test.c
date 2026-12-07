@@ -16,6 +16,7 @@ uint64_t mgraftcp_reserve_udp(int family, const void *addr, uint16_t port, int m
 void mgraftcp_forget_connect(uint32_t token) { abort(); }
 void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten) { abort(); }
 void mgraftcp_start_udp_use(uint32_t token) { abort(); }
+int mgraftcp_start_exposed_udp_use(uint32_t token) { (void)token; abort(); }
 void mgraftcp_finish_udp_use(uint32_t token, int accepted) { (void)token; (void)accepted; abort(); }
 
 /* Replay the real event with an unqueued creator. Check both possible
@@ -456,6 +457,35 @@ static int test_dns_rewrite(void)
 	ep6.sin6_port = htons(5355);
 	if (is_internal_proxy_endpoint6(&ep6, false))
 		return 15;
+
+	/* dest_internal_udp_token extracts loopback tokens only for UDP_PROXY_PORT. */
+	UDP_PROXY_PORT = 45678;
+	{
+		struct dest_endpoint udp4 = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 45678};
+		struct dest_endpoint udp6_mapped = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 45678};
+		struct dest_endpoint udp6_loop = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 45678};
+		struct dest_endpoint non_loop = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 45678};
+
+		build_loopback_sockaddr4(&udp4.sa.v4, 0x7f00002aU, 45678);
+		build_loopback_sockaddr6(&udp6_mapped.sa.v6, 0x7f00002bU, 45678);
+		build_dns_sockaddr6(&udp6_loop.sa.v6, 45678);
+		non_loop.sa.v4.sin_family = AF_INET;
+		non_loop.sa.v4.sin_port = htons(45678);
+		non_loop.sa.v4.sin_addr = v4_dns.sa.v4.sin_addr;
+		if (dest_internal_udp_token(&udp4) != 0x7f00002aU ||
+		    dest_internal_udp_token(&udp6_mapped) != 0x7f00002bU ||
+		    dest_internal_udp_token(&udp6_loop) != 0 ||
+		    dest_internal_udp_token(&non_loop) != 0 ||
+		    dest_internal_udp_token(&v4_dns) != 0)
+			return 20;
+		udp4.port = 5353;
+		if (dest_internal_udp_token(&udp4) != 0)
+			return 21;
+		udp4.port = 45678;
+		UDP_PROXY_PORT = 0;
+		if (dest_internal_udp_token(&udp4) != 0)
+			return 22;
+	}
 
 	/* client_prepare must reject --dns6-port without --dns-port. */
 	if (pipe(errpipe) < 0)

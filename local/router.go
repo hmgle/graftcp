@@ -370,6 +370,24 @@ func (r *DatagramRouteRegistry) StartUse(token uint32) {
 	}
 }
 
+// StartExposedUse tracks a retaining syscall targeting an already-exposed
+// transient UDP token (for example, a sibling thread reading a rewritten
+// sockaddr buffer). It returns true when the caller must report the syscall
+// outcome to FinishUse; pinned, uncommitted, or unknown tokens return false.
+func (r *DatagramRouteRegistry) StartExposedUse(token uint32) bool {
+	if r == nil || token == 0 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	route, ok := r.transient[token]
+	if !ok || (!route.committed && route.inFlight == 0) {
+		return false
+	}
+	route.inFlight++
+	return true
+}
+
 // FinishUse pins a route when the kernel accepts a syscall that can retain the
 // rewritten address. A rejected syscall leaves the exposed route transient and
 // refreshes its idle timestamp so concurrent sends that observed the rewritten

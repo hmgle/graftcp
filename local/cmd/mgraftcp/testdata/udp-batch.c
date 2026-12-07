@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define CHECK(test) do { if (!(test)) { perror(#test); return 1; } } while (0)
@@ -149,6 +150,146 @@ static int check_concurrent_exposed_route(int fd_a, int proxy_port, int flags)
 	return 0;
 }
 
+struct concurrent_retain_ctx {
+	int fd_b;
+	int proxy_port;
+	const char *control_path;
+	int cork_batch;
+	struct sockaddr_in *shared;
+	int ready;
+	int captured;
+	int done;
+};
+
+static int sync_with_sweep(const char *control_path)
+{
+	struct sockaddr_un control = {.sun_family = AF_UNIX};
+	int sync_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	char signal_byte = 0;
+
+	if (sync_fd < 0 || strlen(control_path) >= sizeof(control.sun_path))
+		return -1;
+	strcpy(control.sun_path, control_path);
+	if (connect(sync_fd, (struct sockaddr *)&control, sizeof(control)) < 0 ||
+	    write(sync_fd, "R", 1) != 1 ||
+	    read(sync_fd, &signal_byte, 1) != 1 || signal_byte != 'F') {
+		close(sync_fd);
+		return -1;
+	}
+	close(sync_fd);
+	return 0;
+}
+
+static void *concurrent_retainer(void *arg)
+{
+	struct concurrent_retain_ctx *ctx = arg;
+	uint16_t want_port = htons((uint16_t)ctx->proxy_port);
+	struct sockaddr_in snap = {0}, snap_copy;
+
+	__atomic_store_n(&ctx->ready, 1, __ATOMIC_RELEASE);
+	for (;;) {
+		uint16_t port = __atomic_load_n(&ctx->shared->sin_port, __ATOMIC_ACQUIRE);
+		uint32_t addr = __atomic_load_n(&ctx->shared->sin_addr.s_addr, __ATOMIC_ACQUIRE);
+
+		if (port == want_port &&
+		    (ntohl(addr) & 0xff000000U) == 0x7f000000U) {
+			snap.sin_family = AF_INET;
+			snap.sin_port = port;
+			snap.sin_addr.s_addr = addr;
+			__atomic_store_n(&ctx->captured, 1, __ATOMIC_RELEASE);
+			break;
+		}
+		if (__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE))
+			return arg;
+		sched_yield();
+	}
+	snap_copy = snap;
+	if (ctx->cork_batch) {
+		int flag = 1;
+		struct sockaddr_in snap2 = snap;
+		struct iovec parts[2] = {{"fir", 3}, {"st", 2}};
+		struct mmsghdr batch[2] = {
+			message(&snap, sizeof(snap), &parts[0]),
+			message(&snap2, sizeof(snap2), &parts[1]),
+		};
+
+		if (setsockopt(ctx->fd_b, IPPROTO_UDP, UDP_CORK, &flag, sizeof(flag)) < 0 ||
+		    syscall(SYS_sendmmsg, ctx->fd_b, batch, 2, 0) != 2 ||
+		    memcmp(&snap, &snap_copy, sizeof(snap)) != 0 ||
+		    memcmp(&snap2, &snap_copy, sizeof(snap2)) != 0)
+			return arg;
+	} else {
+		if (connect(ctx->fd_b, (struct sockaddr *)&snap, sizeof(snap)) < 0 ||
+		    memcmp(&snap, &snap_copy, sizeof(snap)) != 0)
+			return arg;
+	}
+	while (!__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE))
+		sched_yield();
+	if (sync_with_sweep(ctx->control_path) < 0)
+		return arg;
+	if (ctx->cork_batch) {
+		int flag = 0;
+
+		if (setsockopt(ctx->fd_b, IPPROTO_UDP, UDP_CORK, &flag, sizeof(flag)) < 0)
+			return arg;
+	} else {
+		if (send(ctx->fd_b, "hello", 5, 0) != 5)
+			return arg;
+	}
+	return NULL;
+}
+
+/* A sibling thread that connects or corks using an already-exposed generic UDP
+ * token must pin that route so datagrams sent after SweepIdle still route. */
+static int check_concurrent_exposed_retain(int fd_a, int proxy_port,
+					   int upstream_port,
+					   const char *control_path,
+					   int cork_batch)
+{
+	static struct sockaddr_in dummies[UIO_MAXIOV - 2];
+	static struct mmsghdr msgs[UIO_MAXIOV];
+	struct sockaddr_in shared = {
+		.sin_family = AF_INET,
+		.sin_port = htons((uint16_t)upstream_port),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	struct sockaddr_in orig = shared;
+	struct iovec part = {"a", 1};
+	int fd_b = socket(AF_INET, SOCK_DGRAM, 0);
+	struct concurrent_retain_ctx ctx = {
+		.fd_b = fd_b,
+		.proxy_port = proxy_port,
+		.control_path = control_path,
+		.cork_batch = cork_batch,
+		.shared = &shared,
+	};
+	pthread_t thread;
+	void *res = NULL;
+
+	CHECK(fd_b >= 0);
+	msgs[0] = message(NULL, 0, &part);
+	msgs[1] = message(&shared, sizeof(shared), &part);
+	for (int i = 0; i < UIO_MAXIOV - 2; i++) {
+		dummies[i].sin_family = AF_INET;
+		dummies[i].sin_port = htons((uint16_t)proxy_port);
+		dummies[i].sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		msgs[i + 2] = message(&dummies[i], sizeof(dummies[i]), &part);
+	}
+	CHECK(pthread_create(&thread, NULL, concurrent_retainer, &ctx) == 0);
+	while (!__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE))
+		sched_yield();
+	for (int iter = 0; iter < 500 && !__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE); iter++) {
+		CHECK(syscall(SYS_sendmmsg, fd_a, msgs, UIO_MAXIOV, 0) == -1 &&
+		      errno == EDESTADDRREQ);
+	}
+	__atomic_store_n(&ctx.done, 1, __ATOMIC_RELEASE);
+	CHECK(pthread_join(thread, &res) == 0 && res == NULL);
+	CHECK(__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE) == 1);
+	CHECK(memcmp(&shared, &orig, sizeof(shared)) == 0);
+	close(fd_b);
+	return 0;
+}
+
 static void *concurrent_dns_querier(void *arg)
 {
 	struct concurrent_race_ctx *ctx = arg;
@@ -236,7 +377,7 @@ static int check_concurrent_dns_reply(int fd_a, int dns_port)
 
 int main(int argc, char **argv)
 {
-	if (argc != 3)
+	if (argc != 3 && argc != 5)
 		return 1;
 	alarm(10);
 	int v6 = strcmp(argv[1], "ipv6") == 0;
@@ -245,6 +386,14 @@ int main(int argc, char **argv)
 	if (fd < 0 && errno == EAFNOSUPPORT)
 		return 77;
 	CHECK(fd >= 0);
+	if (argc == 5 &&
+	    (strcmp(argv[1], "concurrent-connect") == 0 ||
+	     strcmp(argv[1], "concurrent-cork-batch") == 0))
+		return check_concurrent_exposed_retain(
+			fd, atoi(argv[2]), atoi(argv[3]), argv[4],
+			strcmp(argv[1], "concurrent-cork-batch") == 0);
+	if (argc != 3)
+		return 1;
 	if (strcmp(argv[1], "limit") == 0)
 		return check_batch_limit(fd, atoi(argv[2]));
 	if (strcmp(argv[1], "concurrent") == 0)

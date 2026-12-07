@@ -478,6 +478,50 @@ func TestSendmmsgRouting(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{mode: "concurrent-connect", want: "hello"},
+		{mode: "concurrent-cork-batch", want: "first"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			registry, port := startDirectUDPProxy(t)
+			upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upstream.Close()
+
+			controlDir, err := os.MkdirTemp("", "graftcp-exposed-retain-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(controlDir)
+			controlName := filepath.Join(controlDir, "control")
+			control, err := net.ListenUnix("unix", &net.UnixAddr{Name: controlName, Net: "unix"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer control.Close()
+
+			upstreamAddr := upstream.LocalAddr().String()
+			swept := make(chan error, 1)
+			go func() {
+				swept <- sweepBeforeFlush(control, registry, upstreamAddr)
+			}()
+			proxyPort := strconv.Itoa(port)
+			upstreamPort := strconv.Itoa(upstream.LocalAddr().(*net.UDPAddr).Port)
+			if code := traceUDPProbe(t, registry, proxyPort, probe, tc.mode, proxyPort, upstreamPort, controlName); code != 0 {
+				t.Errorf("tracee exit status = %d", code)
+			}
+			if err := <-swept; err != nil {
+				t.Fatalf("synchronize idle sweep: %v", err)
+			}
+			checkBatchPayload(t, upstream, tc.want)
+		})
+	}
+
 	t.Run("concurrent-dns", func(t *testing.T) {
 		dns, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {

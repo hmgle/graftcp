@@ -98,6 +98,17 @@ func mgraftcp_start_udp_use(token C.uint32_t) {
 	activeUDPRegistry.StartUse(uint32(token))
 }
 
+//export mgraftcp_start_exposed_udp_use
+func mgraftcp_start_exposed_udp_use(token C.uint32_t) C.int {
+	if activeUDPRegistry == nil || token == 0 {
+		return 0
+	}
+	if activeUDPRegistry.StartExposedUse(uint32(token)) {
+		return 1
+	}
+	return 0
+}
+
 //export mgraftcp_finish_udp_use
 func mgraftcp_finish_udp_use(token C.uint32_t, accepted C.int) {
 	if activeUDPRegistry == nil || token == 0 {

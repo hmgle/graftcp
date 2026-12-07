@@ -66,6 +66,7 @@ extern uint64_t mgraftcp_reserve_udp(int family, const void *addr,
 extern void mgraftcp_forget_connect(uint32_t token);
 extern void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten);
 extern void mgraftcp_start_udp_use(uint32_t token);
+extern int mgraftcp_start_exposed_udp_use(uint32_t token);
 extern void mgraftcp_finish_udp_use(uint32_t token, int accepted);
 
 static const uint16_t DEFAULT_LOCAL_PORT = 2233;
@@ -360,6 +361,25 @@ static bool dest_is_internal_proxy(const struct dest_endpoint *dest, bool stream
 	if (dest->family == AF_INET)
 		return is_internal_proxy_endpoint4(&dest->sa.v4, stream);
 	return is_internal_proxy_endpoint6(&dest->sa.v6, stream);
+}
+
+/* Returns the loopback token when dest addresses the embedded generic UDP
+ * proxy listener, or 0 otherwise. */
+static uint32_t dest_internal_udp_token(const struct dest_endpoint *dest)
+{
+	uint32_t raw;
+
+	if (UDP_PROXY_PORT == 0 || dest->port != UDP_PROXY_PORT)
+		return 0;
+	if (dest->family == AF_INET) {
+		raw = dest->sa.v4.sin_addr.s_addr;
+	} else if (dest->family == AF_INET6 &&
+		   IN6_IS_ADDR_V4MAPPED(&dest->sa.v6.sin6_addr)) {
+		memcpy(&raw, dest->sa.v6.sin6_addr.s6_addr + 12, sizeof(raw));
+	} else {
+		return 0;
+	}
+	return is_loopback4(raw) ? ntohl(raw) : 0;
 }
 
 /* dest_is_in_ignore_list reports whether dest's address is on the user-supplied
@@ -847,13 +867,21 @@ static void save_pending_sockaddr(struct proc_info *pinfp, unsigned long addr,
 				  const void *sockaddr, size_t len,
 				  uint32_t udp_token)
 {
-	if (addr == 0 || sockaddr == NULL || len > sizeof(pinfp->pending.sockaddr.data))
+	if (len > sizeof(pinfp->pending.sockaddr.data))
 		return;
+	if (len == 0) {
+		if (udp_token == 0)
+			return;
+		addr = 0;
+	} else if (addr == 0 || sockaddr == NULL) {
+		return;
+	}
 	pinfp->exit_op = EXIT_SOCKADDR_RESTORE;
 	pinfp->pending.sockaddr.addr = addr;
 	pinfp->pending.sockaddr.len = len;
 	pinfp->pending.sockaddr.udp_token = udp_token;
-	memcpy(pinfp->pending.sockaddr.data, sockaddr, len);
+	if (len > 0)
+		memcpy(pinfp->pending.sockaddr.data, sockaddr, len);
 }
 
 /* Direct-mapped cache of permanently pinned UDP routes (valid until tracer exit). */
@@ -944,8 +972,19 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 		return false;
 	if (!read_dest_endpoint(pinfp->pid, addr, addrlen, &dest))
 		return false;
-	if (dest_is_internal_proxy(&dest, false))
-		return false;
+	if (dest_is_internal_proxy(&dest, false)) {
+		if (!may_retain_dest)
+			return false;
+		loopback_token = dest_internal_udp_token(&dest);
+		if (loopback_token == 0 ||
+		    !mgraftcp_start_exposed_udp_use(loopback_token))
+			return false;
+		saved_out->addr = 0;
+		saved_out->len = 0;
+		saved_out->token = loopback_token;
+		saved_out->index = 0;
+		return true;
+	}
 
 	dns_len = build_dns_rewrite_sockaddr(&dest, &dns_sa);
 	if (dns_len != 0) {
@@ -1127,32 +1166,35 @@ static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep,
 
 		while (pos > 0 && !tracee_gone) {
 			unsigned int chunk = pos > 64 ? 64 : pos;
+			struct iovec local_iov[64];
+			struct iovec remote_iov[64];
+			unsigned int niov = 0;
+			size_t total = 0;
 
-			if (chunk > 1) {
-				struct iovec local_iov[64];
-				struct iovec remote_iov[64];
-				size_t total = 0;
-
-				for (unsigned int k = 0; k < chunk; k++) {
-					struct saved_sockaddr *s =
-						&pinfp->batch_restore[pos - 1 - k];
-					local_iov[k].iov_base = s->data;
-					local_iov[k].iov_len = s->len;
-					remote_iov[k].iov_base = (void *)s->addr;
-					remote_iov[k].iov_len = s->len;
-					total += s->len;
-				}
-				if (putdata_iov(pinfp->pid, local_iov,
-						remote_iov, chunk, total) == 0) {
-					pos -= chunk;
-					continue;
-				}
-			}
 			for (unsigned int k = 0; k < chunk; k++) {
 				struct saved_sockaddr *s =
 					&pinfp->batch_restore[pos - 1 - k];
-
-				if (putdata(pinfp->pid, s->addr, s->data, s->len) < 0) {
+				if (s->len == 0)
+					continue;
+				local_iov[niov].iov_base = s->data;
+				local_iov[niov].iov_len = s->len;
+				remote_iov[niov].iov_base = (void *)s->addr;
+				remote_iov[niov].iov_len = s->len;
+				total += s->len;
+				niov++;
+			}
+			if (niov == 0 ||
+			    (niov > 1 &&
+			     putdata_iov(pinfp->pid, local_iov,
+					 remote_iov, niov, total) == 0)) {
+				pos -= chunk;
+				continue;
+			}
+			for (unsigned int k = 0; k < niov; k++) {
+				if (putdata(pinfp->pid,
+					    (unsigned long)remote_iov[k].iov_base,
+					    local_iov[k].iov_base,
+					    local_iov[k].iov_len) < 0) {
 					if (errno == ESRCH) {
 						tracee_gone = true;
 						break;
@@ -1295,6 +1337,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	struct dest_endpoint last_dest;
 	uint32_t last_token = 0;
 	bool last_no_finish = false;
+	uint32_t last_exposed_token = 0;
 
 	for (unsigned int c = 0; c < ncand; c++) {
 		struct dest_endpoint *dest = &dests[c];
@@ -1302,8 +1345,22 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 
 		if (!parse_dest_endpoint_buf(dest, read_lens[c]))
 			continue;
-		if (dest_is_internal_proxy(dest, false))
+		if (dest_is_internal_proxy(dest, false)) {
+			if (may_retain) {
+				uint32_t tok = dest_internal_udp_token(dest);
+				if (tok != 0 && tok != last_exposed_token) {
+					last_exposed_token = tok;
+					if (mgraftcp_start_exposed_udp_use(tok)) {
+						struct saved_sockaddr tok_only = {
+							.token = tok,
+							.index = msg_indices[c],
+						};
+						append_batch_restore(pinfp, &tok_only, total_count);
+					}
+				}
+			}
 			continue;
+		}
 
 		dns_len = build_dns_rewrite_sockaddr(dest, &rewritten_sa[nwrite]);
 		if (dns_len != 0) {
@@ -2142,7 +2199,7 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 		socket_exiting_handle(pinfp, (int)child_ret);
 		break;
 	case EXIT_SOCKADDR_RESTORE: {
-		bool restore = true;
+		bool restore = pinfp->pending.sockaddr.len > 0;
 
 		if (pinfp->pending.sockaddr.udp_token != 0) {
 			int ret_err;
@@ -2151,7 +2208,8 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 			ret_err = errno;
 			/* An unreadable result may have installed the destination. */
 			finish_pending_udp_use(pinfp, child_ret >= 0 || ret_err != 0);
-			restore = ret_err != ESRCH;
+			if (ret_err == ESRCH)
+				restore = false;
 		}
 		if (restore &&
 		    putdata(pinfp->pid, pinfp->pending.sockaddr.addr,
