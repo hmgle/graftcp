@@ -91,7 +91,7 @@ func TestCorkedUDPSurvivesIdleSweep(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "udp-cork")
 	buildTracerProbe(t, probe, "-pthread", filepath.Join("testdata", "udp-cork.c"))
 
-	for _, mode := range []string{"sendto", "sendmsg", "sendmmsg", "sendmmsg-fault", "setsockopt", "thread", "fork", "native-fork"} {
+	for _, mode := range []string{"sendto", "sendmsg", "sendmmsg", "sendmmsg-cork", "sendmmsg-fault", "setsockopt", "thread", "fork", "native-fork"} {
 		t.Run(mode, func(t *testing.T) {
 			registry, port := startDirectUDPProxy(t)
 			upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -332,4 +332,101 @@ func TestSendmmsgUDP(t *testing.T) {
 			t.Fatal("IPv6 DNS query unexpectedly hit unrelated listener on [::1]:port4")
 		}
 	})
+}
+
+func TestSendmmsgRouting(t *testing.T) {
+	probe := filepath.Join(t.TempDir(), "udp-batch")
+	buildTracerProbe(t, probe, filepath.Join("testdata", "udp-batch.c"))
+
+	for _, mode := range []string{"ipv4", "ipv6", "partial", "limit", "cork-off"} {
+		t.Run(mode, func(t *testing.T) {
+			// Bind each token separately so receiving a payload verifies its route.
+			first, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Close()
+			port := first.LocalAddr().(*net.UDPAddr).Port
+			second, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: port})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.Close()
+
+			dns4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dns4.Close()
+			dnsPort4 := strconv.Itoa(dns4.LocalAddr().(*net.UDPAddr).Port)
+
+			host := "127.0.0.1"
+			dns := dns4
+			dnsArgPort := dnsPort4
+			options := []string{"--udp-port", strconv.Itoa(port), "--dns-port", dnsPort4}
+			if mode == "ipv6" {
+				host = "::1"
+				dns6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+				if err != nil {
+					if errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+						t.Skipf("IPv6 loopback unavailable: %v", err)
+					}
+					t.Fatal(err)
+				}
+				defer dns6.Close()
+				dns = dns6
+				dnsArgPort = strconv.Itoa(dns6.LocalAddr().(*net.UDPAddr).Port)
+				options = append(options, "--dns6-port", dnsArgPort)
+			}
+
+			registry := local.NewDatagramRouteRegistry()
+			code := traceProbe(t, registry, append(options, "--", probe, mode, dnsArgPort)...)
+			if code == 77 {
+				t.Skip("IPv6 is unavailable")
+			}
+			if code != 0 {
+				t.Fatalf("tracee exit status = %d", code)
+			}
+
+			checkBatchPayload(t, first, "a")
+			if got, ok := registry.Lookup(first.LocalAddr().(*net.UDPAddr).IP); !ok || got != net.JoinHostPort(host, "7001") {
+				t.Fatalf("first route = %q, %v", got, ok)
+			}
+			secondIP := second.LocalAddr().(*net.UDPAddr).IP
+			if mode == "partial" || mode == "limit" {
+				// Port 7002 appears only in rejected or unattempted entries.
+				for token := byte(2); token <= 3; token++ {
+					if route, ok := registry.Lookup(net.IPv4(127, 0, 0, token)); ok {
+						t.Errorf("unexpected route for rejected datagram: %s", route)
+					}
+				}
+				return
+			}
+			checkBatchPayload(t, second, "bb")
+			checkBatchPayload(t, second, "ccc")
+			checkBatchPayload(t, dns, "dddd")
+			if got, ok := registry.Lookup(secondIP); !ok || got != net.JoinHostPort(host, "7002") {
+				t.Fatalf("second route = %q, %v", got, ok)
+			}
+			registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+			// A socket that has ever enabled UDP_CORK remains marked across
+			// toggles, even though the kernel now delivers separate datagrams.
+			wantPinned := mode == "cork-off"
+			if _, pinned := registry.Lookup(secondIP); pinned != wantPinned {
+				t.Errorf("batch route after sweep: pinned = %v, want %v", pinned, wantPinned)
+			}
+		})
+	}
+}
+
+func checkBatchPayload(t *testing.T, conn *net.UDPConn, want string) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var data [64]byte
+	n, _, err := conn.ReadFromUDP(data[:])
+	if err != nil || string(data[:n]) != want {
+		t.Fatalf("datagram at %s = %q, %v, want %q", conn.LocalAddr(), data[:n], err, want)
+	}
 }
