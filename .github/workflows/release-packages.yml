@@ -239,14 +239,23 @@ jobs:
           name: aur-update-${{ env.RELEASE_TAG }}
           path: ${{ runner.temp }}/aur-update
 
-      - name: Commit and push AUR metadata
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      - name: Prepare AUR commit
+        id: commit
         run: |
           update="$RUNNER_TEMP/aur-update"
-          work=$(mktemp -d "$RUNNER_TEMP/aur-push.XXXXXXXX")
-          git clone --branch master --single-branch https://aur.archlinux.org/graftcp.git "$work/pkg"
-          cd "$work/pkg"
+          for file in PKGBUILD .SRCINFO base-commit; do
+            if [[ ! -f "$update/$file" || -L "$update/$file" ]]; then
+              echo "::error::Expected a regular file for AUR metadata $file"
+              exit 1
+            fi
+          done
+          work="$RUNNER_TEMP/aur-push"
+          git clone --branch master --single-branch https://aur.archlinux.org/graftcp.git "$work"
+          cd -- "$work" || exit
+          if [[ -L PKGBUILD || -L .SRCINFO ]]; then
+            echo '::error::Unexpected symlink in the AUR checkout'
+            exit 1
+          fi
           if cmp -s PKGBUILD "$update/PKGBUILD" && cmp -s .SRCINFO "$update/.SRCINFO"; then
             echo "AUR already has the validated update for $RELEASE_TAG"
             exit 0
@@ -259,15 +268,22 @@ jobs:
           git add -- PKGBUILD .SRCINFO
           git -c user.name='graftcp release CI' \
             -c user.email='hmgle@users.noreply.github.com' commit -m "Update to $RELEASE_TAG"
-
-          : "${AUR_SSH_PRIVATE_KEY:?Configure the AUR_SSH_PRIVATE_KEY environment secret}"
-          umask 077
-          key="$work/identity"
-          trap 'rm -f -- "$key"' EXIT
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$key"
-          unset AUR_SSH_PRIVATE_KEY
-          cat > "$work/known_hosts" <<'EOF'
+          cat > "$RUNNER_TEMP/aur-known-hosts" <<'EOF'
           aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
           EOF
-          git -c core.sshCommand="ssh -F /dev/null -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$work/known_hosts'" \
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+      - name: Push AUR commit over SSH
+        if: steps.commit.outputs.ready == 'true'
+        working-directory: ${{ runner.temp }}/aur-push
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          private_key="${AUR_SSH_PRIVATE_KEY:?Configure the AUR_SSH_PRIVATE_KEY environment secret}"
+          unset AUR_SSH_PRIVATE_KEY
+          key=$(mktemp "$RUNNER_TEMP/aur-identity.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$private_key" > "$key"
+          unset private_key
+          git -c core.sshCommand="ssh -F /dev/null -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$RUNNER_TEMP/aur-known-hosts'" \
             push ssh://aur@aur.archlinux.org/graftcp.git HEAD:refs/heads/master
