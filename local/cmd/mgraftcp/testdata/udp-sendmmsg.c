@@ -108,10 +108,19 @@ int main(int argc, char **argv)
 		if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0)
 			return 3;
 		if (strcmp(argv[1], "dns6-v6only-fail") == 0) {
+			static const unsigned char mapped_loopback[16] = {
+				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1
+			};
+
 			/* Without a [::1] DNS listener, a v6only socket must fail closed
-			 * rather than leaking or hitting an unrelated [::1] port. */
+			 * rather than leaking or hitting an unrelated [::1] port. Verify
+			 * the destination was actually rewritten so hosts without an IPv6
+			 * default route cannot false-pass on an untouched sendto() error. */
 			if (sendto(fd, &q, 1, 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0)
 				return 4;
+			if (memcmp(&dst.sin6_addr, mapped_loopback, sizeof(mapped_loopback)) != 0 ||
+			    dst.sin6_port == 0 || dst.sin6_port == htons(53))
+				return 5;
 			return 0;
 		}
 		if (sendto(fd, &q, 1, 0, (struct sockaddr *)&dst, sizeof(dst)) != 1)
