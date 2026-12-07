@@ -336,7 +336,7 @@ func TestSendmmsgUDP(t *testing.T) {
 
 func TestSendmmsgRouting(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "udp-batch")
-	buildTracerProbe(t, probe, filepath.Join("testdata", "udp-batch.c"))
+	buildTracerProbe(t, probe, "-pthread", filepath.Join("testdata", "udp-batch.c"))
 
 	for _, mode := range []string{"ipv4", "ipv6", "partial", "limit", "cork-off"} {
 		t.Run(mode, func(t *testing.T) {
@@ -393,12 +393,28 @@ func TestSendmmsgRouting(t *testing.T) {
 				t.Fatalf("first route = %q, %v", got, ok)
 			}
 			secondIP := second.LocalAddr().(*net.UDPAddr).IP
-			if mode == "partial" || mode == "limit" {
-				// Port 7002 appears only in rejected or unattempted entries.
+			if mode == "limit" {
+				// Port 7002 is beyond UIO_MAXIOV and must never be rewritten.
 				for token := byte(2); token <= 3; token++ {
 					if route, ok := registry.Lookup(net.IPv4(127, 0, 0, token)); ok {
-						t.Errorf("unexpected route for rejected datagram: %s", route)
+						t.Errorf("unexpected route beyond batch limit: %s", route)
 					}
+				}
+				return
+			}
+			if mode == "partial" {
+				// Uncorked port 7002 was exposed to tracee memory before the
+				// batch stopped, so it stays routable transiently until idle GC.
+				if got, ok := registry.Lookup(secondIP); !ok || got != net.JoinHostPort(host, "7002") {
+					t.Fatalf("exposed partial-batch route = %q, %v, want %s", got, ok, net.JoinHostPort(host, "7002"))
+				}
+				// Rejected MSG_MORE port 7003 must release its reservation immediately.
+				if route, ok := registry.Lookup(net.IPv4(127, 0, 0, 3)); ok {
+					t.Errorf("unexpected route for rejected MSG_MORE datagram: %s", route)
+				}
+				registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+				if _, ok := registry.Lookup(secondIP); ok {
+					t.Error("exposed uncorked partial-batch route survived idle sweep")
 				}
 				return
 			}
@@ -417,6 +433,28 @@ func TestSendmmsgRouting(t *testing.T) {
 			}
 		})
 	}
+	t.Run("concurrent-exposed-route", func(t *testing.T) {
+		proxyListener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxyListener.Close()
+		port := strconv.Itoa(proxyListener.LocalAddr().(*net.UDPAddr).Port)
+		registry := local.NewDatagramRouteRegistry()
+
+		if code := traceUDPProbe(t, registry, port, probe, "concurrent", port); code != 0 {
+			t.Fatalf("tracee exit status = %d", code)
+		}
+		checkBatchPayload(t, proxyListener, "race")
+		tokenIP := proxyListener.LocalAddr().(*net.UDPAddr).IP
+		if got, ok := registry.Lookup(tokenIP); !ok || got != "127.0.0.9:7002" {
+			t.Fatalf("exposed route after failed uncorked sendmmsg = %q, %v, want 127.0.0.9:7002", got, ok)
+		}
+		registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+		if _, ok := registry.Lookup(tokenIP); ok {
+			t.Error("exposed uncorked sendmmsg route survived idle sweep")
+		}
+	})
 }
 
 func checkBatchPayload(t *testing.T, conn *net.UDPConn, want string) {

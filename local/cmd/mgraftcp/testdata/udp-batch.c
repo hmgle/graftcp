@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <limits.h>
 #include <netinet/udp.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +58,88 @@ static int check_batch_limit(int fd, int dns_port)
 	return 0;
 }
 
+struct concurrent_race_ctx {
+	int fd_b;
+	int proxy_port;
+	struct sockaddr_in *shared;
+	int captured;
+	int done;
+};
+
+static void *concurrent_sender(void *arg)
+{
+	struct concurrent_race_ctx *ctx = arg;
+	uint16_t want_port = htons((uint16_t)ctx->proxy_port);
+	uint32_t want_addr = htonl(INADDR_LOOPBACK);
+	struct sockaddr_in snap = {0};
+
+	for (;;) {
+		uint16_t port = __atomic_load_n(&ctx->shared->sin_port, __ATOMIC_ACQUIRE);
+		uint32_t addr = __atomic_load_n(&ctx->shared->sin_addr.s_addr, __ATOMIC_ACQUIRE);
+
+		if (port == want_port && addr == want_addr) {
+			snap.sin_family = AF_INET;
+			snap.sin_port = port;
+			snap.sin_addr.s_addr = addr;
+			__atomic_store_n(&ctx->captured, 1, __ATOMIC_RELEASE);
+			break;
+		}
+		if (__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE))
+			return arg;
+		sched_yield();
+	}
+	if (sendto(ctx->fd_b, "race", 4, 0, (struct sockaddr *)&snap, sizeof(snap)) != 4)
+		return arg;
+	return NULL;
+}
+
+/* Rewrites in sendmmsg expose loopback tokens to sibling threads sharing the
+ * address buffer before the syscall enters the kernel. Even if the batch stops
+ * early, a concurrent sendto() that observed the exposed token must remain
+ * routable until idle expiry. */
+static int check_concurrent_exposed_route(int fd_a, int proxy_port)
+{
+	static struct sockaddr_in dummies[UIO_MAXIOV - 2];
+	static struct mmsghdr msgs[UIO_MAXIOV];
+	struct sockaddr_in shared = {
+		.sin_family = AF_INET,
+		.sin_port = htons(7002),
+		.sin_addr.s_addr = htonl(0x7f000009),
+	};
+	struct sockaddr_in orig = shared;
+	struct iovec part = {"a", 1};
+	int fd_b = socket(AF_INET, SOCK_DGRAM, 0);
+	struct concurrent_race_ctx ctx = {
+		.fd_b = fd_b,
+		.proxy_port = proxy_port,
+		.shared = &shared,
+	};
+	pthread_t thread;
+	void *res = NULL;
+
+	CHECK(fd_b >= 0);
+	msgs[0] = message(NULL, 0, &part);
+	msgs[1] = message(&shared, sizeof(shared), &part);
+	for (int i = 0; i < UIO_MAXIOV - 2; i++) {
+		dummies[i].sin_family = AF_INET;
+		dummies[i].sin_port = htons((uint16_t)proxy_port);
+		dummies[i].sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		msgs[i + 2] = message(&dummies[i], sizeof(dummies[i]), &part);
+	}
+	CHECK(pthread_create(&thread, NULL, concurrent_sender, &ctx) == 0);
+	for (int iter = 0; iter < 500 && !__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE); iter++) {
+		/* Unconnected slot 0 makes the kernel fail the batch immediately. */
+		CHECK(syscall(SYS_sendmmsg, fd_a, msgs, UIO_MAXIOV, 0) == -1 &&
+		      errno == EDESTADDRREQ);
+	}
+	__atomic_store_n(&ctx.done, 1, __ATOMIC_RELEASE);
+	CHECK(pthread_join(thread, &res) == 0 && res == NULL);
+	CHECK(__atomic_load_n(&ctx.captured, __ATOMIC_ACQUIRE) == 1);
+	CHECK(memcmp(&shared, &orig, sizeof(shared)) == 0);
+	close(fd_b);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 3)
@@ -69,6 +153,8 @@ int main(int argc, char **argv)
 	CHECK(fd >= 0);
 	if (strcmp(argv[1], "limit") == 0)
 		return check_batch_limit(fd, atoi(argv[2]));
+	if (strcmp(argv[1], "concurrent") == 0)
+		return check_concurrent_exposed_route(fd, atoi(argv[2]));
 
 	/* Use the syscall directly. Some libcs implement the wrapper as a
 	 * loop of sendmsg calls, which would miss the tracer path under test. */
@@ -105,10 +191,14 @@ int main(int argc, char **argv)
 		CHECK(msgs[0].msg_len == 1 && msgs[1].msg_len == 999 &&
 		      msgs[2].msg_len == 999 && msgs[3].msg_len == 999);
 		CHECK(memcmp(original, dest, sizeof(dest)) == 0);
-		/* A definite error in the first entry releases its reservation. */
+		/* A definite error in a fresh MSG_MORE entry releases its reservation. */
+		struct sockaddr_in more_dest = dest[1].v4, more_orig;
+		more_dest.sin_port = htons(7003);
+		more_orig = more_dest;
 		iov[2].iov_len = 65536;
+		msgs[2] = message(&more_dest, sizeof(more_dest), &iov[2]);
 		CHECK(syscall(SYS_sendmmsg, fd, &msgs[2], 1, MSG_MORE) == -1 && errno == EMSGSIZE);
-		CHECK(memcmp(original, dest, sizeof(dest)) == 0);
+		CHECK(memcmp(&more_dest, &more_orig, sizeof(more_dest)) == 0);
 		return 0;
 	}
 

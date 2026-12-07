@@ -99,12 +99,8 @@ func mgraftcp_start_udp_use(token C.uint32_t) {
 }
 
 //export mgraftcp_finish_udp_use
-func mgraftcp_finish_udp_use(token C.uint32_t, accepted, mayRetain C.int) {
+func mgraftcp_finish_udp_use(token C.uint32_t, accepted C.int) {
 	if activeUDPRegistry == nil || token == 0 {
-		return
-	}
-	if mayRetain == 0 {
-		activeUDPRegistry.FinishSend(uint32(token), accepted != 0)
 		return
 	}
 	activeUDPRegistry.FinishUse(uint32(token), accepted != 0)

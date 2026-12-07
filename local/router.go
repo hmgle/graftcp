@@ -373,17 +373,6 @@ func (r *DatagramRouteRegistry) StartUse(token uint32) {
 // FinishUse pins a route when the kernel accepts a syscall that can retain the
 // rewritten address. A failure releases the reservation.
 func (r *DatagramRouteRegistry) FinishUse(token uint32, accepted bool) {
-	r.finishInFlight(token, accepted, true)
-}
-
-// FinishSend completes a StartUse reservation for an uncorked batch entry.
-// When sent is true, the route becomes an active transient route; when false,
-// an uncommitted reservation is released immediately.
-func (r *DatagramRouteRegistry) FinishSend(token uint32, sent bool) {
-	r.finishInFlight(token, sent, false)
-}
-
-func (r *DatagramRouteRegistry) finishInFlight(token uint32, accepted, pin bool) {
 	if r == nil || token == 0 {
 		return
 	}
@@ -395,7 +384,7 @@ func (r *DatagramRouteRegistry) finishInFlight(token uint32, accepted, pin bool)
 	}
 	// Pinning is permanent. Remaining reservations for this token may
 	// finish in any order without changing its lifetime or visibility.
-	if accepted && pin {
+	if accepted {
 		if r.pinned == nil {
 			r.pinned = make(map[uint32]netip.AddrPort)
 		}
@@ -404,10 +393,6 @@ func (r *DatagramRouteRegistry) finishInFlight(token uint32, accepted, pin bool)
 		return
 	}
 	route.inFlight--
-	if accepted {
-		route.committed = true
-		route.lastSeenNano.Store(time.Now().UnixNano())
-	}
 	if route.rewriting == 0 && route.inFlight == 0 && !route.committed {
 		delete(r.transient, token)
 		delete(r.tokens, route.dest)

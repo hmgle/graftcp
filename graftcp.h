@@ -133,7 +133,7 @@ struct saved_sockaddr {
 	unsigned long addr;
 	size_t len;
 	unsigned char data[sizeof(struct sockaddr_in6)];
-	uint32_t token;		/* nonzero if the syscall exit must settle it */
+	uint32_t token;		/* nonzero if the kernel may retain it */
 	unsigned int index;	/* first message sent to this address */
 	bool is_dns;		/* restore only if unattempted by kernel */
 };
@@ -197,7 +197,6 @@ struct proc_info {
 	struct saved_sockaddr *batch_restore;	/* sendmmsg destinations */
 	unsigned int batch_restore_count;
 	unsigned int batch_restore_cap;
-	bool batch_may_retain;
 	bool batch_needs_retval;
 	struct socket_table *files;
 	UT_hash_handle hh;

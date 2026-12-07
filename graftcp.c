@@ -66,7 +66,7 @@ extern uint64_t mgraftcp_reserve_udp(int family, const void *addr,
 extern void mgraftcp_forget_connect(uint32_t token);
 extern void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten);
 extern void mgraftcp_start_udp_use(uint32_t token);
-extern void mgraftcp_finish_udp_use(uint32_t token, int accepted, int may_retain);
+extern void mgraftcp_finish_udp_use(uint32_t token, int accepted);
 
 static const uint16_t DEFAULT_LOCAL_PORT = 2233;
 static const bool DEFAULT_IGNORE_LOCAL = true;
@@ -1001,7 +1001,7 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 
 	if (no_finish) {
 		saved_out->token = 0;
-	} else if (may_retain_dest || in_batch) {
+	} else if (may_retain_dest) {
 		mgraftcp_start_udp_use(loopback_token);
 		saved_out->token = loopback_token;
 	} else {
@@ -1127,9 +1127,7 @@ static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep,
 			     bool restore)
 {
 	unsigned int remaining = pinfp->batch_restore_count;
-	bool may_retain = pinfp->batch_may_retain;
 
-	pinfp->batch_may_retain = false;
 	pinfp->batch_needs_retval = false;
 	if (remaining == 0)
 		return;
@@ -1189,8 +1187,7 @@ static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep,
 		struct saved_sockaddr *s = &pinfp->batch_restore[--remaining];
 
 		if (s->token != 0)
-			mgraftcp_finish_udp_use(s->token, s->index < keep,
-						may_retain);
+			mgraftcp_finish_udp_use(s->token, s->index < keep);
 	}
 }
 
@@ -1308,6 +1305,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	struct iovec write_local[64], write_remote[64];
 	struct saved_sockaddr pending_saved[64];
 	uint32_t finish_tokens[64];
+	bool finish_retained[64];
 	unsigned int nwrite = 0;
 	size_t write_total = 0;
 
@@ -1333,6 +1331,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 			write_remote[nwrite].iov_len = dns_len;
 			write_total += dns_len;
 			finish_tokens[nwrite] = 0;
+			finish_retained[nwrite] = false;
 			pending_saved[nwrite].addr = addrs[c];
 			pending_saved[nwrite].len = dns_len;
 			memcpy(pending_saved[nwrite].data, &dest->sa, dns_len);
@@ -1388,10 +1387,11 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		write_remote[nwrite].iov_len = (size_t)dest->len;
 		write_total += (size_t)dest->len;
 		finish_tokens[nwrite] = no_finish ? 0 : token;
+		finish_retained[nwrite] = !no_finish && may_retain;
 		pending_saved[nwrite].addr = addrs[c];
 		pending_saved[nwrite].len = (size_t)dest->len;
 		memcpy(pending_saved[nwrite].data, &dest->sa, (size_t)dest->len);
-		pending_saved[nwrite].token = no_finish ? 0 : token;
+		pending_saved[nwrite].token = finish_retained[nwrite] ? token : 0;
 		pending_saved[nwrite].index = msg_indices[c];
 		pending_saved[nwrite].is_dns = false;
 		nwrite++;
@@ -1403,8 +1403,12 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	if (nwrite > 1 &&
 	    putdata_iov(pinfp->pid, write_local, write_remote, nwrite, write_total) == 0) {
 		for (unsigned int w = 0; w < nwrite; w++) {
-			if (finish_tokens[w] != 0)
-				mgraftcp_start_udp_use(finish_tokens[w]);
+			if (finish_tokens[w] != 0) {
+				if (finish_retained[w])
+					mgraftcp_start_udp_use(finish_tokens[w]);
+				else
+					mgraftcp_finish_udp_rewrite(finish_tokens[w], true);
+			}
 			append_batch_restore(pinfp, &pending_saved[w], total_count);
 		}
 		return true;
@@ -1426,8 +1430,12 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 				mgraftcp_finish_udp_rewrite(finish_tokens[w], false);
 			continue;
 		}
-		if (finish_tokens[w] != 0)
-			mgraftcp_start_udp_use(finish_tokens[w]);
+		if (finish_tokens[w] != 0) {
+			if (finish_retained[w])
+				mgraftcp_start_udp_use(finish_tokens[w]);
+			else
+				mgraftcp_finish_udp_rewrite(finish_tokens[w], true);
+		}
 		append_batch_restore(pinfp, &pending_saved[w], total_count);
 	}
 	return true;
@@ -1453,7 +1461,6 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
 	may_retain = udp_send_may_retain_dest(sock, info->args[3]);
-	pinfp->batch_may_retain = may_retain;
 	pinfp->batch_needs_retval = false;
 
 	unsigned int i = 0;
@@ -2083,7 +2090,7 @@ static void finish_pending_udp_use(struct proc_info *pinfp, bool accepted)
 	if (pinfp->exit_op == EXIT_SOCKADDR_RESTORE &&
 	    pinfp->pending.sockaddr.udp_token != 0) {
 		mgraftcp_finish_udp_use(pinfp->pending.sockaddr.udp_token,
-					accepted, 1);
+					accepted);
 		pinfp->pending.sockaddr.udp_token = 0;
 	}
 }
