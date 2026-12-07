@@ -124,6 +124,7 @@ func main() {
 	defer ln.Close()
 
 	dnsPort := 0
+	dnsPort6 := 0
 	var dnsProxy *local.DNSProxy
 	if cfg.dnsProxy {
 		var port int
@@ -135,6 +136,7 @@ func main() {
 		}
 		defer dnsProxy.Close()
 		dnsPort = port
+		dnsPort6 = dnsProxy.IPv6Port()
 	}
 	udpPort := 0
 	var udpProxy *local.UDPProxy
@@ -155,7 +157,7 @@ func main() {
 	// Linux ties ptrace ownership to the thread that forks the tracee.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	retCode = clientPrepare(cfg.clientArgs(faddr.Port, dnsPort, udpPort, args))
+	retCode = clientPrepare(cfg.clientArgs(faddr.Port, dnsPort, dnsPort6, udpPort, args))
 	if retCode != 0 {
 		return
 	}

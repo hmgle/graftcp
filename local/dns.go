@@ -36,6 +36,7 @@ type pooledDNSConn struct {
 type DNSProxy struct {
 	local    *Local
 	upstream string
+	ipv6Port int
 
 	startOnce sync.Once
 	mu        sync.Mutex
@@ -43,6 +44,15 @@ type DNSProxy struct {
 	conns     []*net.UDPConn
 	pool      []pooledDNSConn
 	packetSem chan struct{}
+}
+
+// IPv6Port returns the bound [::1] UDP listener port, or 0 when IPv6 DNS
+// listening is disabled.
+func (p *DNSProxy) IPv6Port() int {
+	if p == nil {
+		return 0
+	}
+	return p.ipv6Port
 }
 
 // ListenDNSProxy binds DNS UDP listeners on 127.0.0.1 and best-effort ::1.
@@ -66,10 +76,11 @@ func (l *Local) ListenDNSProxy(upstream string) (*DNSProxy, int, error) {
 		packetSem: make(chan struct{}, dnsPacketConcurrency),
 	}
 
-	if udp6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: port}); err == nil {
+	if udp6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback}); err == nil {
 		p.conns = append(p.conns, udp6)
+		p.ipv6Port = udp6.LocalAddr().(*net.UDPAddr).Port
 	} else {
-		log.Warnf("DNS udp6 listener disabled on [::1]:%d: %s", port, err.Error())
+		log.Warnf("DNS udp6 listener disabled on [::1]: %s (IPv6 DNS queries will fall back to 127.0.0.1:%d)", err.Error(), port)
 	}
 
 	return p, port, nil
@@ -100,7 +111,11 @@ func (p *DNSProxy) Start() {
 		}
 		if len(conns) > 0 {
 			port := conns[0].LocalAddr().(*net.UDPAddr).Port
-			log.Infof("graftcp DNS proxy started on 127.0.0.1:%d, upstream %s", port, p.upstream)
+			if p.ipv6Port > 0 {
+				log.Infof("graftcp DNS proxy started on 127.0.0.1:%d and [::1]:%d, upstream %s", port, p.ipv6Port, p.upstream)
+			} else {
+				log.Infof("graftcp DNS proxy started on 127.0.0.1:%d, upstream %s", port, p.upstream)
+			}
 		}
 	})
 }

@@ -295,10 +295,13 @@ func (c *appConfig) findDefaultConfigPath() string {
 	return ""
 }
 
-func (c appConfig) clientArgs(port int, dnsPort int, udpPort int, args []string) []string {
+func (c appConfig) clientArgs(port int, dnsPort int, dnsPort6 int, udpPort int, args []string) []string {
 	fixArgs := []string{os.Args[0], "-p", strconv.Itoa(port)}
 	if c.dnsProxy {
 		fixArgs = append(fixArgs, "--dns-port", strconv.Itoa(dnsPort))
+		if dnsPort6 > 0 {
+			fixArgs = append(fixArgs, "--dns6-port", strconv.Itoa(dnsPort6))
+		}
 	}
 	if c.udpProxy {
 		fixArgs = append(fixArgs, "--udp-port", strconv.Itoa(udpPort))

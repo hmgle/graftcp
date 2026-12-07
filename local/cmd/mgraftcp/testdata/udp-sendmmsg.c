@@ -89,6 +89,41 @@ int main(int argc, char **argv)
 	alarm(10);
 	if (argc == 2 && strcmp(argv[1], "page-end-ipv6") == 0)
 		return page_end_ipv6();
+	if (argc == 2 && (strcmp(argv[1], "dns6-fallback") == 0 ||
+			  strcmp(argv[1], "dns6-v6only") == 0 ||
+			  strcmp(argv[1], "dns6-v6only-fail") == 0)) {
+		struct sockaddr_in6 dst = {.sin6_family = AF_INET6, .sin6_port = htons(53)};
+		struct sockaddr_in6 from;
+		socklen_t fromlen = sizeof(from);
+		int v6only = strcmp(argv[1], "dns6-fallback") == 0 ? 0 : 1;
+		char q = 'Q', r = 0;
+
+		if (inet_pton(AF_INET6, "2001:4860:4860::8888", &dst.sin6_addr) != 1)
+			return 1;
+		fd = socket(AF_INET6, SOCK_DGRAM, 0);
+		if (fd < 0 && errno == EAFNOSUPPORT)
+			return 77;
+		if (fd < 0)
+			return 2;
+		if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0)
+			return 3;
+		if (strcmp(argv[1], "dns6-v6only-fail") == 0) {
+			/* Without a [::1] DNS listener, a v6only socket must fail closed
+			 * rather than leaking or hitting an unrelated [::1] port. */
+			if (sendto(fd, &q, 1, 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0)
+				return 4;
+			return 0;
+		}
+		if (sendto(fd, &q, 1, 0, (struct sockaddr *)&dst, sizeof(dst)) != 1)
+			return 4;
+		if (recvfrom(fd, &r, 1, 0, (struct sockaddr *)&from, &fromlen) != 1 || r != 'A')
+			return 5;
+		if (strcmp(argv[1], "dns6-fallback") == 0 && !IN6_IS_ADDR_V4MAPPED(&from.sin6_addr))
+			return 6;
+		if (strcmp(argv[1], "dns6-v6only") == 0 && !IN6_IS_ADDR_LOOPBACK(&from.sin6_addr))
+			return 7;
+		return 0;
+	}
 	if (argc == 3 && strcmp(argv[1], "shared-dest") == 0) {
 		struct sockaddr_in dst = loopback(atoi(argv[2]));
 		struct sockaddr_in orig = dst;

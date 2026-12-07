@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -250,6 +251,68 @@ func TestSendmmsgUDP(t *testing.T) {
 		port := strconv.Itoa(dns.LocalAddr().(*net.UDPAddr).Port)
 		if code := traceProbe(t, nil, "--dns-port", port, "--", probe, "dns"); code != 0 {
 			t.Fatalf("probe failed at step %d", code)
+		}
+	})
+
+	t.Run("dns6-fallback-and-separate-port", func(t *testing.T) {
+		dns4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dns4.Close()
+		port4 := dns4.LocalAddr().(*net.UDPAddr).Port
+
+		dns6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+		if err != nil {
+			t.Skipf("IPv6 loopback is unavailable: %v", err)
+		}
+		defer dns6.Close()
+		port6 := dns6.LocalAddr().(*net.UDPAddr).Port
+
+		// Bind a decoy listener on [::1]:port4 when possible to prove IPv6
+		// queries never hit [::1]:port4 when --dns6-port is absent.
+		var decoyHit atomic.Bool
+		if decoy, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: port4}); err == nil {
+			defer decoy.Close()
+			go func() {
+				var b [1]byte
+				if _, _, err := decoy.ReadFromUDP(b[:]); err == nil {
+					decoyHit.Store(true)
+				}
+			}()
+		}
+
+		go func() {
+			var q [1]byte
+			if n, from, err := dns4.ReadFromUDP(q[:]); err == nil && n == 1 {
+				_, _ = dns4.WriteToUDP([]byte{'A'}, from)
+			}
+		}()
+		go func() {
+			var q [1]byte
+			if n, from, err := dns6.ReadFromUDP(q[:]); err == nil && n == 1 {
+				_, _ = dns6.WriteToUDP([]byte{'A'}, from)
+			}
+		}()
+
+		// 1. Without --dns6-port, dual-stack AF_INET6 DNS falls back to ::ffff:127.0.0.1:port4.
+		code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--", probe, "dns6-fallback")
+		if code == 77 {
+			t.Skip("IPv6 is unavailable")
+		}
+		if code != 0 {
+			t.Fatalf("dns6-fallback probe failed at step %d", code)
+		}
+		// 2. Without --dns6-port, IPV6_V6ONLY=1 fails closed without touching [::1]:port4.
+		if code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--", probe, "dns6-v6only-fail"); code != 0 {
+			t.Fatalf("dns6-v6only-fail probe failed at step %d", code)
+		}
+		// 3. With --dns6-port, IPV6_V6ONLY=1 routes to [::1]:port6.
+		if code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--dns6-port", strconv.Itoa(port6), "--", probe, "dns6-v6only"); code != 0 {
+			t.Fatalf("dns6-v6only probe failed at step %d", code)
+		}
+		if decoyHit.Load() {
+			t.Fatal("IPv6 DNS query unexpectedly hit unrelated listener on [::1]:port4")
 		}
 	})
 }

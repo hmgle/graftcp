@@ -73,7 +73,13 @@ static const bool DEFAULT_IGNORE_LOCAL = true;
 
 static uint16_t LOCAL_PROXY_PORT;
 static uint16_t DNS_PROXY_PORT;
+static uint16_t DNS_PROXY_PORT6;
 static uint16_t UDP_PROXY_PORT;
+
+static bool has_dns_proxy(void)
+{
+	return DNS_PROXY_PORT != 0 || DNS_PROXY_PORT6 != 0;
+}
 
 static bool IGNORE_LOCAL = true;
 static cidr_trie_t *BLACKLIST_IP = NULL;
@@ -210,22 +216,22 @@ static bool is_internal_proxy_endpoint6(const struct sockaddr_in6 *sa6,
 {
 	const struct in6_addr *addr = &sa6->sin6_addr;
 	uint32_t mapped4;
-	bool loopback;
 
-	if (IN6_IS_ADDR_LOOPBACK(addr))
-		loopback = true;
-	else if (IN6_IS_ADDR_V4MAPPED(addr)) {
-		memcpy(&mapped4, addr->s6_addr + 12, sizeof(mapped4));
-		loopback = is_loopback4(mapped4);
-	} else {
-		loopback = false;
+	if (IN6_IS_ADDR_LOOPBACK(addr)) {
+		if (stream)
+			return port_matches(sa6->sin6_port, LOCAL_PROXY_PORT);
+		return port_matches(sa6->sin6_port, DNS_PROXY_PORT6);
 	}
-	if (!loopback)
-		return false;
-	if (stream)
-		return port_matches(sa6->sin6_port, LOCAL_PROXY_PORT);
-	return port_matches(sa6->sin6_port, DNS_PROXY_PORT) ||
-	       port_matches(sa6->sin6_port, UDP_PROXY_PORT);
+	if (IN6_IS_ADDR_V4MAPPED(addr)) {
+		memcpy(&mapped4, addr->s6_addr + 12, sizeof(mapped4));
+		if (!is_loopback4(mapped4))
+			return false;
+		if (stream)
+			return port_matches(sa6->sin6_port, LOCAL_PROXY_PORT);
+		return port_matches(sa6->sin6_port, DNS_PROXY_PORT) ||
+		       port_matches(sa6->sin6_port, UDP_PROXY_PORT);
+	}
+	return false;
 }
 
 static void build_loopback_sockaddr4(struct sockaddr_in *sa, uint32_t token,
@@ -257,6 +263,20 @@ static void build_dns_sockaddr6(struct sockaddr_in6 *sa6, uint16_t port)
 	sa6->sin6_family = AF_INET6;
 	sa6->sin6_port = htons(port);
 	sa6->sin6_addr.s6_addr[15] = 1;
+}
+
+/* Route IPv6 DNS queries to [::1]:DNS_PROXY_PORT6 when bound; fall back to
+ * ::ffff:127.0.0.1:DNS_PROXY_PORT for v4-mapped destinations or when the IPv6
+ * DNS listener could not be bound. */
+static void build_dns_rewrite_sockaddr6(struct sockaddr_in6 *sa6,
+					const struct in6_addr *orig_addr)
+{
+	if (DNS_PROXY_PORT6 != 0 && !IN6_IS_ADDR_V4MAPPED(orig_addr))
+		build_dns_sockaddr6(sa6, DNS_PROXY_PORT6);
+	else if (DNS_PROXY_PORT != 0)
+		build_loopback_sockaddr6(sa6, 0x7f000001, DNS_PROXY_PORT);
+	else
+		build_dns_sockaddr6(sa6, DNS_PROXY_PORT6);
 }
 
 static bool ip4_is_ignore(uint32_t ip);
@@ -755,7 +775,7 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 static void install_seccomp(void)
 {
 	struct bpf_builder builder;
-	unsigned int len = build_seccomp_filter(&builder, DNS_PROXY_PORT != 0,
+	unsigned int len = build_seccomp_filter(&builder, has_dns_proxy(),
 						UDP_PROXY_PORT != 0);
 	if (len == 0) {
 		errno = EINVAL;
@@ -803,7 +823,7 @@ static void socket_pre_handle(struct proc_info *pinfp,
 	if (socket_type == SOCK_DGRAM) {
 		int protocol;
 
-		if (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0)
+		if (!has_dns_proxy() && UDP_PROXY_PORT == 0)
 			return;
 
 		protocol = (int)info->args[2];
@@ -907,7 +927,7 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	bool no_finish;
 	bool rewritten;
 
-	if (pinfp == NULL || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0) ||
+	if (pinfp == NULL || (!has_dns_proxy() && UDP_PROXY_PORT == 0) ||
 	    addr == 0)
 		return false;
 	if (!read_dest_endpoint(pinfp->pid, addr, addrlen, &dest))
@@ -915,7 +935,8 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	if (dest_is_internal_proxy(&dest, false))
 		return false;
 
-	if (DNS_PROXY_PORT != 0 && dest.port == 53) {
+	if (dest.port == 53 &&
+	    (dest.family == AF_INET ? DNS_PROXY_PORT != 0 : has_dns_proxy())) {
 		bool ok;
 
 		if (dest.family == AF_INET) {
@@ -926,7 +947,7 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 		} else {
 			struct sockaddr_in6 dns_sa6;
 
-			build_dns_sockaddr6(&dns_sa6, DNS_PROXY_PORT);
+			build_dns_rewrite_sockaddr6(&dns_sa6, &dest.sa.v6.sin6_addr);
 			ok = putdata(pinfp->pid, addr, &dns_sa6, sizeof(dns_sa6)) == 0;
 		}
 		if (!ok)
@@ -1202,7 +1223,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	size_t read_total = 0;
 	unsigned int ncand = 0;
 
-	if (n <= 1 || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0))
+	if (n <= 1 || (!has_dns_proxy() && UDP_PROXY_PORT == 0))
 		return false;
 
 	for (unsigned int k = 0; k < n; k++) {
@@ -1276,13 +1297,14 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		if (dest_is_internal_proxy(dest, false))
 			continue;
 
-		if (DNS_PROXY_PORT != 0 && dest->port == 53) {
+		if (dest->port == 53 &&
+		    (dest->family == AF_INET ? DNS_PROXY_PORT != 0 : has_dns_proxy())) {
 			if (dest->family == AF_INET)
 				build_loopback_sockaddr4(&rewritten_sa[nwrite].v4,
 							 0x7f000001, DNS_PROXY_PORT);
 			else
-				build_dns_sockaddr6(&rewritten_sa[nwrite].v6,
-						    DNS_PROXY_PORT);
+				build_dns_rewrite_sockaddr6(&rewritten_sa[nwrite].v6,
+							    &dest->sa.v6.sin6_addr);
 			write_local[nwrite].iov_base = &rewritten_sa[nwrite];
 			write_local[nwrite].iov_len = (size_t)dest->len;
 			write_remote[nwrite].iov_base = (void *)addrs[c];
@@ -2356,7 +2378,9 @@ static void usage(char **argv)
 		"  -u --user=<username>\n"
 		"                    Run command as USERNAME handling setuid and/or setgid\n"
 		"  -D --dns-port=<embedded-dns-port>\n"
-		"                    Redirect UDP/53 queries to the embedded DNS listener\n"
+		"                    Redirect UDP/53 queries to the embedded IPv4 DNS listener\n"
+		"     --dns6-port=<embedded-dns6-port>\n"
+		"                    Redirect IPv6 UDP/53 queries to the embedded [::1] DNS listener\n"
 		"  -U --udp-port=<embedded-udp-port>\n"
 		"                    Redirect generic UDP packets to the embedded UDP listener\n"
 		"  -V --version\n"
@@ -2438,12 +2462,15 @@ int client_prepare(int argc, char **argv)
 	bool ignore_local = DEFAULT_IGNORE_LOCAL;
 	uint16_t local_proxy_port = DEFAULT_LOCAL_PORT;
 	uint16_t dns_proxy_port = 0;
+	uint16_t dns_proxy_port6 = 0;
 	uint16_t udp_proxy_port = 0;
+	enum { OPT_DNS6_PORT = 256 };
 	struct option long_opts[] = {
 		{"help", no_argument, 0, 'h'},
 		{"version", no_argument, 0, 'V'},
 		{"local-port", required_argument, 0, 'p'},
 		{"dns-port", required_argument, 0, 'D'},
+		{"dns6-port", required_argument, 0, OPT_DNS6_PORT},
 		{"udp-port", required_argument, 0, 'U'},
 		{"blackip-file", required_argument, 0, 'b'},
 		{"whiteip-file", required_argument, 0, 'w'},
@@ -2464,6 +2491,9 @@ int client_prepare(int argc, char **argv)
 			break;
 		case 'D':
 			dns_proxy_port = parse_port(optarg, "--dns-port");
+			break;
+		case OPT_DNS6_PORT:
+			dns_proxy_port6 = parse_port(optarg, "--dns6-port");
 			break;
 		case 'U':
 			udp_proxy_port = parse_port(optarg, "--udp-port");
@@ -2506,6 +2536,7 @@ int client_prepare(int argc, char **argv)
 		load_ip_file(whiteip_file_path, &WHITELIST_IP);
 	LOCAL_PROXY_PORT = local_proxy_port;
 	DNS_PROXY_PORT = dns_proxy_port;
+	DNS_PROXY_PORT6 = dns_proxy_port6;
 	UDP_PROXY_PORT = udp_proxy_port;
 
 	if (username) {

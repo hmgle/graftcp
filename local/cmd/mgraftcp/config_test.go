@@ -98,13 +98,19 @@ func TestClientArgsIncludesProxyPortsWhenEnabled(t *testing.T) {
 	cfg.dnsProxy = true
 	cfg.udpProxy = true
 
-	got := cfg.clientArgs(2233, 5353, 5354, []string{"curl", "example.com"})
-	want := []string{"graftcp", "-p", "2233", "--dns-port", "5353", "--udp-port", "5354", "--", "curl", "example.com"}
+	got := cfg.clientArgs(2233, 5353, 5355, 5354, []string{"curl", "example.com"})
+	want := []string{"graftcp", "-p", "2233", "--dns-port", "5353", "--dns6-port", "5355", "--udp-port", "5354", "--", "curl", "example.com"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("clientArgs() = %v, want %v", got, want)
 	}
 
-	gotDash := cfg.clientArgs(2233, 5353, 5354, []string{"-n", "arg"})
+	gotNoV6 := cfg.clientArgs(2233, 5353, 0, 5354, []string{"curl", "example.com"})
+	wantNoV6 := []string{"graftcp", "-p", "2233", "--dns-port", "5353", "--udp-port", "5354", "--", "curl", "example.com"}
+	if !reflect.DeepEqual(gotNoV6, wantNoV6) {
+		t.Fatalf("clientArgs() without IPv6 DNS = %v, want %v", gotNoV6, wantNoV6)
+	}
+
+	gotDash := cfg.clientArgs(2233, 5353, 0, 5354, []string{"-n", "arg"})
 	wantDash := []string{"graftcp", "-p", "2233", "--dns-port", "5353", "--udp-port", "5354", "--", "-n", "arg"}
 	if !reflect.DeepEqual(gotDash, wantDash) {
 		t.Fatalf("clientArgs() with leading dash = %v, want %v", gotDash, wantDash)

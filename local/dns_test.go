@@ -221,3 +221,70 @@ func TestDNSProxyReleaseEvictsExpiredPoolEntries(t *testing.T) {
 		t.Fatalf("acquireTCPConn(false) after Close() = %v, want net.ErrClosed", err)
 	}
 }
+
+func TestDNSProxyForwardsIPv6QueryOverIndependentPort(t *testing.T) {
+	query := []byte{0xab, 0xcd, 0x01, 0x00}
+	response := []byte{0xab, 0xcd, 0x81, 0x80}
+
+	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var lenBuf [2]byte
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return
+		}
+		buf := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return
+		}
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(response)))
+		_, _ = conn.Write(lenBuf[:])
+		_, _ = conn.Write(response)
+	}()
+
+	l, err := NewLocal(":0", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("direct"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, _, err := l.StartDNSProxy(upstream.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	port6 := proxy.IPv6Port()
+	if port6 == 0 {
+		t.Skip("IPv6 loopback listener is unavailable")
+	}
+
+	client, err := net.DialUDP("udp6", nil, &net.UDPAddr{IP: net.IPv6loopback, Port: port6})
+	if err != nil {
+		t.Fatalf("DialUDP(udp6) error = %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.Write(query); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var got [32]byte
+	n, err := client.Read(got[:])
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	if string(got[:n]) != string(response) {
+		t.Fatalf("IPv6 DNS response = %x, want %x", got[:n], response)
+	}
+}
