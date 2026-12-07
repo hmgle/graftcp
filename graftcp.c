@@ -2088,6 +2088,17 @@ static void finish_pending_udp_use(struct proc_info *pinfp, bool accepted)
 	}
 }
 
+static void retire_tracee(struct proc_info *pinfp)
+{
+	/* A surviving socket alias may still use an in-flight destination. */
+	finish_pending_udp_use(pinfp, true);
+	finish_udp_batch(pinfp, UINT_MAX, false);
+	pinfp->exit_op = EXIT_NONE;
+	finish_child_creation(pinfp, 0);
+	remove_waiting_child(pinfp);
+	free_proc_info(pinfp);
+}
+
 static void unshare_files(struct proc_info *pinfp)
 {
 	if (unshare_tracked_sockets(pinfp) < 0) {
@@ -2106,11 +2117,7 @@ static void handle_exec(struct proc_info *pinfp)
 	    old_tid != (unsigned long)pinfp->pid &&
 	    (old = find_proc_info((pid_t)old_tid)) != NULL) {
 		share_tracked_sockets(pinfp, old);
-		finish_pending_udp_use(old, true);
-		finish_udp_batch(old, UINT_MAX, false);
-		finish_child_creation(old, 0);
-		remove_waiting_child(old);
-		free_proc_info(old);
+		retire_tracee(old);
 	}
 	finish_child_creation(pinfp, 0);
 	remove_waiting_child(pinfp);
@@ -2148,17 +2155,26 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 		}
 		socket_exiting_handle(pinfp, (int)child_ret);
 		break;
-	case EXIT_SOCKADDR_RESTORE:
+	case EXIT_SOCKADDR_RESTORE: {
+		bool restore = true;
+
 		if (pinfp->pending.sockaddr.udp_token != 0) {
+			int ret_err;
+
 			child_ret = get_retval(pinfp->pid);
+			ret_err = errno;
 			/* An unreadable result may have installed the destination. */
-			finish_pending_udp_use(pinfp, child_ret >= 0 || errno != 0);
+			finish_pending_udp_use(pinfp, child_ret >= 0 || ret_err != 0);
+			restore = ret_err != ESRCH;
 		}
-		if (putdata(pinfp->pid, pinfp->pending.sockaddr.addr,
+		if (restore &&
+		    putdata(pinfp->pid, pinfp->pending.sockaddr.addr,
 			    pinfp->pending.sockaddr.data,
-			    pinfp->pending.sockaddr.len) < 0)
+			    pinfp->pending.sockaddr.len) < 0 &&
+		    errno != ESRCH)
 			fprintf(stderr, "graftcp restore sockaddr failed\n");
 		break;
+	}
 	case EXIT_UDP_BATCH:
 		if (!pinfp->batch_needs_retval) {
 			finish_udp_batch(pinfp, UINT_MAX, true);
@@ -2286,12 +2302,7 @@ static int do_trace(void)
 				if (!pinfp)
 					continue;
 			}
-			/* A surviving alias may hold the destination if the task died. */
-			finish_pending_udp_use(pinfp, true);
-			finish_udp_batch(pinfp, UINT_MAX, false);
-			finish_child_creation(pinfp, 0);
-			remove_waiting_child(pinfp);
-			free_proc_info(pinfp);
+			retire_tracee(pinfp);
 			continue;
 		}
 		if (!pinfp) {

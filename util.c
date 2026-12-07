@@ -12,6 +12,7 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#include <assert.h>
 #include <stdlib.h>
 
 #include "graftcp.h"
@@ -437,6 +438,10 @@ void free_proc_info(struct proc_info *p)
 {
 	if (p == NULL)
 		return;
+	/* The tracer must settle outstanding route reservations first. */
+	assert(p->batch_restore_count == 0 &&
+	       !(p->exit_op == EXIT_SOCKADDR_RESTORE &&
+		 p->pending.sockaddr.udp_token != 0));
 	del_proc_info(p);
 	release_socket_table(p->files);
 	free(p->batch_restore);

@@ -416,9 +416,14 @@ func TestTracerKeepsRootStatusAfterWorkerESRCH(t *testing.T) {
 		t.Skip("the probe targets x86-64 PTRACE_PEEKUSER register reads")
 	}
 
-	for _, operation := range []string{"socket", "dup", "fcntl"} {
+	for _, operation := range []string{"socket", "dup", "fcntl", "sendto", "sendmmsg"} {
 		t.Run(operation, func(t *testing.T) {
-			cmd := startupProbeCommand(t, "esrch-on-worker-return", "--", "--", "./worker", operation)
+			args := []string{"--"}
+			if operation == "sendto" || operation == "sendmmsg" {
+				args = append(args, "--config", "/dev/null", "--select_proxy_mode", "direct", "--enable-udp", "--not-ignore-local")
+			}
+			args = append(args, "--", "./worker", operation)
+			cmd := startupProbeCommand(t, "esrch-on-worker-return", args...)
 			buildTracerProbe(t, filepath.Join(cmd.Dir, "worker"), "-pthread", filepath.Join("testdata", "worker-syscall.c"))
 			cmd.Env = append(cmd.Env, "GRAFTCP_TEST_WORKER_SYSCALL="+operation)
 			output, err := cmd.CombinedOutput()
