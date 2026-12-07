@@ -238,7 +238,7 @@ int main(int argc, char **argv)
 	msgs[3].msg_hdr.msg_iov = &small;
 	if (sendmmsg(fd, msgs + 3, 1, 0) != 1 || !RESTORED())
 		return 5;
-	/* A rejected MSG_MORE batch must release its destination. */
+	/* A rejected MSG_MORE batch must not pin its destination. */
 	msgs[0] = to(&c, &oversized);
 	if (sendmmsg(fd, msgs, 1, MSG_MORE) != -1 || !RESTORED())
 		return 6;

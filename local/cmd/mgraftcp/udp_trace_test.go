@@ -17,7 +17,7 @@ import (
 	"github.com/hmgle/graftcp/local"
 )
 
-func TestRejectedUDPConnectReleasesReservation(t *testing.T) {
+func TestRejectedUDPConnectDoesNotPinRoute(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "udp-connect-failure")
 	buildTracerProbe(t, probe, filepath.Join("testdata", "udp-connect-failure.c"))
 
@@ -42,9 +42,14 @@ func TestRejectedUDPConnectReleasesReservation(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("tracee exit status = %d", code)
 			}
+			// Exposed tokens stay transiently routable until idle GC.
 			got, ok := registry.Lookup(tokenIP)
-			if ok != shared || (shared && got != "[::1]:9999") {
+			if !ok || got != "[::1]:9999" {
 				t.Fatalf("route after rejected connect = %q, %v (shared = %v)", got, ok, shared)
+			}
+			registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+			if _, ok := registry.Lookup(tokenIP); ok {
+				t.Fatalf("rejected connect pinned route (shared = %v)", shared)
 			}
 		})
 	}
@@ -191,9 +196,15 @@ func TestSendmmsgUDP(t *testing.T) {
 			t.Fatalf("probe failed at step %d", code)
 		}
 		// Tokens follow rewrite order. A message beyond vlen must not get
-		// one, and a rejected batch must not keep one. A short batch on a
-		// socket that may be corked keeps the route of the message it
-		// stopped at: 1004 after a cleared cork, 1006 under MSG_MORE.
+		// one (so 1002 is token 2, not 1003). A rejected MSG_MORE batch
+		// leaves its exposed token transient (reclaimed by SweepIdle) rather
+		// than pinning it. A short batch on a socket that may be corked pins
+		// the route of the message it stopped at: 1004 after a cleared cork,
+		// 1006 under MSG_MORE.
+		if got, ok := registry.Lookup(net.IPv4(127, 0, 0, 4)); !ok || got != "127.0.0.1:1003" {
+			t.Fatalf("rejected MSG_MORE exposed route before sweep = %q, %v, want 127.0.0.1:1003", got, ok)
+		}
+		registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
 		routes := []string{"127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1004", "", "127.0.0.1:1005", "127.0.0.1:1006"}
 		for i, want := range routes {
 			if got, _ := registry.Lookup(net.IPv4(127, 0, 0, byte(i+1))); got != want {
@@ -403,18 +414,20 @@ func TestSendmmsgRouting(t *testing.T) {
 				return
 			}
 			if mode == "partial" {
-				// Uncorked port 7002 was exposed to tracee memory before the
-				// batch stopped, so it stays routable transiently until idle GC.
+				// Exposed uncorked (7002) and rejected MSG_MORE (7003) routes
+				// stay transiently routable for concurrent senders until idle GC.
 				if got, ok := registry.Lookup(secondIP); !ok || got != net.JoinHostPort(host, "7002") {
 					t.Fatalf("exposed partial-batch route = %q, %v, want %s", got, ok, net.JoinHostPort(host, "7002"))
 				}
-				// Rejected MSG_MORE port 7003 must release its reservation immediately.
-				if route, ok := registry.Lookup(net.IPv4(127, 0, 0, 3)); ok {
-					t.Errorf("unexpected route for rejected MSG_MORE datagram: %s", route)
+				thirdIP := net.IPv4(127, 0, 0, 3)
+				if got, ok := registry.Lookup(thirdIP); !ok || got != net.JoinHostPort(host, "7003") {
+					t.Fatalf("exposed rejected MSG_MORE route = %q, %v, want %s", got, ok, net.JoinHostPort(host, "7003"))
 				}
 				registry.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
-				if _, ok := registry.Lookup(secondIP); ok {
-					t.Error("exposed uncorked partial-batch route survived idle sweep")
+				for _, ip := range []net.IP{secondIP, thirdIP} {
+					if route, ok := registry.Lookup(ip); ok {
+						t.Errorf("exposed transient route %s survived idle sweep: %s", ip, route)
+					}
 				}
 				return
 			}
@@ -433,7 +446,7 @@ func TestSendmmsgRouting(t *testing.T) {
 			}
 		})
 	}
-	for _, mode := range []string{"concurrent"} {
+	for _, mode := range []string{"concurrent", "concurrent-more"} {
 		t.Run(mode, func(t *testing.T) {
 			proxyListener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
 			if err != nil {

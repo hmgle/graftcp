@@ -348,3 +348,32 @@ func TestDatagramRouteRegistryReserveAddrPortFast(t *testing.T) {
 		}
 	}
 }
+
+func TestDatagramRouteRegistryRejectedUseExpiresOnIdleSweep(t *testing.T) {
+	reg := &DatagramRouteRegistry{
+		allocator: newLoopbackGen(loopbackStartToken, loopbackStartToken),
+	}
+	dest := netip.MustParseAddrPort("198.51.100.77:7001")
+
+	tok, already, pinned, err := reg.ReserveAddrPortFast(dest, true)
+	if err != nil || already || pinned {
+		t.Fatalf("ReserveAddrPortFast() = (%v, %v, %v, %v)", tok, already, pinned, err)
+	}
+	reg.StartUse(tok)
+	reg.FinishUse(tok, false)
+
+	// Exposed route stays transiently routable for concurrent senders.
+	if got, ok := reg.LookupToken(tok); !ok || got != dest {
+		t.Fatalf("LookupToken() after rejected FinishUse = (%v, %v), want %v", got, ok, dest)
+	}
+	// Rejected route must not be pinned and is reclaimed by idle sweep.
+	reg.SweepIdle(time.Now().Add(3*time.Minute), 2*time.Minute)
+	if _, ok := reg.LookupToken(tok); ok {
+		t.Fatal("rejected FinishUse route survived idle sweep")
+	}
+	dest2 := netip.MustParseAddrPort("198.51.100.78:7002")
+	tok2, _, _, err := reg.ReserveAddrPortFast(dest2, false)
+	if err != nil || tok2 != tok {
+		t.Fatalf("reused ReserveAddrPortFast() = (%v, %v), want token %v", tok2, err, tok)
+	}
+}
