@@ -108,7 +108,7 @@ func clientTrace() int {
 }
 
 var (
-	version   = "v0.10.0"
+	version   = "v0.11.0"
 	appLogger = local.NewStderrLogger()
 	cfg       = defaultConfig()
 )

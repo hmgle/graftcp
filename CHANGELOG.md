@@ -6,6 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.11.0] - 2026-12-08
+
+### Added
+
+- Support `http://[user:pass@]host:port` credentials for `--http_proxy` and
+  `http_proxy`, rejecting unsupported `https://` proxy URLs.
+- Add `--ignore-local` CLI flag to override `ignore_local = false`, add
+  `enable_debug_log` config-file support, and support `#` comments and leading
+  whitespace in `--blackip-file` / `--whiteip-file`.
+- Add a GitHub Actions CI workflow running formatting, static analysis, C/Go
+  tests, race detection, and build-configuration checks on pushes and pull
+  requests.
+
+### Fixed
+
+- Preserve interactive `SIGINT` (Ctrl+C) delivery to traced foreground
+  processes instead of terminating the tracer early, and exit with status `1`
+  when invoked without a target command.
+- Fix 64-bit syscall argument truncation in `ioctl`, `addrlen`, and
+  `msg_namelen`; close shared-FD `dup`/`fcntl`/`ioctl` tracking races; guard
+  `0.0.0.0` and `::/128` against local/proxy recursion; normalize IPv4-mapped
+  IPv6 CIDRs in IP lists; and set `errno` consistently in ptrace helpers.
+- Use monotonic idle timestamps for UDP routes and sessions so wall-clock jumps
+  cannot evict active traffic, and unmap IPv4-mapped IPv6 destinations before
+  HTTP CONNECT and UDP routing.
+- Bind SOCKS5 UDP relay sockets using the reply's `BND.ADDR` family, validate
+  relay and remote source addresses on replies, enforce HTTP CONNECT response
+  size/header/`1xx` limits, cancel in-flight DNS/UDP dials on shutdown, and
+  skip proxy fallback after context cancellation.
+- Fix `make DEBUG=1` stripping Go debug symbols, warn on unknown/invalid
+  configuration entries, skip directory paths when searching default config
+  files, and avoid proxy resolution or default SOCKS5 fallback in `direct`
+  mode.
+
+### Changed
+
+- Multiplex SOCKS5 UDP traffic over a single `UDP ASSOCIATE` control connection
+  and local UDP socket per client socket, and start UDP forwarders only after
+  session registration.
+- Replace the C-side `getopt_long` / `usage()` CLI layer with a typed
+  `graftcp_config` handoff from Go, tier DNS frame buffer pools, and restrict
+  `PTRACE_GETSIGINFO` group-stop checks to job-control signals.
+- Harden the release workflow by pinning Node 24 Actions, making manual
+  `aur=check` runs read-only, and scoping the AUR SSH key to the push step.
+- Remove the unused `demo.gif` asset and obsolete default issue templates.
+
 ## [v0.10.0] - 2026-12-07
 
 ### Added
@@ -145,6 +191,7 @@ graftcp --socks5 127.0.0.1:1080 curl https://example.com
 graftcp --enable-debug-log ... 2>>/var/log/graftcp.log
 ```
 
-[Unreleased]: https://github.com/hmgle/graftcp/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/hmgle/graftcp/compare/v0.11.0...HEAD
+[v0.11.0]: https://github.com/hmgle/graftcp/compare/v0.10.0...v0.11.0
 [v0.10.0]: https://github.com/hmgle/graftcp/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/hmgle/graftcp/compare/v0.8.3...v0.9.0
