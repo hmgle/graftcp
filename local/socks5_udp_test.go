@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -266,7 +267,7 @@ func (s *fakeSocks5UDPServer) serveUDP(t *testing.T, response []byte) {
 	if err != nil {
 		return
 	}
-	payload, err := parseSocks5UDPDatagram(buf[:n])
+	_, payload, err := parseSocks5UDPDatagram(buf[:n])
 	if err != nil {
 		t.Errorf("parse SOCKS5 UDP datagram: %v", err)
 		return
@@ -420,4 +421,189 @@ func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
 	if err != nil || !bytes.Equal(got[hdrLen:n], payload) {
 		t.Fatalf("fallback payload = %q, err = %v", got[hdrLen:n], err)
 	}
+}
+
+func TestSocks5UDPMultiplexesPerClientAndValidatesReplySource(t *testing.T) {
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	relayConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relayConn.Close()
+	spoofRelay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spoofRelay.Close()
+
+	var tcpAccepts atomic.Int32
+	closeControl := make(chan struct{})
+	closeControlOnce := sync.OnceFunc(func() { close(closeControl) })
+	defer closeControlOnce()
+	go func() {
+		for {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			tcpAccepts.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				var hdr [2]byte
+				if _, err := io.ReadFull(c, hdr[:]); err != nil {
+					return
+				}
+				methods := make([]byte, hdr[1])
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{socks5Version, socks5AuthNone})
+				req := make([]byte, 10)
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				udpPort := relayConn.LocalAddr().(*net.UDPAddr).Port
+				reply := []byte{socks5Version, 0x00, 0x00, socks5AtypIPv4, 127, 0, 0, 1, byte(udpPort >> 8), byte(udpPort)}
+				_, _ = c.Write(reply)
+				<-closeControl
+			}(conn)
+		}
+	}()
+
+	// Relay echoes payload with "reply:" prefix tagged with the exact destination,
+	// after first injecting a spoofed relay packet and an unsolicited source packet
+	// which must both be dropped.
+	var firstAssocPort atomic.Int32
+	var portMismatch atomic.Bool
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, err := relayConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if !firstAssocPort.CompareAndSwap(0, int32(from.Port)) &&
+				firstAssocPort.Load() != int32(from.Port) {
+				portMismatch.Store(true)
+			}
+			dst, payload, err := parseSocks5UDPDatagram(buf[:n])
+			if err != nil {
+				t.Errorf("relay parse err: %v", err)
+				return
+			}
+			// 1. Spoofed packet from wrong relay port with valid destination header.
+			spoofPkt, _ := encodeSocks5UDPDatagram(net.UDPAddrFromAddrPort(dst), []byte("wrong-relay"))
+			_, _ = spoofRelay.WriteToUDP(spoofPkt, from)
+			// 2. Unsolicited remote source IP/port from the real relay.
+			unsolicitedPkt, _ := encodeSocks5UDPDatagram(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 99), Port: 7777}, []byte("unsolicited"))
+			_, _ = relayConn.WriteToUDP(unsolicitedPkt, from)
+			// 3. Genuine reply from the queried destination.
+			realPkt, _ := encodeSocks5UDPDatagram(net.UDPAddrFromAddrPort(dst), append([]byte("reply:"), payload...))
+			_, _ = relayConn.WriteToUDP(realPkt, from)
+		}
+	}()
+
+	l, err := NewLocal(":0", tcpLn.Addr().String(), "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("only_socks5"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, port, err := l.StartUDPProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	token1, err := l.UDPRegistry().Register(syscall.AF_INET, "198.51.100.10", 9001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token2, err := l.UDPRegistry().Register(syscall.AF_INET, "198.51.100.20", 9002)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Single unconnected client socket sending to two distinct destinations.
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	dst1 := &net.UDPAddr{IP: tokenToIP(token1), Port: port}
+	dst2 := &net.UDPAddr{IP: tokenToIP(token2), Port: port}
+
+	if _, err := client.WriteToUDP([]byte("one"), dst1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.WriteToUDP([]byte("two"), dst2); err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(map[string]string)
+	buf := make([]byte, 128)
+	for len(got) < 2 {
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, from, err := client.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("client.ReadFromUDP() = %v (got %v)", err, got)
+		}
+		got[from.IP.String()] = string(buf[:n])
+	}
+	if got[tokenToIP(token1).String()] != "reply:one" {
+		t.Fatalf("reply for token1 = %q, want reply:one", got[tokenToIP(token1).String()])
+	}
+	if got[tokenToIP(token2).String()] != "reply:two" {
+		t.Fatalf("reply for token2 = %q, want reply:two", got[tokenToIP(token2).String()])
+	}
+	if accepts := tcpAccepts.Load(); accepts != 1 {
+		t.Fatalf("SOCKS5 TCP control accepts = %d, want 1 (shared per client socket)", accepts)
+	}
+	if portMismatch.Load() {
+		t.Fatal("multiplexed destinations used different local UDP ports")
+	}
+
+	// Expiring one destination keeps the shared association alive for the other.
+	stale := time.Now().Add(-udpSessionIdle - time.Second)
+	proxy.mu.Lock()
+	for k, s := range proxy.sessions {
+		if k.token == token1 {
+			s.touch(stale)
+		}
+	}
+	proxy.mu.Unlock()
+	proxy.closeIdleSessions(time.Now())
+
+	if _, err := client.WriteToUDP([]byte("two-again"), dst2); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, from, err := client.ReadFromUDP(buf)
+	if err != nil || from.IP.String() != tokenToIP(token2).String() || string(buf[:n]) != "reply:two-again" {
+		t.Fatalf("reply after expiring sibling = %q from %v, err=%v", buf[:n], from, err)
+	}
+	if accepts := tcpAccepts.Load(); accepts != 1 {
+		t.Fatalf("SOCKS5 TCP control accepts after sibling expiry = %d, want 1", accepts)
+	}
+
+	// Closing the single TCP control connection tears down the remaining session.
+	closeControlOnce()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		proxy.mu.RLock()
+		nSessions := len(proxy.sessions)
+		nClients := len(proxy.socks5Clients)
+		proxy.mu.RUnlock()
+		if nSessions == 0 && nClients == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("multiplexed sessions remained after SOCKS5 TCP control connection closed")
 }

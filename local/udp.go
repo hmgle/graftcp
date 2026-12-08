@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -94,12 +95,15 @@ type UDPProxy struct {
 
 	conn *net.UDPConn
 
-	startOnce sync.Once
-	closeOnce sync.Once
-	mu        sync.RWMutex
-	sessions  map[udpSessionKey]*udpSession
-	closed    chan struct{}
-	packetSem chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	startOnce     sync.Once
+	closeOnce     sync.Once
+	mu            sync.RWMutex
+	sessions      map[udpSessionKey]*udpSession
+	socks5Clients map[netip.AddrPort]*socks5UDPClient
+	closed        chan struct{}
+	packetSem     chan struct{}
 }
 
 func enableIPv4Pktinfo(conn *net.UDPConn) error {
@@ -171,12 +175,16 @@ func (l *Local) ListenUDPProxy() (*UDPProxy, int, error) {
 		_ = udp4.Close()
 		return nil, 0, fmt.Errorf("enable UDP destination control message: %w", err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &UDPProxy{
-		local:     l,
-		conn:      udp4,
-		sessions:  make(map[udpSessionKey]*udpSession),
-		closed:    make(chan struct{}),
-		packetSem: make(chan struct{}, udpPacketConcurrency),
+		local:         l,
+		conn:          udp4,
+		ctx:           ctx,
+		cancel:        cancel,
+		sessions:      make(map[udpSessionKey]*udpSession),
+		socks5Clients: make(map[netip.AddrPort]*socks5UDPClient),
+		closed:        make(chan struct{}),
+		packetSem:     make(chan struct{}, udpPacketConcurrency),
 	}
 
 	port := udp4.LocalAddr().(*net.UDPAddr).Port
@@ -215,10 +223,33 @@ func (p *UDPProxy) Close() error {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
 		close(p.closed)
+		cancel := p.cancel
 		sessions := p.sessions
 		p.sessions = nil
+		socks5Clients := p.socks5Clients
+		p.socks5Clients = nil
+		var assocs []*socks5UDPAssociation
+		for _, sc := range socks5Clients {
+			sc.mu.Lock()
+			sc.closed = true
+			clear(sc.all)
+			clear(sc.byDest)
+			assoc := sc.assoc
+			sc.mu.Unlock()
+			if assoc != nil {
+				assocs = append(assocs, assoc)
+			}
+		}
 		p.mu.Unlock()
 
+		if cancel != nil {
+			cancel()
+		}
+		for _, assoc := range assocs {
+			if err := assoc.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
+		}
 		for _, session := range sessions {
 			if session.forwarder != nil {
 				if err := session.forwarder.Close(); err != nil && closeErr == nil {
