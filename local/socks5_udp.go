@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"time"
 
@@ -211,16 +210,15 @@ func newSocks5UDPAssociation(forward proxy.Dialer, proxyAddr, username, password
 		_ = tcpConn.Close()
 		return nil, err
 	}
-	udpConn, err := listenSocks5UDP(proxyAddr)
+	relayAddr, err := socks5UDPAssociate(ctx, tcpConn, proxyAddr, nil)
+	if err != nil {
+		_ = tcpConn.Close()
+		return nil, err
+	}
+	udpConn, err := listenSocks5UDPForAddr(relayAddr.Addr())
 	if err != nil {
 		_ = tcpConn.Close()
 		return nil, fmt.Errorf("create SOCKS5 UDP socket: %w", err)
-	}
-	relayAddr, err := socks5UDPAssociate(tcpConn, proxyAddr, udpConn.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		_ = udpConn.Close()
-		_ = tcpConn.Close()
-		return nil, err
 	}
 	if err := clearProxyDeadline(tcpConn); err != nil {
 		_ = udpConn.Close()
@@ -233,10 +231,10 @@ func newSocks5UDPAssociation(forward proxy.Dialer, proxyAddr, username, password
 	}, nil
 }
 
-func listenSocks5UDP(proxyAddr string) (*net.UDPConn, error) {
+func listenSocks5UDPForAddr(addr netip.Addr) (*net.UDPConn, error) {
 	network := "udp"
-	if ap, err := netip.ParseAddrPort(proxyAddr); err == nil {
-		addr := ap.Addr().Unmap()
+	if addr.IsValid() {
+		addr = addr.Unmap()
 		if addr.Is4() {
 			network = "udp4"
 		} else if addr.Is6() {
@@ -307,7 +305,7 @@ func socks5UsernamePasswordAuth(conn net.Conn, username, password string) error 
 	return nil
 }
 
-func socks5UDPAssociate(conn net.Conn, proxyAddr string, bindAddr *net.UDPAddr) (netip.AddrPort, error) {
+func socks5UDPAssociate(ctx context.Context, conn net.Conn, proxyAddr string, bindAddr *net.UDPAddr) (netip.AddrPort, error) {
 	req, err := encodeSocks5UDPAssociateRequest(bindAddr)
 	if err != nil {
 		return netip.AddrPort{}, err
@@ -319,6 +317,9 @@ func socks5UDPAssociate(conn net.Conn, proxyAddr string, bindAddr *net.UDPAddr) 
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
+	if port <= 0 || port > 65535 {
+		return netip.AddrPort{}, fmt.Errorf("SOCKS5 UDP associate returned invalid port %d", port)
+	}
 	if isUnspecifiedHost(host) {
 		if proxyHost, _, splitErr := net.SplitHostPort(proxyAddr); splitErr == nil {
 			host = proxyHost
@@ -327,12 +328,14 @@ func socks5UDPAssociate(conn net.Conn, proxyAddr string, bindAddr *net.UDPAddr) 
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return netip.AddrPortFrom(ip.Unmap(), uint16(port)), nil
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
+	ips, err := (&net.Resolver{}).LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	ap := udpAddr.AddrPort()
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
+	if len(ips) == 0 {
+		return netip.AddrPort{}, fmt.Errorf("no IP addresses resolved for SOCKS5 UDP relay %q", host)
+	}
+	return netip.AddrPortFrom(ips[0].Unmap(), uint16(port)), nil
 }
 
 // isUnspecifiedHost reports whether host is empty or refers to the IPv4/IPv6

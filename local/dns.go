@@ -38,11 +38,14 @@ type DNSProxy struct {
 	upstream string
 	ipv6Port int
 
+	ctx       context.Context
+	cancel    context.CancelFunc
 	startOnce sync.Once
 	mu        sync.Mutex
 	closed    bool
 	conns     []*net.UDPConn
 	pool      []pooledDNSConn
+	active    map[net.Conn]struct{}
 	packetSem chan struct{}
 }
 
@@ -69,10 +72,14 @@ func (l *Local) ListenDNSProxy(upstream string) (*DNSProxy, int, error) {
 		return nil, 0, fmt.Errorf("listen DNS udp4: %w", err)
 	}
 	port := udp4.LocalAddr().(*net.UDPAddr).Port
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &DNSProxy{
 		local:     l,
 		upstream:  upstream,
+		ctx:       ctx,
+		cancel:    cancel,
 		conns:     []*net.UDPConn{udp4},
+		active:    make(map[net.Conn]struct{}),
 		packetSem: make(chan struct{}, dnsPacketConcurrency),
 	}
 
@@ -120,19 +127,25 @@ func (p *DNSProxy) Start() {
 	})
 }
 
-// Close stops all UDP listeners and closes idle upstream TCP connections.
+// Close stops all UDP listeners and closes idle and in-flight upstream TCP connections.
 func (p *DNSProxy) Close() error {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	p.closed = true
+	cancel := p.cancel
 	conns := p.conns
 	p.conns = nil
 	pool := p.pool
 	p.pool = nil
+	active := p.active
+	p.active = nil
 	p.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	var closeErr error
 	for _, conn := range conns {
 		if err := conn.Close(); err != nil && closeErr == nil {
@@ -142,7 +155,16 @@ func (p *DNSProxy) Close() error {
 	for _, entry := range pool {
 		_ = entry.conn.Close()
 	}
+	for conn := range active {
+		_ = conn.Close()
+	}
 	return closeErr
+}
+
+func (p *DNSProxy) untrackActiveConn(conn net.Conn) {
+	p.mu.Lock()
+	delete(p.active, conn)
+	p.mu.Unlock()
 }
 
 func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
@@ -156,6 +178,10 @@ func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
 			p.pool[len(p.pool)-1] = pooledDNSConn{}
 			p.pool = p.pool[:len(p.pool)-1]
 			if now.Sub(last.lastUsed) <= dnsPoolIdleTTL {
+				if p.active == nil {
+					p.active = make(map[net.Conn]struct{})
+				}
+				p.active[last.conn] = struct{}{}
 				p.mu.Unlock()
 				for _, c := range expired {
 					_ = c.Close()
@@ -182,17 +208,33 @@ func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), dnsTCPTimeout)
+	baseCtx := p.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, dnsTCPTimeout)
 	defer cancel()
 	conn, err := p.local.dialTCPContext(ctx, p.upstream)
 	if err != nil {
 		return nil, false, err
 	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = conn.Close()
+		return nil, false, net.ErrClosed
+	}
+	if p.active == nil {
+		p.active = make(map[net.Conn]struct{})
+	}
+	p.active[conn] = struct{}{}
+	p.mu.Unlock()
 	return conn, false, nil
 }
 
 func (p *DNSProxy) releaseTCPConn(conn net.Conn) {
 	if err := conn.SetDeadline(time.Time{}); err != nil {
+		p.untrackActiveConn(conn)
 		_ = conn.Close()
 		return
 	}
@@ -200,6 +242,7 @@ func (p *DNSProxy) releaseTCPConn(conn net.Conn) {
 	var expired []net.Conn
 
 	p.mu.Lock()
+	delete(p.active, conn)
 	// Trim expired entries from the oldest (front) end of the LIFO pool so
 	// idle sockets at the bottom do not linger or consume pool capacity.
 	evict := 0
@@ -299,6 +342,7 @@ func (p *DNSProxy) exchangeTCPFramed(frame []byte, respBuf []byte) ([]byte, erro
 			p.releaseTCPConn(conn)
 			return resp, nil
 		}
+		p.untrackActiveConn(conn)
 		_ = conn.Close()
 		lastErr = err
 		if !reused {

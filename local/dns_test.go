@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -286,5 +287,51 @@ func TestDNSProxyForwardsIPv6QueryOverIndependentPort(t *testing.T) {
 	}
 	if string(got[:n]) != string(response) {
 		t.Fatalf("IPv6 DNS response = %x, want %x", got[:n], response)
+	}
+}
+
+func TestDNSProxyCloseCancelsInFlightDial(t *testing.T) {
+	dialStarted := make(chan struct{})
+	dialErr := make(chan error, 1)
+
+	l, err := NewLocalListener(":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("direct"); err != nil {
+		t.Fatal(err)
+	}
+	l.directDialer = contextTestDialer{
+		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			close(dialStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	p, _, err := l.ListenDNSProxy("1.1.1.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _, err := p.acquireTCPConn(false)
+		dialErr <- err
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight DNS dial did not start")
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	select {
+	case err := <-dialErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("acquireTCPConn() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DNSProxy.Close() did not cancel in-flight dial")
 	}
 }

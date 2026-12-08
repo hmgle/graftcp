@@ -265,15 +265,86 @@ func (s *fakeSocks5UDPServer) serveUDP(t *testing.T, response []byte) {
 }
 
 func TestListenSocks5UDPUnmapsIPv4MappedIPv6(t *testing.T) {
-	conn, err := listenSocks5UDP("[::ffff:127.0.0.1]:1080")
+	conn, err := listenSocks5UDPForAddr(netip.MustParseAddr("::ffff:127.0.0.1"))
 	if err != nil {
-		t.Fatalf("listenSocks5UDP() error = %v", err)
+		t.Fatalf("listenSocks5UDPForAddr() error = %v", err)
 	}
 	defer conn.Close()
 
 	addr := conn.LocalAddr().(*net.UDPAddr)
 	if addr.IP.To4() == nil {
-		t.Fatalf("listenSocks5UDP() bound %s, want IPv4 socket", addr.String())
+		t.Fatalf("listenSocks5UDPForAddr() bound %s, want IPv4 socket", addr.String())
+	}
+}
+
+func TestSocks5UDPIPv6ControlWithIPv4Relay(t *testing.T) {
+	tcpLn, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer tcpLn.Close()
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	server := &fakeSocks5UDPServer{
+		tcpLn:    tcpLn,
+		udpConn:  udpConn,
+		payloads: make(chan []byte, 1),
+	}
+	defer server.Close()
+	go server.serveTCP(t, []byte("pong64"))
+	go server.serveUDP(t, []byte("pong64"))
+
+	l, err := NewLocal(":0", tcpLn.Addr().String(), "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("only_socks5"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, port, err := l.StartUDPProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	token, err := l.UDPRegistry().Register(syscall.AF_INET, "198.51.100.10", 9999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: tokenToIP(token), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, err := client.Write([]byte("ping64")); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var buf [64]byte
+	n, err := client.Read(buf[:])
+	if err != nil || string(buf[:n]) != "pong64" {
+		t.Fatalf("cross-family SOCKS5 UDP reply = %q, %v; want pong64", buf[:n], err)
+	}
+}
+
+func TestSocks5UDPAssociateRejectsZeroPort(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	go func() {
+		req := make([]byte, 10)
+		_, _ = io.ReadFull(server, req)
+		_, _ = server.Write([]byte{socks5Version, 0x00, 0x00, socks5AtypIPv4, 127, 0, 0, 1, 0, 0})
+	}()
+
+	if _, err := socks5UDPAssociate(t.Context(), client, "127.0.0.1:1080", nil); err == nil {
+		t.Fatal("socks5UDPAssociate() accepted port 0")
 	}
 }
 

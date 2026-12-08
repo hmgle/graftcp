@@ -17,6 +17,12 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+const (
+	maxHTTPHeaderLineBytes  = 8 * 1024
+	maxHTTPHeaderCount      = 256
+	maxHTTPInterimResponses = 8
+)
+
 var httpReaderPool = sync.Pool{
 	New: func() any {
 		return bufio.NewReaderSize(nil, 4096)
@@ -157,6 +163,9 @@ func readHTTPLine(r *bufio.Reader) (string, error) {
 	var b strings.Builder
 	b.Write(line)
 	for errors.Is(err, bufio.ErrBufferFull) {
+		if b.Len() > maxHTTPHeaderLineBytes {
+			return "", fmt.Errorf("HTTP proxy response line exceeds %d bytes", maxHTTPHeaderLineBytes)
+		}
 		line, err = r.ReadSlice('\n')
 		b.Write(line)
 		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
@@ -165,6 +174,9 @@ func readHTTPLine(r *bufio.Reader) (string, error) {
 			}
 			break
 		}
+	}
+	if b.Len() > maxHTTPHeaderLineBytes {
+		return "", fmt.Errorf("HTTP proxy response line exceeds %d bytes", maxHTTPHeaderLineBytes)
 	}
 	return trimCRLF(b.String()), nil
 }
@@ -180,15 +192,26 @@ func trimCRLF(s string) string {
 }
 
 func skipHTTPHeaders(r *bufio.Reader) error {
-	for {
+	for count := 0; ; count++ {
+		if count > maxHTTPHeaderCount {
+			return fmt.Errorf("HTTP proxy response exceeds %d header lines", maxHTTPHeaderCount)
+		}
 		line, err := r.ReadSlice('\n')
 		if err != nil {
 			if errors.Is(err, bufio.ErrBufferFull) {
+				lineBytes := len(line)
 				for errors.Is(err, bufio.ErrBufferFull) {
-					_, err = r.ReadSlice('\n')
+					if lineBytes > maxHTTPHeaderLineBytes {
+						return fmt.Errorf("HTTP proxy header line exceeds %d bytes", maxHTTPHeaderLineBytes)
+					}
+					line, err = r.ReadSlice('\n')
+					lineBytes += len(line)
 				}
 				if err != nil {
 					return err
+				}
+				if lineBytes > maxHTTPHeaderLineBytes {
+					return fmt.Errorf("HTTP proxy header line exceeds %d bytes", maxHTTPHeaderLineBytes)
 				}
 				continue
 			}
@@ -204,7 +227,7 @@ func skipHTTPHeaders(r *bufio.Reader) error {
 // RFC 9110 section 9.3.6: the tunnel starts at the end of the 2xx headers,
 // even if the proxy sent Content-Length or Transfer-Encoding.
 func readConnectResponse(r *bufio.Reader) error {
-	for {
+	for interim := 0; ; {
 		line, err := readHTTPLine(r)
 		if err != nil {
 			return err
@@ -221,6 +244,10 @@ func readConnectResponse(r *bufio.Reader) error {
 		}
 		// A 101 switches protocols, which this CONNECT request did not request.
 		if n < 200 && n != http.StatusSwitchingProtocols {
+			interim++
+			if interim > maxHTTPInterimResponses {
+				return fmt.Errorf("too many interim HTTP proxy responses (%d)", interim)
+			}
 			continue
 		}
 		if n/100 != 2 {
@@ -231,6 +258,9 @@ func readConnectResponse(r *bufio.Reader) error {
 }
 
 func newHTTPProxy(u *url.URL, forward proxy.Dialer) (proxy.Dialer, error) {
+	if forward == nil {
+		forward = proxy.Direct
+	}
 	httpProxy := &httpDialer{
 		host:    u.Host,
 		forward: forward,

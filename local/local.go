@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,7 @@ const (
 
 	// AutoSelectMode select socks5 if socks5 is reachable, else HTTP proxy
 	AutoSelectMode modeT = iota
-	// RandomSelectMode select the reachable proxy randomly
+	// RandomSelectMode select a configured proxy randomly
 	RandomSelectMode
 	// OnlySocks5Mode force use socks5
 	OnlySocks5Mode
@@ -240,13 +241,35 @@ func (l *Local) ConfigureSOCKS5(addr, username, password string) error {
 }
 
 // ConfigureHTTPProxy installs (or clears) the HTTP CONNECT dialer.
+// Accepts either host:port or an http://[user:pass@]host:port URL.
 func (l *Local) ConfigureHTTPProxy(addr string) error {
 	l.httpProxyDialer = nil
 
 	if addr == "" {
 		return nil
 	}
-	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
+	hostPort := addr
+	var isAuth bool
+	var username, password string
+	if strings.Contains(addr, "://") {
+		u, err := url.Parse(addr)
+		if err != nil {
+			return fmt.Errorf("parse http proxy %q: %w", addr, err)
+		}
+		if !strings.EqualFold(u.Scheme, "http") {
+			return fmt.Errorf("unsupported http proxy scheme %q in %q (only http:// is supported)", u.Scheme, addr)
+		}
+		if u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("invalid http proxy URL %q", addr)
+		}
+		hostPort = u.Host
+		if u.User != nil {
+			isAuth = true
+			username = u.User.Username()
+			password, _ = u.User.Password()
+		}
+	}
+	tcpAddr, err := net.ResolveTCPAddr("tcp", hostPort)
 	if err != nil {
 		return fmt.Errorf("resolve http proxy %q: %w", addr, err)
 	}
@@ -254,10 +277,17 @@ func (l *Local) ConfigureHTTPProxy(addr string) error {
 	if forward == nil {
 		forward = timeoutDialer{timeout: tcpDialTimeout}
 	}
-	l.httpProxyDialer = &httpDialer{
-		host:    tcpAddr.String(),
-		forward: forward,
+	d := &httpDialer{
+		host:     tcpAddr.String(),
+		isAuth:   isAuth,
+		username: username,
+		password: password,
+		forward:  forward,
 	}
+	if d.isAuth {
+		d.authHeader = d.proxyAuthHeader()
+	}
+	l.httpProxyDialer = d
 	return nil
 }
 
@@ -305,36 +335,50 @@ func (l *Local) ValidateProxyConfig() error {
 	return nil
 }
 
-func (l *Local) proxySelector() proxy.Dialer {
+type dialerKind uint8
+
+const (
+	dialerNone dialerKind = iota
+	dialerSocks5
+	dialerHTTP
+	dialerDirect
+)
+
+func (l *Local) selectDialer() (proxy.Dialer, dialerKind) {
 	switch l.selectMode {
 	case AutoSelectMode:
 		if l.socks5Dialer != nil {
-			return l.socks5Dialer
+			return l.socks5Dialer, dialerSocks5
 		} else if l.httpProxyDialer != nil {
-			return l.httpProxyDialer
+			return l.httpProxyDialer, dialerHTTP
 		}
-		return l.directDialer
+		return l.directDialer, dialerDirect
 	case RandomSelectMode:
 		if l.socks5Dialer != nil && l.httpProxyDialer != nil {
 			if rand.Intn(2) == 0 {
-				return l.socks5Dialer
+				return l.socks5Dialer, dialerSocks5
 			}
-			return l.httpProxyDialer
+			return l.httpProxyDialer, dialerHTTP
 		} else if l.socks5Dialer != nil {
-			return l.socks5Dialer
+			return l.socks5Dialer, dialerSocks5
 		} else if l.httpProxyDialer != nil {
-			return l.httpProxyDialer
+			return l.httpProxyDialer, dialerHTTP
 		}
-		return l.directDialer
+		return l.directDialer, dialerDirect
 	case OnlySocks5Mode:
-		return l.socks5Dialer
+		return l.socks5Dialer, dialerSocks5
 	case OnlyHTTPProxyMode:
-		return l.httpProxyDialer
+		return l.httpProxyDialer, dialerHTTP
 	case DirectMode:
-		return l.directDialer
+		return l.directDialer, dialerDirect
 	default:
-		return l.socks5Dialer
+		return l.socks5Dialer, dialerSocks5
 	}
+}
+
+func (l *Local) proxySelector() proxy.Dialer {
+	dialer, _ := l.selectDialer()
+	return dialer
 }
 
 func (l *Local) dialTCP(destAddr string) (net.Conn, error) {
@@ -342,17 +386,17 @@ func (l *Local) dialTCP(destAddr string) (net.Conn, error) {
 }
 
 func (l *Local) dialTCPContext(ctx context.Context, destAddr string) (net.Conn, error) {
-	dialer := l.proxySelector()
+	dialer, kind := l.selectDialer()
 	if dialer == nil {
 		return nil, errBadDialer
 	}
 	destConn, err := dialWithContext(ctx, dialer, "tcp", destAddr)
-	if err != nil && l.selectMode == AutoSelectMode {
-		if l.httpProxyDialer != nil && dialer != l.httpProxyDialer {
+	if err != nil && ctx.Err() == nil && l.selectMode == AutoSelectMode {
+		if l.httpProxyDialer != nil && kind != dialerHTTP {
 			log.Infof("try http_proxy for %s", destAddr)
 			destConn, err = dialWithContext(ctx, l.httpProxyDialer, "tcp", destAddr)
 		}
-		if err != nil && dialer != l.directDialer {
+		if err != nil && ctx.Err() == nil && kind != dialerDirect {
 			log.Infof("dial %s direct", destAddr)
 			direct := l.directDialer
 			if direct == nil {

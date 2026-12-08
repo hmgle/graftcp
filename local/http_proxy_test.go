@@ -363,3 +363,36 @@ func TestHTTPProxyRejectsInvalidTargetAddr(t *testing.T) {
 		t.Fatal("forward dialer was called for invalid target address")
 	}
 }
+
+func TestHTTPProxyRejectsOversizedAndExcessiveResponses(t *testing.T) {
+	cases := []struct {
+		name     string
+		response string
+	}{
+		{
+			name:     "oversized status line",
+			response: "HTTP/1.1 200 " + strings.Repeat("A", maxHTTPHeaderLineBytes+64) + "\r\n\r\n",
+		},
+		{
+			name:     "oversized header line",
+			response: "HTTP/1.1 200 OK\r\nX-Big: " + strings.Repeat("B", maxHTTPHeaderLineBytes+64) + "\r\n\r\n",
+		},
+		{
+			name:     "too many headers",
+			response: "HTTP/1.1 200 OK\r\n" + strings.Repeat("X-H: 1\r\n", maxHTTPHeaderCount+5) + "\r\n",
+		},
+		{
+			name:     "too many interim responses",
+			response: strings.Repeat("HTTP/1.1 100 Continue\r\n\r\n", maxHTTPInterimResponses+2) + "HTTP/1.1 200 OK\r\n\r\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bufio.NewReaderSize(strings.NewReader(tc.response), 4096)
+			if err := readConnectResponse(r); err == nil {
+				t.Fatalf("readConnectResponse() unexpectedly succeeded for %s", tc.name)
+			}
+		})
+	}
+}
