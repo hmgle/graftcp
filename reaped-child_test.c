@@ -551,7 +551,10 @@ static int test_dns_rewrite(void)
 			return 32;
 		}
 		close(fd);
-		load_ip_file(tmpl, &BLACKLIST_IP);
+		if (load_ip_file(tmpl, &BLACKLIST_IP) != 0) {
+			unlink(tmpl);
+			return 32;
+		}
 		unlink(tmpl);
 		struct in_addr v4_doc;
 		struct in6_addr v6_doc;
@@ -567,30 +570,51 @@ static int test_dns_rewrite(void)
 		BLACKLIST_IP = NULL;
 	}
 
-	/* client_prepare must reject --dns6-port without --dns-port. */
+	/* client_prepare must reject dns6_port without dns_port without exiting. */
 	if (pipe(errpipe) < 0)
 		return 16;
 	pid = fork();
 	if (pid < 0)
 		return 17;
 	if (pid == 0) {
-		char *bad_argv[] = {"graftcp", "--dns6-port", "5355", "--", "/bin/true", NULL};
+		struct graftcp_config bad_cfg = {.dns6_port = 5355, .ignore_local = true};
+		struct graftcp_config empty_cfg = {.ignore_local = true};
+		char *bad_argv[] = {"/bin/true"};
+		int rc;
 
 		close(errpipe[0]);
 		if (dup2(errpipe[1], STDERR_FILENO) < 0)
 			_exit(98);
 		close(errpipe[1]);
-		client_prepare(5, bad_argv);
-		_exit(99);
+		rc = client_prepare(&bad_cfg, 1, bad_argv);
+		if (rc != 1)
+			_exit(97);
+		if (client_prepare(NULL, 1, bad_argv) != 1 ||
+		    client_prepare(&empty_cfg, 0, bad_argv) != 1)
+			_exit(96);
+		_exit(0);
 	}
 	close(errpipe[1]);
-	nread = read(errpipe[0], errbuf, sizeof(errbuf) - 1);
+	{
+		size_t total = 0;
+
+		while (total < sizeof(errbuf) - 1) {
+			nread = read(errpipe[0], errbuf + total, sizeof(errbuf) - 1 - total);
+			if (nread < 0) {
+				if (errno == EINTR)
+					continue;
+				close(errpipe[0]);
+				return 18;
+			}
+			if (nread == 0)
+				break;
+			total += (size_t)nread;
+		}
+		errbuf[total] = '\0';
+	}
 	close(errpipe[0]);
-	if (nread < 0)
-		return 18;
-	errbuf[nread] = '\0';
 	if (waitpid(pid, &status, 0) != pid ||
-	    !WIFEXITED(status) || WEXITSTATUS(status) != 1 ||
+	    !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
 	    strstr(errbuf, "--dns6-port requires --dns-port") == NULL)
 		return 19;
 	return 0;
@@ -627,14 +651,21 @@ int main(int argc, char **argv)
 		       WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL ? 0 : 1;
 	}
 
-	char *command[] = {"graftcp", "--", argv[0], "tracee", NULL};
+	struct graftcp_config cfg = {.ignore_local = true};
+	char *command[] = {argv[0], "tracee"};
 	report_stop = argc == 2 && strcmp(argv[1], "stop-first") == 0;
 	unqueued = argc == 2 && strcmp(argv[1], "unqueued") == 0;
-	if (client_main(4, command) != 0 || child <= 0)
+	if (client_prepare(&cfg, 2, command) != 0)
 		return 1;
-	if (find_proc_info(child)) {
-		fprintf(stderr, "late fork event recreated the reaped child's process table entry\n");
+	if (do_trace() != 0 || exit_code != 0 || child <= 0) {
+		reset_tracer_state();
 		return 1;
 	}
+	if (find_proc_info(child)) {
+		fprintf(stderr, "late fork event recreated the reaped child's process table entry\n");
+		reset_tracer_state();
+		return 1;
+	}
+	reset_tracer_state();
 	return 0;
 }

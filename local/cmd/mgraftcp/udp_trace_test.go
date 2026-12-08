@@ -35,7 +35,7 @@ func TestRejectedUDPConnectDoesNotPinRoute(t *testing.T) {
 				}
 			}
 
-			code := traceUDPProbe(t, registry, "45678", probe)
+			code := traceUDPProbe(t, registry, 45678, probe)
 			if code == 77 {
 				t.Skip("IPv6 is unavailable")
 			}
@@ -57,9 +57,9 @@ func TestRejectedUDPConnectDoesNotPinRoute(t *testing.T) {
 
 // The tracer owns ptrace and the registry for the duration of this call.
 // Keep these tests serial since the C tracer and callbacks use globals.
-func traceUDPProbe(t *testing.T, registry *local.DatagramRouteRegistry, port string, probe string, args ...string) int {
+func traceUDPProbe(t *testing.T, registry *local.DatagramRouteRegistry, port int, probe string, args ...string) int {
 	t.Helper()
-	return traceProbe(t, registry, append([]string{"--udp-port", port, "--", probe}, args...)...)
+	return traceProbe(t, registry, tracerConfig{udpPort: port}, append([]string{probe}, args...)...)
 }
 
 func startDirectUDPProxy(t *testing.T) (*local.DatagramRouteRegistry, int) {
@@ -79,14 +79,13 @@ func startDirectUDPProxy(t *testing.T) (*local.DatagramRouteRegistry, int) {
 	return l.UDPRegistry(), port
 }
 
-func traceProbe(t *testing.T, registry *local.DatagramRouteRegistry, args ...string) int {
+func traceProbe(t *testing.T, registry *local.DatagramRouteRegistry, tc tracerConfig, args ...string) int {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	activeUDPRegistry = registry
 	defer func() { activeUDPRegistry = nil }()
-	command := append([]string{"graftcp", "--not-ignore-local"}, args...)
-	if code := clientPrepare(command); code != 0 {
+	if code := clientPrepare(tc, args); code != 0 {
 		t.Fatalf("clientPrepare() = %d", code)
 	}
 	return clientTrace()
@@ -123,7 +122,7 @@ func TestCorkedUDPSurvivesIdleSweep(t *testing.T) {
 				swept <- sweepBeforeFlush(control, registry, upstreamAddr)
 			}()
 			targetPort := strconv.Itoa(upstream.LocalAddr().(*net.UDPAddr).Port)
-			code := traceUDPProbe(t, registry, strconv.Itoa(port), probe, mode, targetPort, controlName)
+			code := traceUDPProbe(t, registry, port, probe, mode, targetPort, controlName)
 			if mode == "native-fork" && code == 77 {
 				t.Skip("architecture has no native fork syscall")
 			}
@@ -181,7 +180,7 @@ func TestSendmmsgUDP(t *testing.T) {
 
 	t.Run("page-end-ipv6", func(t *testing.T) {
 		registry, port := startDirectUDPProxy(t)
-		code := traceUDPProbe(t, registry, strconv.Itoa(port), probe, "page-end-ipv6")
+		code := traceUDPProbe(t, registry, port, probe, "page-end-ipv6")
 		if code == 77 {
 			t.Skip("IPv6 is unavailable")
 		}
@@ -192,7 +191,7 @@ func TestSendmmsgUDP(t *testing.T) {
 
 	t.Run("generic", func(t *testing.T) {
 		registry := local.NewDatagramRouteRegistry()
-		if code := traceUDPProbe(t, registry, "45678", probe); code != 0 {
+		if code := traceUDPProbe(t, registry, 45678, probe); code != 0 {
 			t.Fatalf("probe failed at step %d", code)
 		}
 		// Tokens follow rewrite order. A message beyond vlen must not get
@@ -239,7 +238,7 @@ func TestSendmmsgUDP(t *testing.T) {
 		}()
 
 		targetPort := strconv.Itoa(upstream.LocalAddr().(*net.UDPAddr).Port)
-		if code := traceUDPProbe(t, registry, strconv.Itoa(port), probe, "shared-dest", targetPort); code != 0 {
+		if code := traceUDPProbe(t, registry, port, probe, "shared-dest", targetPort); code != 0 {
 			t.Fatalf("probe failed at step %d", code)
 		}
 		if got := <-received; got != 16 {
@@ -259,8 +258,8 @@ func TestSendmmsgUDP(t *testing.T) {
 				dns.WriteToUDP(query[:n], from)
 			}
 		}()
-		port := strconv.Itoa(dns.LocalAddr().(*net.UDPAddr).Port)
-		if code := traceProbe(t, nil, "--dns-port", port, "--", probe, "dns"); code != 0 {
+		port := dns.LocalAddr().(*net.UDPAddr).Port
+		if code := traceProbe(t, nil, tracerConfig{dnsPort: port}, probe, "dns"); code != 0 {
 			t.Fatalf("probe failed at step %d", code)
 		}
 	})
@@ -320,7 +319,7 @@ func TestSendmmsgUDP(t *testing.T) {
 		}()
 
 		// 1. Without --dns6-port, dual-stack AF_INET6 DNS falls back to ::ffff:127.0.0.1:port4.
-		code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--", probe, "dns6-fallback")
+		code := traceProbe(t, nil, tracerConfig{dnsPort: port4}, probe, "dns6-fallback")
 		if code == 77 {
 			t.Skip("IPv6 is unavailable")
 		}
@@ -328,15 +327,15 @@ func TestSendmmsgUDP(t *testing.T) {
 			t.Fatalf("dns6-fallback probe failed at step %d", code)
 		}
 		// 2. Without --dns6-port, IPV6_V6ONLY=1 fails closed without touching [::1]:port4.
-		if code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--", probe, "dns6-v6only-fail"); code != 0 {
+		if code := traceProbe(t, nil, tracerConfig{dnsPort: port4}, probe, "dns6-v6only-fail"); code != 0 {
 			t.Fatalf("dns6-v6only-fail probe failed at step %d", code)
 		}
 		// 3. With --dns6-port, IPV6_V6ONLY=1 routes to [::1]:port6.
-		if code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--dns6-port", strconv.Itoa(port6), "--", probe, "dns6-v6only"); code != 0 {
+		if code := traceProbe(t, nil, tracerConfig{dnsPort: port4, dnsPort6: port6}, probe, "dns6-v6only"); code != 0 {
 			t.Fatalf("dns6-v6only probe failed at step %d", code)
 		}
 		// 4. Batch sendmmsg routes native IPv6 to [::1]:port6 and v4-mapped IPv6 to ::ffff:127.0.0.1:port4.
-		if code := traceProbe(t, nil, "--dns-port", strconv.Itoa(port4), "--dns6-port", strconv.Itoa(port6), "--", probe, "dns6-batch-mapped"); code != 0 {
+		if code := traceProbe(t, nil, tracerConfig{dnsPort: port4, dnsPort6: port6}, probe, "dns6-batch-mapped"); code != 0 {
 			t.Fatalf("dns6-batch-mapped probe failed at step %d", code)
 		}
 		if decoyHit.Load() {
@@ -369,12 +368,12 @@ func TestSendmmsgRouting(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer dns4.Close()
-			dnsPort4 := strconv.Itoa(dns4.LocalAddr().(*net.UDPAddr).Port)
+			dnsPort4 := dns4.LocalAddr().(*net.UDPAddr).Port
 
 			host := "127.0.0.1"
 			dns := dns4
-			dnsArgPort := dnsPort4
-			options := []string{"--udp-port", strconv.Itoa(port), "--dns-port", dnsPort4}
+			dnsArgPort := strconv.Itoa(dnsPort4)
+			tc := tracerConfig{udpPort: port, dnsPort: dnsPort4}
 			if mode == "ipv6" {
 				host = "::1"
 				dns6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
@@ -386,12 +385,13 @@ func TestSendmmsgRouting(t *testing.T) {
 				}
 				defer dns6.Close()
 				dns = dns6
-				dnsArgPort = strconv.Itoa(dns6.LocalAddr().(*net.UDPAddr).Port)
-				options = append(options, "--dns6-port", dnsArgPort)
+				dnsPort6 := dns6.LocalAddr().(*net.UDPAddr).Port
+				dnsArgPort = strconv.Itoa(dnsPort6)
+				tc.dnsPort6 = dnsPort6
 			}
 
 			registry := local.NewDatagramRouteRegistry()
-			code := traceProbe(t, registry, append(options, "--", probe, mode, dnsArgPort)...)
+			code := traceProbe(t, registry, tc, probe, mode, dnsArgPort)
 			if code == 77 {
 				t.Skip("IPv6 is unavailable")
 			}
@@ -453,10 +453,11 @@ func TestSendmmsgRouting(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer proxyListener.Close()
-			port := strconv.Itoa(proxyListener.LocalAddr().(*net.UDPAddr).Port)
+			port := proxyListener.LocalAddr().(*net.UDPAddr).Port
+			portStr := strconv.Itoa(port)
 			registry := local.NewDatagramRouteRegistry()
 
-			if code := traceUDPProbe(t, registry, port, probe, mode, port); code != 0 {
+			if code := traceUDPProbe(t, registry, port, probe, mode, portStr); code != 0 {
 				t.Fatalf("tracee exit status = %d", code)
 			}
 			if err := proxyListener.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -512,7 +513,7 @@ func TestSendmmsgRouting(t *testing.T) {
 			}()
 			proxyPort := strconv.Itoa(port)
 			upstreamPort := strconv.Itoa(upstream.LocalAddr().(*net.UDPAddr).Port)
-			if code := traceUDPProbe(t, registry, proxyPort, probe, tc.mode, proxyPort, upstreamPort, controlName); code != 0 {
+			if code := traceUDPProbe(t, registry, port, probe, tc.mode, proxyPort, upstreamPort, controlName); code != 0 {
 				t.Errorf("tracee exit status = %d", code)
 			}
 			if err := <-swept; err != nil {
@@ -534,8 +535,8 @@ func TestSendmmsgRouting(t *testing.T) {
 				_, _ = dns.WriteToUDP([]byte{'R'}, from)
 			}
 		}()
-		port := strconv.Itoa(dns.LocalAddr().(*net.UDPAddr).Port)
-		if code := traceProbe(t, nil, "--dns-port", port, "--", probe, "concurrent-dns", port); code != 0 {
+		port := dns.LocalAddr().(*net.UDPAddr).Port
+		if code := traceProbe(t, nil, tracerConfig{dnsPort: port}, probe, "concurrent-dns", strconv.Itoa(port)); code != 0 {
 			t.Fatalf("tracee exit status = %d (concurrent DNS source validation failed)", code)
 		}
 	})

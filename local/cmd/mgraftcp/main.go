@@ -1,15 +1,14 @@
 package main
 
-// #cgo LDFLAGS: -L../../.. -lgraftcp
+// #cgo CPPFLAGS: -I${SRCDIR}/../../..
+// #cgo LDFLAGS: -L${SRCDIR}/../../.. -lgraftcp
 //
 // #include <stdlib.h>
+// #include "graftcp.h"
 //
 // static char **alloc_string_slice(int len) {
 //              return calloc(len, sizeof(char*));
 // }
-//
-// int client_prepare(int argc, char **argv);
-// int client_trace(void);
 import "C"
 
 import (
@@ -37,9 +36,57 @@ func appErrorf(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, progName()+": "+format, a...)
 }
 
-func clientPrepare(args []string) int {
-	argc := C.int(len(args))
+func validatePort(name string, port int) (C.uint16_t, bool) {
+	if port < 0 || port > 65535 {
+		appErrorf("%s invalid port %d\n", name, port)
+		return 0, false
+	}
+	return C.uint16_t(port), true
+}
 
+func clientPrepare(tc tracerConfig, args []string) int {
+	if len(args) == 0 {
+		appErrorf("missing target command\n")
+		return 1
+	}
+	localPort, ok := validatePort("local-port", tc.localPort)
+	if !ok {
+		return 1
+	}
+	dnsPort, ok := validatePort("dns-port", tc.dnsPort)
+	if !ok {
+		return 1
+	}
+	dnsPort6, ok := validatePort("dns6-port", tc.dnsPort6)
+	if !ok {
+		return 1
+	}
+	udpPort, ok := validatePort("udp-port", tc.udpPort)
+	if !ok {
+		return 1
+	}
+
+	cCfg := C.struct_graftcp_config{
+		local_port:   localPort,
+		dns_port:     dnsPort,
+		dns6_port:    dnsPort6,
+		udp_port:     udpPort,
+		ignore_local: C.bool(tc.ignoreLocal),
+	}
+	if tc.blackIPFile != "" {
+		cCfg.blackip_file = C.CString(tc.blackIPFile)
+		defer C.free(unsafe.Pointer(cCfg.blackip_file))
+	}
+	if tc.whiteIPFile != "" {
+		cCfg.whiteip_file = C.CString(tc.whiteIPFile)
+		defer C.free(unsafe.Pointer(cCfg.whiteip_file))
+	}
+	if tc.userName != "" {
+		cCfg.username = C.CString(tc.userName)
+		defer C.free(unsafe.Pointer(cCfg.username))
+	}
+
+	argc := C.int(len(args))
 	argv := (**C.char)(C.alloc_string_slice(argc + 1))
 	if argv == nil {
 		appErrorf("failed to allocate argv\n")
@@ -53,8 +100,7 @@ func clientPrepare(args []string) int {
 		defer C.free(unsafe.Pointer(argvSlice[i]))
 	}
 
-	returnValue := C.client_prepare(argc, argv)
-	return int(returnValue)
+	return int(C.client_prepare(&cCfg, argc, argv))
 }
 
 func clientTrace() int {
@@ -168,7 +214,7 @@ func main() {
 	// Linux ties ptrace ownership to the thread that forks the tracee.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	retCode = clientPrepare(cfg.clientArgs(faddr.Port, dnsPort, dnsPort6, udpPort, args))
+	retCode = clientPrepare(cfg.tracerConfig(faddr.Port, dnsPort, dnsPort6, udpPort), args)
 	if retCode != 0 {
 		return
 	}

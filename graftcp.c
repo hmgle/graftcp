@@ -16,7 +16,6 @@
 #include <assert.h>
 #include <netinet/in.h>
 #include <stdio.h>
-#include <getopt.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <stddef.h>
@@ -38,10 +37,6 @@
 
 #include "graftcp.h"
 #include "cidr-trie.h"
-
-#ifndef VERSION
-#define VERSION "v0.10.0"
-#endif
 
 #ifdef SYS_close_range
 /* Values from the Linux UAPI, also usable with older C library headers. */
@@ -71,7 +66,6 @@ extern int mgraftcp_start_exposed_udp_use(uint32_t token);
 extern void mgraftcp_finish_udp_use(uint32_t token, int accepted);
 
 static const uint16_t DEFAULT_LOCAL_PORT = 2233;
-static const bool DEFAULT_IGNORE_LOCAL = true;
 
 static uint16_t LOCAL_PROXY_PORT;
 static uint16_t DNS_PROXY_PORT;
@@ -152,39 +146,6 @@ static void child_die_errno(const char *what)
 	child_write_errno(err);
 	child_write_str("\n");
 	_exit(err == 0 ? 1 : err);
-}
-
-/* xstrdup duplicates s and exits the process if allocation fails. The CLI
- * setup paths are not in a position to recover from OOM and would otherwise
- * each open-code the same perror+exit. */
-static char *xstrdup(const char *s)
-{
-	char *copy = strdup(s);
-
-	if (copy == NULL) {
-		perror("strdup");
-		exit(1);
-	}
-	return copy;
-}
-
-static uint16_t parse_port(const char *value, const char *option)
-{
-	char *end;
-	unsigned long port;
-
-	if (value == NULL || *value == '\0') {
-		fprintf(stderr, "%s requires a port in 1..65535\n", option);
-		exit(1);
-	}
-	errno = 0;
-	port = strtoul(value, &end, 10);
-	if (errno != 0 || *end != '\0' || port == 0 || port > UINT16_MAX) {
-		fprintf(stderr, "%s invalid port '%s'; expected 1..65535\n",
-			option, value);
-		exit(1);
-	}
-	return (uint16_t)port;
 }
 
 static bool port_matches(uint16_t port, uint16_t expected)
@@ -415,7 +376,7 @@ static bool write_loopback_token(pid_t pid, unsigned long addr,
 	return putdata(pid, addr, &proxy_sa, (size_t)dest->len) == 0;
 }
 
-static void load_ip_file(const char *path, cidr_trie_t **trie)
+static int load_ip_file(const char *path, cidr_trie_t **trie)
 {
 	FILE *f;
 	char *line = NULL;
@@ -426,13 +387,14 @@ static void load_ip_file(const char *path, cidr_trie_t **trie)
 	f = fopen(path, "r");
 	if (f == NULL) {
 		perror("fopen");
-		exit(1);
+		return -1;
 	}
 	if (*trie == NULL) {
 		*trie = cidr_trie_new();
 		if (*trie == NULL) {
 			perror("calloc");
-			exit(1);
+			fclose(f);
+			return -1;
 		}
 	}
 	while ((read = getline(&line, &len, f)) != -1) {
@@ -459,6 +421,7 @@ static void load_ip_file(const char *path, cidr_trie_t **trie)
 	}
 	free(line);
 	fclose(f);
+	return 0;
 }
 
 static bool ip4_is_ignore(uint32_t ip)
@@ -1763,6 +1726,8 @@ static uint64_t clone_pre_handle(struct proc_info *pinfp,
 		else
 			flags &= ~CLONE_UNTRACED;
 	}
+#else
+	(void)pinfp;
 #endif
 	return (uint64_t)flags;
 }
@@ -1785,7 +1750,7 @@ static char **build_child_env_with_home(const char *home, char **entry_out)
 
 	if (entry == NULL) {
 		perror("malloc");
-		exit(1);
+		return NULL;
 	}
 	memcpy(entry, "HOME=", 5);
 	memcpy(entry + 5, home, home_len + 1);
@@ -1796,8 +1761,9 @@ static char **build_child_env_with_home(const char *home, char **entry_out)
 	}
 	envp = malloc((count + 2) * sizeof(*envp));
 	if (envp == NULL) {
+		free(entry);
 		perror("malloc");
-		exit(1);
+		return NULL;
 	}
 	for (size_t i = 0; i < count; i++) {
 		if (!replaced && strncmp(environ[i], "HOME=", 5) == 0) {
@@ -1866,7 +1832,7 @@ static void do_child(const char *username, char **argv, char **child_envp,
 		child_die_errno("execvp");
 }
 
-static void start_tracee(const char *username, char **argv, char **child_envp)
+static int start_tracee(const char *username, char **argv, char **child_envp)
 {
 	pid_t child;
 	pid_t tracer_pid = getpid();
@@ -1875,12 +1841,14 @@ static void start_tracee(const char *username, char **argv, char **child_envp)
 
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
 		perror("startup socketpair");
-		exit(1);
+		return -1;
 	}
 	child = fork();
 	if (child < 0) {
 		perror("fork");
-		exit(errno);
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
 	} else if (child == 0) {
 		close(pair[0]);
 		do_child(username, argv, child_envp, pair[1], tracer_pid);
@@ -1891,9 +1859,17 @@ static void start_tracee(const char *username, char **argv, char **child_envp)
 	pi = alloc_proc_info(child);
 	if (pi == NULL) {
 		perror("calloc");
-		exit(errno);
+		close(startup_fd);
+		startup_fd = -1;
+		root_pid = -1;
+		if (kill(child, SIGKILL) == 0 || errno == ESRCH) {
+			while (waitpid(child, NULL, __WALL) < 0 && errno == EINTR)
+				;
+		}
+		return -1;
 	}
 	pi->flags |= FLAG_STARTUP;
+	return 0;
 }
 
 /* A tracee can be in only one creation queue at a time (enforced by queue_state). */
@@ -2503,36 +2479,7 @@ end:
 	return 0;
 }
 
-static void usage(char **argv)
-{
-	fprintf(stderr, "Usage: %s [options] prog [prog-args]\n\n"
-		"Options:\n"
-		"  -p --local-port=<embedded-listener-port>\n"
-		"                    Which embedded listener port should be used? Default: 2233\n"
-		"  -b --blackip-file=<black-ip-file-path>\n"
-		"                    The IP in black-ip-file will connect direct\n"
-		"  -w --whiteip-file=<white-ip-file-path>\n"
-		"                    Only redirect the connect that destination ip in the\n"
-		"                    white-ip-file to SOCKS5\n"
-		"  -n --not-ignore-local\n"
-		"                    Connecting to local is not changed by default, this\n"
-		"                    option will redirect it to SOCKS5\n"
-		"  -u --user=<username>\n"
-		"                    Run command as USERNAME handling setuid and/or setgid\n"
-		"  -D --dns-port=<embedded-dns-port>\n"
-		"                    Redirect UDP/53 queries to the embedded IPv4 DNS listener\n"
-		"     --dns6-port=<embedded-dns6-port>\n"
-		"                    Redirect IPv6 UDP/53 queries to [::1] (requires --dns-port)\n"
-		"  -U --udp-port=<embedded-udp-port>\n"
-		"                    Redirect generic UDP packets to the embedded UDP listener\n"
-		"  -V --version\n"
-		"                    Show version\n"
-		"  -h --help\n"
-		"                    Display this help and exit\n"
-		"\n", argv[0]);
-}
-
-static void prepare_run_groups(const char *username, gid_t gid)
+static int prepare_run_groups(const char *username, gid_t gid)
 {
 	gid_t *groups;
 	int ngroups = 16;
@@ -2543,13 +2490,13 @@ static void prepare_run_groups(const char *username, gid_t gid)
 		groups = calloc((size_t)ngroups, sizeof(*groups));
 		if (groups == NULL) {
 			perror("calloc");
-			exit(1);
+			return -1;
 		}
 		if (getgrouplist(username, gid, groups, &requested) >= 0) {
 			free(run_groups);
 			run_groups = groups;
 			run_group_count = requested;
-			return;
+			return 0;
 		}
 		free(groups);
 		if (requested > ngroups) {
@@ -2559,7 +2506,7 @@ static void prepare_run_groups(const char *username, gid_t gid)
 		if (ngroups > INT_MAX / 2) {
 			fprintf(stderr, "too many groups for user '%s'\n",
 				username);
-			exit(1);
+			return -1;
 		}
 		ngroups *= 2;
 	}
@@ -2567,13 +2514,15 @@ static void prepare_run_groups(const char *username, gid_t gid)
 
 static void reset_tracer_state(void)
 {
+	struct proc_info *p;
 	struct reaped_child *rc;
 
 	if (startup_fd >= 0) {
 		close(startup_fd);
 		startup_fd = -1;
 	}
-	free_all_proc_info();
+	while ((p = first_proc_info()) != NULL)
+		retire_tracee(p);
 	creators.head = creators.tail = NULL;
 	waiting_children.head = waiting_children.tail = NULL;
 	while ((rc = reaped_children) != NULL) {
@@ -2583,6 +2532,13 @@ static void reset_tracer_state(void)
 	creation_seq = 0;
 	exit_code = 0;
 	root_pid = -1;
+	LOCAL_PROXY_PORT = 0;
+	DNS_PROXY_PORT = 0;
+	DNS_PROXY_PORT6 = 0;
+	UDP_PROXY_PORT = 0;
+	IGNORE_LOCAL = true;
+	run_uid = 0;
+	run_gid = 0;
 	free(run_groups);
 	run_groups = NULL;
 	run_group_count = 0;
@@ -2593,160 +2549,101 @@ static void reset_tracer_state(void)
 	memset(pinned_udp_cache, 0, sizeof(pinned_udp_cache));
 }
 
-int client_prepare(int argc, char **argv)
+int client_prepare(const struct graftcp_config *cfg, int argc, char **argv)
 {
-	int opt, index;
-	char *blackip_file_path = NULL;
-	char *whiteip_file_path = NULL;
-	char *username = NULL;
 	char **child_envp = NULL;
 	char *home_entry = NULL;
-	bool ignore_local = DEFAULT_IGNORE_LOCAL;
-	uint16_t local_proxy_port = DEFAULT_LOCAL_PORT;
-	uint16_t dns_proxy_port = 0;
-	uint16_t dns_proxy_port6 = 0;
-	uint16_t udp_proxy_port = 0;
-	enum { OPT_DNS6_PORT = 256 };
-	struct option long_opts[] = {
-		{"help", no_argument, 0, 'h'},
-		{"version", no_argument, 0, 'V'},
-		{"local-port", required_argument, 0, 'p'},
-		{"dns-port", required_argument, 0, 'D'},
-		{"dns6-port", required_argument, 0, OPT_DNS6_PORT},
-		{"udp-port", required_argument, 0, 'U'},
-		{"blackip-file", required_argument, 0, 'b'},
-		{"whiteip-file", required_argument, 0, 'w'},
-		{"user", required_argument, 0, 'u'},
-		{"not-ignore-local", no_argument, 0, 'n'},
-		{0, 0, 0, 0}
-	};
+	char **child_argv = NULL;
+	const char *blackip_file_path;
+	const char *whiteip_file_path;
+	const char *username;
 
 	reset_tracer_state();
-	optind = 1;
-	optarg = NULL;
 
-	while ((opt = getopt_long(argc, argv, "+Vhp:D:U:b:w:u:n", long_opts,
-				  &index)) != -1) {
-		switch (opt) {
-		case 'p':
-			local_proxy_port = parse_port(optarg, "--local-port");
-			break;
-		case 'D':
-			dns_proxy_port = parse_port(optarg, "--dns-port");
-			break;
-		case OPT_DNS6_PORT:
-			dns_proxy_port6 = parse_port(optarg, "--dns6-port");
-			break;
-		case 'U':
-			udp_proxy_port = parse_port(optarg, "--udp-port");
-			break;
-		case 'b':
-			free(blackip_file_path);
-			blackip_file_path = xstrdup(optarg);
-			break;
-		case 'w':
-			free(whiteip_file_path);
-			whiteip_file_path = xstrdup(optarg);
-			break;
-		case 'n':
-			ignore_local = false;
-			break;
-		case 'u':
-			free(username);
-			username = xstrdup(optarg);
-			break;
-		case 'V':
-			fprintf(stderr, "graftcp %s\n", VERSION);
-			exit(0);
-		case 'h':
-			usage(argv);
-			exit(0);
-		default:
-			usage(argv);
-			exit(1);
-		}
+	if (cfg == NULL) {
+		fprintf(stderr, "graftcp: missing tracer configuration\n");
+		return 1;
 	}
-	if (dns_proxy_port6 != 0 && dns_proxy_port == 0) {
+	if (cfg->dns6_port != 0 && cfg->dns_port == 0) {
 		fprintf(stderr, "--dns6-port requires --dns-port\n");
-		exit(1);
+		return 1;
 	}
-	if (optind >= argc) {
-		usage(argv);
-		exit(1);
+	if (argc <= 0 || argv == NULL || argv[0] == NULL || argv[0][0] == '\0') {
+		fprintf(stderr, "graftcp: missing target command\n");
+		return 1;
 	}
 
-	IGNORE_LOCAL = ignore_local;
-	if (blackip_file_path)
-		load_ip_file(blackip_file_path, &BLACKLIST_IP);
-	if (whiteip_file_path)
-		load_ip_file(whiteip_file_path, &WHITELIST_IP);
-	LOCAL_PROXY_PORT = local_proxy_port;
-	DNS_PROXY_PORT = dns_proxy_port;
-	DNS_PROXY_PORT6 = dns_proxy_port6;
-	UDP_PROXY_PORT = udp_proxy_port;
+	blackip_file_path = (cfg->blackip_file && cfg->blackip_file[0] != '\0') ?
+			    cfg->blackip_file : NULL;
+	whiteip_file_path = (cfg->whiteip_file && cfg->whiteip_file[0] != '\0') ?
+			    cfg->whiteip_file : NULL;
+	username = (cfg->username && cfg->username[0] != '\0') ?
+		   cfg->username : NULL;
+
+	IGNORE_LOCAL = cfg->ignore_local;
+	if (blackip_file_path && load_ip_file(blackip_file_path, &BLACKLIST_IP) < 0)
+		goto fail;
+	if (whiteip_file_path && load_ip_file(whiteip_file_path, &WHITELIST_IP) < 0)
+		goto fail;
+	LOCAL_PROXY_PORT = cfg->local_port != 0 ? cfg->local_port : DEFAULT_LOCAL_PORT;
+	DNS_PROXY_PORT = cfg->dns_port;
+	DNS_PROXY_PORT6 = cfg->dns6_port;
+	UDP_PROXY_PORT = cfg->udp_port;
 
 	if (username) {
 		struct passwd *pent;
 
 		if (geteuid() != 0) {
 			fprintf(stderr, "You must be root to use the -u option\n");
-			exit(1);
+			goto fail;
 		}
 		pent = getpwnam(username);
 		if (pent == NULL) {
 			fprintf(stderr, "Cannot find user '%s'\n", username);
-			exit(1);
+			goto fail;
 		}
 		run_gid = pent->pw_gid;
 		run_uid = pent->pw_uid;
-		prepare_run_groups(username, run_gid);
+		if (prepare_run_groups(username, run_gid) < 0)
+			goto fail;
 		child_envp = build_child_env_with_home(pent->pw_dir, &home_entry);
+		if (child_envp == NULL)
+			goto fail;
 	}
 
-	/* Ensure target argv is NULL-terminated without a stack VLA in do_child. */
-	char **child_argv = argv + optind;
-	char **owned_argv = NULL;
-	if (argv[argc] != NULL) {
-		int child_argc = argc - optind;
-		owned_argv = malloc(((size_t)child_argc + 1) * sizeof(*owned_argv));
-		if (owned_argv == NULL) {
-			perror("malloc");
-			exit(1);
-		}
-		memcpy(owned_argv, child_argv, (size_t)child_argc * sizeof(*owned_argv));
-		owned_argv[child_argc] = NULL;
-		child_argv = owned_argv;
+	/* Ensure target argv is NULL-terminated without reading past argv[argc - 1]. */
+	child_argv = malloc(((size_t)argc + 1) * sizeof(*child_argv));
+	if (child_argv == NULL) {
+		perror("malloc");
+		goto fail;
 	}
+	memcpy(child_argv, argv, (size_t)argc * sizeof(*child_argv));
+	child_argv[argc] = NULL;
 
-	start_tracee(username, child_argv, child_envp);
-	free(owned_argv);
+	if (start_tracee(username, child_argv, child_envp) < 0)
+		goto fail;
+
+	free(child_argv);
 	free(child_envp);
 	free(home_entry);
 	free(run_groups);
 	run_groups = NULL;
 	run_group_count = 0;
-	free(blackip_file_path);
-	free(whiteip_file_path);
-	free(username);
 	return 0;
+
+fail:
+	free(child_argv);
+	free(child_envp);
+	free(home_entry);
+	reset_tracer_state();
+	return 1;
 }
 
 int client_trace(void)
 {
 	int ret = do_trace();
-	if (startup_fd >= 0) {
-		close(startup_fd);
-		startup_fd = -1;
-	}
-	return ret < 0 ? -1 : exit_code;
-}
+	int code = ret < 0 ? -1 : exit_code;
 
-int client_main(int argc, char **argv)
-{
-	int ret;
-
-	ret = client_prepare(argc, argv);
-	if (ret != 0)
-		return ret;
-	return client_trace();
+	reset_tracer_state();
+	return code;
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/pborman/getopt/v2"
@@ -301,29 +300,33 @@ func (c *appConfig) findDefaultConfigPath() string {
 	return ""
 }
 
-func (c appConfig) clientArgs(port int, dnsPort int, dnsPort6 int, udpPort int, args []string) []string {
-	fixArgs := []string{os.Args[0], "-p", strconv.Itoa(port)}
+type tracerConfig struct {
+	localPort   int
+	dnsPort     int
+	dnsPort6    int
+	udpPort     int
+	ignoreLocal bool
+	blackIPFile string
+	whiteIPFile string
+	userName    string
+}
+
+func (c appConfig) tracerConfig(port int, dnsPort int, dnsPort6 int, udpPort int) tracerConfig {
+	tc := tracerConfig{
+		localPort:   port,
+		ignoreLocal: !c.notIgnoreLocal,
+		blackIPFile: c.blackIPFile,
+		whiteIPFile: c.whiteIPFile,
+		userName:    c.userName,
+	}
 	if c.dnsProxy {
-		fixArgs = append(fixArgs, "--dns-port", strconv.Itoa(dnsPort))
+		tc.dnsPort = dnsPort
 		if dnsPort6 > 0 {
-			fixArgs = append(fixArgs, "--dns6-port", strconv.Itoa(dnsPort6))
+			tc.dnsPort6 = dnsPort6
 		}
 	}
 	if c.udpProxy {
-		fixArgs = append(fixArgs, "--udp-port", strconv.Itoa(udpPort))
+		tc.udpPort = udpPort
 	}
-	if c.blackIPFile != "" {
-		fixArgs = append(fixArgs, "-b", c.blackIPFile)
-	}
-	if c.whiteIPFile != "" {
-		fixArgs = append(fixArgs, "-w", c.whiteIPFile)
-	}
-	if c.userName != "" {
-		fixArgs = append(fixArgs, "-u", c.userName)
-	}
-	if c.notIgnoreLocal {
-		fixArgs = append(fixArgs, "-n")
-	}
-	fixArgs = append(fixArgs, "--")
-	return append(fixArgs, args...)
+	return tc
 }

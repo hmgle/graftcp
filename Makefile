@@ -61,7 +61,6 @@ BINDIR ?= $(PREFIX)/bin
 
 INSTALL ?= install -D
 
-CPPFLAGS += -DVERSION=\"$(VERSION)\"
 CFLAGS += -Wall -MMD -MP
 ifeq ($(DEBUG),1)
 	CFLAGS += -O0 -g

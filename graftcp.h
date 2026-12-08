@@ -56,62 +56,6 @@
 #endif
 #endif
 
-#if defined(__arm__) || defined(__arm64__) || defined(__aarch64__)
-
-#ifndef SYS_socket
-#define SYS_socket __NR_socket
-#endif
-
-#ifndef SYS_connect
-#define SYS_connect __NR_connect
-#endif
-
-#ifndef SYS_sendto
-#define SYS_sendto __NR_sendto
-#endif
-
-#ifndef SYS_sendmsg
-#define SYS_sendmsg __NR_sendmsg
-#endif
-
-#ifndef SYS_sendmmsg
-#define SYS_sendmmsg __NR_sendmmsg
-#endif
-
-#ifndef SYS_close
-#define SYS_close __NR_close
-#endif
-
-#ifndef SYS_clone
-#define SYS_clone __NR_clone
-#endif
-
-#ifndef SYS_dup
-#define SYS_dup __NR_dup
-#endif
-
-#ifndef SYS_dup2
-#ifdef __NR_dup2
-#define SYS_dup2 __NR_dup2
-#endif
-#endif
-
-#ifndef SYS_dup3
-#define SYS_dup3 __NR_dup3
-#endif
-
-#ifndef SYS_fcntl
-#define SYS_fcntl __NR_fcntl
-#endif
-
-#ifndef SYS_fcntl64
-#ifdef __NR_fcntl64
-#define SYS_fcntl64 __NR_fcntl64
-#endif
-#endif
-
-#endif
-
 #define FLAG_STARTUP   (1U << 0)
 #define FLAG_INSYSCALL (1U << 1)
 
@@ -209,8 +153,23 @@ struct syscall_entry_info {
 	unsigned long args[6];
 };
 
+struct graftcp_config {
+	uint16_t local_port;
+	uint16_t dns_port;
+	uint16_t dns6_port;
+	uint16_t udp_port;
+	bool ignore_local;
+	const char *blackip_file;
+	const char *whiteip_file;
+	const char *username;
+};
+
+int client_prepare(const struct graftcp_config *cfg, int argc, char **argv);
+int client_trace(void);
+
 struct proc_info *find_proc_info(pid_t pid);
 struct proc_info *alloc_proc_info(pid_t pid);
+struct proc_info *first_proc_info(void);
 void free_proc_info(struct proc_info *p);
 void free_all_proc_info(void);
 

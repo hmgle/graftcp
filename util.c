@@ -458,6 +458,11 @@ struct proc_info *find_proc_info(pid_t pid)
 	return p;
 }
 
+struct proc_info *first_proc_info(void)
+{
+	return PROC_INFO_TAB;
+}
+
 struct proc_info *alloc_proc_info(pid_t pid)
 {
 	struct proc_info *newp = calloc(1, sizeof(*newp));

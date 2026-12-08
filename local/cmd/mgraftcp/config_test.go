@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 )
 
@@ -99,31 +98,42 @@ func TestDNSConfigFlagOverrides(t *testing.T) {
 	}
 }
 
-func TestClientArgsIncludesProxyPortsWhenEnabled(t *testing.T) {
-	oldArgs := os.Args
-	os.Args = []string{"graftcp"}
-	defer func() { os.Args = oldArgs }()
-
+func TestTracerConfigIncludesProxyPortsWhenEnabled(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.dnsProxy = true
 	cfg.udpProxy = true
+	cfg.blackIPFile = "/tmp/black.txt"
+	cfg.whiteIPFile = "/tmp/white.txt"
+	cfg.userName = "nobody"
 
-	got := cfg.clientArgs(2233, 5353, 5355, 5354, []string{"curl", "example.com"})
-	want := []string{"graftcp", "-p", "2233", "--dns-port", "5353", "--dns6-port", "5355", "--udp-port", "5354", "--", "curl", "example.com"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("clientArgs() = %v, want %v", got, want)
+	got := cfg.tracerConfig(2233, 5353, 5355, 5354)
+	want := tracerConfig{
+		localPort:   2233,
+		dnsPort:     5353,
+		dnsPort6:    5355,
+		udpPort:     5354,
+		ignoreLocal: true,
+		blackIPFile: "/tmp/black.txt",
+		whiteIPFile: "/tmp/white.txt",
+		userName:    "nobody",
+	}
+	if got != want {
+		t.Fatalf("tracerConfig() = %+v, want %+v", got, want)
 	}
 
-	gotNoV6 := cfg.clientArgs(2233, 5353, 0, 5354, []string{"curl", "example.com"})
-	wantNoV6 := []string{"graftcp", "-p", "2233", "--dns-port", "5353", "--udp-port", "5354", "--", "curl", "example.com"}
-	if !reflect.DeepEqual(gotNoV6, wantNoV6) {
-		t.Fatalf("clientArgs() without IPv6 DNS = %v, want %v", gotNoV6, wantNoV6)
+	gotNoV6 := cfg.tracerConfig(2233, 5353, 0, 5354)
+	wantNoV6 := want
+	wantNoV6.dnsPort6 = 0
+	if gotNoV6 != wantNoV6 {
+		t.Fatalf("tracerConfig() without IPv6 DNS = %+v, want %+v", gotNoV6, wantNoV6)
 	}
 
-	gotDash := cfg.clientArgs(2233, 5353, 0, 5354, []string{"-n", "arg"})
-	wantDash := []string{"graftcp", "-p", "2233", "--dns-port", "5353", "--udp-port", "5354", "--", "-n", "arg"}
-	if !reflect.DeepEqual(gotDash, wantDash) {
-		t.Fatalf("clientArgs() with leading dash = %v, want %v", gotDash, wantDash)
+	cfg.notIgnoreLocal = true
+	cfg.dnsProxy = false
+	cfg.udpProxy = false
+	gotDisabled := cfg.tracerConfig(2233, 5353, 5355, 5354)
+	if gotDisabled.ignoreLocal || gotDisabled.dnsPort != 0 || gotDisabled.dnsPort6 != 0 || gotDisabled.udpPort != 0 {
+		t.Fatalf("tracerConfig() with disabled DNS/UDP = %+v", gotDisabled)
 	}
 }
 
