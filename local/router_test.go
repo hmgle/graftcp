@@ -230,7 +230,7 @@ func TestDatagramRouteRegistryLookupRefreshesIdleTime(t *testing.T) {
 	const idle = 2 * time.Minute
 	now := time.Now()
 	route := registry.transient[token]
-	route.lastSeenNano.Store(now.Add(-idle - time.Second).UnixNano())
+	route.lastSeenNano.Store(monotonicNano(now.Add(-idle - time.Second)))
 	if _, ok := registry.Lookup(tokenToIP(token)); !ok {
 		t.Fatal("Lookup() missed the route before the sweep")
 	}
@@ -390,7 +390,7 @@ func TestDatagramRouteRegistryRejectedUseRefreshesExistingRoute(t *testing.T) {
 		t.Fatalf("initial ReserveAddrPortFast() = (%v, %v, %v, %v)", tok, already, pinned, err)
 	}
 	reg.FinishRewrite(tok, true)
-	reg.transient[tok].lastSeenNano.Store(time.Now().Add(-idle - time.Second).UnixNano())
+	reg.transient[tok].lastSeenNano.Store(monotonicNano(time.Now().Add(-idle - time.Second)))
 
 	// Re-exposing an about-to-expire route in a retaining syscall that fails
 	// must refresh lastSeenNano so SweepIdle cannot reclaim it before LookupToken.
@@ -479,7 +479,7 @@ func TestDatagramRouteRegistryStartExposedUse(t *testing.T) {
 			t.Fatal(err)
 		}
 		reg.FinishRewrite(tokReject, true)
-		reg.transient[tokReject].lastSeenNano.Store(time.Now().Add(-idle - time.Second).UnixNano())
+		reg.transient[tokReject].lastSeenNano.Store(monotonicNano(time.Now().Add(-idle - time.Second)))
 		if !reg.StartExposedUse(tokReject) {
 			t.Fatal("StartExposedUse() rejected a committed stale token")
 		}
@@ -493,4 +493,33 @@ func TestDatagramRouteRegistryStartExposedUse(t *testing.T) {
 			t.Fatal("rejected exposed use pinned transient token")
 		}
 	})
+}
+
+func TestRouteRegistriesUnmapIPv4MappedIPv6(t *testing.T) {
+	mapped := netip.MustParseAddrPort("[::ffff:203.0.113.5]:443")
+	v4 := netip.MustParseAddrPort("203.0.113.5:443")
+
+	tcpReg := NewRouteRegistry()
+	tcpTok, err := tcpReg.RegisterAddrPort(mapped)
+	if err != nil {
+		t.Fatalf("RegisterAddrPort(mapped) error = %v", err)
+	}
+	gotTCP, ok := tcpReg.ConsumeAddrPort(tokenToIP(tcpTok))
+	if !ok || gotTCP != v4 || gotTCP.String() != "203.0.113.5:443" {
+		t.Fatalf("ConsumeAddrPort() = (%v, %v), want %v", gotTCP, ok, v4)
+	}
+
+	udpReg := NewDatagramRouteRegistry()
+	tok1, _, _, err := udpReg.ReserveAddrPortFast(mapped, false)
+	if err != nil {
+		t.Fatalf("ReserveAddrPortFast(mapped) error = %v", err)
+	}
+	udpReg.FinishRewrite(tok1, true)
+	tok2, already, _, err := udpReg.ReserveAddrPortFast(v4, false)
+	if err != nil || tok2 != tok1 || !already {
+		t.Fatalf("ReserveAddrPortFast(v4) = (%v, %v, %v), want shared active token %v", tok2, already, err, tok1)
+	}
+	if got, ok := udpReg.LookupToken(tok1); !ok || got != v4 {
+		t.Fatalf("LookupToken() = (%v, %v), want %v", got, ok, v4)
+	}
 }

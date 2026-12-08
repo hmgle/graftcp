@@ -36,12 +36,14 @@ func TestIoctlCloseOnExecTracking(t *testing.T) {
 				activeRegistry = registry
 				defer func() { activeRegistry = nil }()
 
-				command := []string{"graftcp", "--not-ignore-local", "--local-port", proxyPort}
-				if filter == "udp" {
-					command = append(command, "--udp-port", proxyPort)
+				tc := tracerConfig{
+					localPort:   proxy.Addr().(*net.TCPAddr).Port,
+					ignoreLocal: false,
 				}
-				command = append(command, "--", probe, mode, upstreamPort, proxyPort)
-				if code := clientPrepare(command); code != 0 {
+				if filter == "udp" {
+					tc.udpPort = tc.localPort
+				}
+				if code := clientPrepare(tc, []string{probe, mode, upstreamPort, proxyPort}); code != 0 {
 					t.Fatalf("clientPrepare() = %d", code)
 				}
 				if code := clientTrace(); code != 0 {

@@ -24,7 +24,7 @@ func rawAddrPort(family C.int, addr unsafe.Pointer, port C.uint16_t) (netip.Addr
 	case syscall.AF_INET:
 		return netip.AddrPortFrom(netip.AddrFrom4(*(*[4]byte)(addr)), uint16(port)), true
 	case syscall.AF_INET6:
-		return netip.AddrPortFrom(netip.AddrFrom16(*(*[16]byte)(addr)), uint16(port)), true
+		return netip.AddrPortFrom(netip.AddrFrom16(*(*[16]byte)(addr)).Unmap(), uint16(port)), true
 	default:
 		return netip.AddrPort{}, false
 	}

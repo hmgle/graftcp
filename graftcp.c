@@ -13,9 +13,9 @@
  * GNU General Public License for more details.
  */
 #define _GNU_SOURCE
+#include <assert.h>
 #include <netinet/in.h>
 #include <stdio.h>
-#include <getopt.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <stddef.h>
@@ -37,10 +37,6 @@
 
 #include "graftcp.h"
 #include "cidr-trie.h"
-
-#ifndef VERSION
-#define VERSION "v0.9.0"
-#endif
 
 #ifdef SYS_close_range
 /* Values from the Linux UAPI, also usable with older C library headers. */
@@ -70,7 +66,6 @@ extern int mgraftcp_start_exposed_udp_use(uint32_t token);
 extern void mgraftcp_finish_udp_use(uint32_t token, int accepted);
 
 static const uint16_t DEFAULT_LOCAL_PORT = 2233;
-static const bool DEFAULT_IGNORE_LOCAL = true;
 
 static uint16_t LOCAL_PROXY_PORT;
 static uint16_t DNS_PROXY_PORT;
@@ -153,39 +148,6 @@ static void child_die_errno(const char *what)
 	_exit(err == 0 ? 1 : err);
 }
 
-/* xstrdup duplicates s and exits the process if allocation fails. The CLI
- * setup paths are not in a position to recover from OOM and would otherwise
- * each open-code the same perror+exit. */
-static char *xstrdup(const char *s)
-{
-	char *copy = strdup(s);
-
-	if (copy == NULL) {
-		perror("strdup");
-		exit(1);
-	}
-	return copy;
-}
-
-static uint16_t parse_port(const char *value, const char *option)
-{
-	char *end;
-	unsigned long port;
-
-	if (value == NULL || *value == '\0') {
-		fprintf(stderr, "%s requires a port in 1..65535\n", option);
-		exit(1);
-	}
-	errno = 0;
-	port = strtoul(value, &end, 10);
-	if (errno != 0 || *end != '\0' || port == 0 || port > UINT16_MAX) {
-		fprintf(stderr, "%s invalid port '%s'; expected 1..65535\n",
-			option, value);
-		exit(1);
-	}
-	return (uint16_t)port;
-}
-
 static bool port_matches(uint16_t port, uint16_t expected)
 {
 	return expected != 0 && ntohs(port) == expected;
@@ -199,7 +161,7 @@ static bool is_loopback4(uint32_t ip)
 static bool is_internal_proxy_endpoint4(const struct sockaddr_in *sa,
 					bool stream)
 {
-	if (!is_loopback4(sa->sin_addr.s_addr))
+	if (!is_loopback4(sa->sin_addr.s_addr) && sa->sin_addr.s_addr != 0)
 		return false;
 	if (stream)
 		return port_matches(sa->sin_port, LOCAL_PROXY_PORT);
@@ -213,14 +175,14 @@ static bool is_internal_proxy_endpoint6(const struct sockaddr_in6 *sa6,
 	const struct in6_addr *addr = &sa6->sin6_addr;
 	uint32_t mapped4;
 
-	if (IN6_IS_ADDR_LOOPBACK(addr)) {
+	if (IN6_IS_ADDR_LOOPBACK(addr) || IN6_IS_ADDR_UNSPECIFIED(addr)) {
 		if (stream)
 			return port_matches(sa6->sin6_port, LOCAL_PROXY_PORT);
 		return port_matches(sa6->sin6_port, DNS_PROXY_PORT6);
 	}
 	if (IN6_IS_ADDR_V4MAPPED(addr)) {
 		memcpy(&mapped4, addr->s6_addr + 12, sizeof(mapped4));
-		if (!is_loopback4(mapped4))
+		if (!is_loopback4(mapped4) && mapped4 != 0)
 			return false;
 		if (stream)
 			return port_matches(sa6->sin6_port, LOCAL_PROXY_PORT);
@@ -322,34 +284,40 @@ static const char *format_dest_ip(const struct dest_endpoint *dest,
 	return buf;
 }
 
-/* read_dest_endpoint reads a sockaddr in a single memory operation. */
-static bool read_dest_endpoint(pid_t pid, unsigned long addr, long addrlen,
-			       struct dest_endpoint *out)
+static bool parse_dest_endpoint_buf(struct dest_endpoint *out, size_t read_len)
 {
-	size_t read_len;
-
-	if (addr == 0 || addrlen < (long)sizeof(out->sa.v4))
-		return false;
-	read_len = addrlen >= (long)sizeof(out->sa.v6) ?
-		   sizeof(out->sa.v6) : sizeof(out->sa.v4);
-	if (getdata(pid, addr, &out->sa, read_len) < 0)
-		return false;
-
 	out->family = out->sa.v4.sin_family;
 	switch (out->family) {
 	case AF_INET:
 		out->len = sizeof(out->sa.v4);
 		out->port = ntohs(out->sa.v4.sin_port);
-		return true;
+		return out->port != 0;
 	case AF_INET6:
 		if (read_len < sizeof(out->sa.v6))
 			return false;
 		out->len = sizeof(out->sa.v6);
 		out->port = ntohs(out->sa.v6.sin6_port);
-		return true;
+		return out->port != 0;
 	default:
 		return false;
 	}
+}
+
+/* read_dest_endpoint reads a sockaddr in a single memory operation. */
+static bool read_dest_endpoint(pid_t pid, unsigned long addr, int addrlen,
+			       struct dest_endpoint *out)
+{
+	size_t read_len;
+
+	if (addr == 0 || addrlen < (int)sizeof(out->sa.v4) ||
+	    addrlen > (int)sizeof(struct sockaddr_storage))
+		return false;
+	read_len = addrlen >= (int)sizeof(out->sa.v6) ?
+		   sizeof(out->sa.v6) : sizeof(out->sa.v4);
+	if (getdata(pid, addr, &out->sa, read_len) < 0)
+		return false;
+
+	return parse_dest_endpoint_buf(out, read_len);
 }
 
 /* dest_is_internal_proxy reports whether dest names one of the embedded
@@ -408,7 +376,7 @@ static bool write_loopback_token(pid_t pid, unsigned long addr,
 	return putdata(pid, addr, &proxy_sa, (size_t)dest->len) == 0;
 }
 
-static void load_ip_file(const char *path, cidr_trie_t **trie)
+static int load_ip_file(const char *path, cidr_trie_t **trie)
 {
 	FILE *f;
 	char *line = NULL;
@@ -419,29 +387,41 @@ static void load_ip_file(const char *path, cidr_trie_t **trie)
 	f = fopen(path, "r");
 	if (f == NULL) {
 		perror("fopen");
-		exit(1);
+		return -1;
 	}
 	if (*trie == NULL) {
 		*trie = cidr_trie_new();
 		if (*trie == NULL) {
 			perror("calloc");
-			exit(1);
+			fclose(f);
+			return -1;
 		}
 	}
 	while ((read = getline(&line, &len, f)) != -1) {
-		line_no++;
-		while (read > 0 && isspace((unsigned char)line[read - 1]))
-			line[--read] = '\0';
+		char *entry = line;
+		char *comment;
+		size_t entry_len;
 
-		/* skip empty lines; let the parser validate the rest */
-		if (read == 0)
+		line_no++;
+		comment = strchr(entry, '#');
+		if (comment != NULL)
+			*comment = '\0';
+		while (*entry != '\0' && isspace((unsigned char)*entry))
+			entry++;
+		entry_len = strlen(entry);
+		while (entry_len > 0 && isspace((unsigned char)entry[entry_len - 1]))
+			entry[--entry_len] = '\0';
+
+		/* skip empty/comment lines; let the parser validate the rest */
+		if (entry_len == 0)
 			continue;
-		if (cidr_trie_insert_str(*trie, line, 1) < 0)
+		if (cidr_trie_insert_str(*trie, entry, 1) < 0)
 			fprintf(stderr, "%s:%u: invalid CIDR entry: %s\n",
-				path, line_no, line);
+				path, line_no, entry);
 	}
 	free(line);
 	fclose(f);
+	return 0;
 }
 
 static bool ip4_is_ignore(uint32_t ip)
@@ -464,11 +444,25 @@ static bool ip6_is_ignore(const uint8_t *ip)
 
 	memcpy(&addr, ip, sizeof(addr));
 	if (IN6_IS_ADDR_V4MAPPED(&addr)) {
-		uint32_t v4;
+		uint32_t v4, host_v4;
+
 		memcpy(&v4, ip + 12, sizeof(v4));
-		return ip4_is_ignore(v4);
+		host_v4 = ntohl(v4);
+		if (IGNORE_LOCAL &&
+		    ((host_v4 & 0xff000000U) == 0x7f000000U || host_v4 == 0))
+			return true;
+		if (BLACKLIST_IP &&
+		    (cidr4_trie_lookup(BLACKLIST_IP, host_v4) ||
+		     cidr6_trie_lookup(BLACKLIST_IP, ip)))
+			return true;
+		if (WHITELIST_IP &&
+		    !(cidr4_trie_lookup(WHITELIST_IP, host_v4) ||
+		      cidr6_trie_lookup(WHITELIST_IP, ip)))
+			return true;
+		return false;
 	}
-	if (IGNORE_LOCAL && IN6_IS_ADDR_LOOPBACK(&addr))
+	if (IGNORE_LOCAL &&
+	    (IN6_IS_ADDR_LOOPBACK(&addr) || IN6_IS_ADDR_UNSPECIFIED(&addr)))
 		return true;
 	if (BLACKLIST_IP && cidr6_trie_lookup(BLACKLIST_IP, ip))
 		return true;
@@ -913,14 +907,32 @@ static unsigned int pinned_udp_slot(sa_family_t family, const void *ip,
 	return h & (PINNED_UDP_CACHE_SIZE - 1U);
 }
 
+static void canonical_dest_key(const struct dest_endpoint *dest,
+			       sa_family_t *family_out, const void **ip_out,
+			       size_t *iplen_out)
+{
+	if (dest->family == AF_INET6 &&
+	    IN6_IS_ADDR_V4MAPPED(&dest->sa.v6.sin6_addr)) {
+		*family_out = AF_INET;
+		*ip_out = dest->sa.v6.sin6_addr.s6_addr + 12;
+		*iplen_out = 4;
+		return;
+	}
+	*family_out = dest->family;
+	*ip_out = dest_raw_ip(dest);
+	*iplen_out = dest->family == AF_INET ? 4 : 16;
+}
+
 static uint32_t lookup_pinned_udp_cache(const struct dest_endpoint *dest)
 {
-	const void *ip = dest_raw_ip(dest);
-	size_t iplen = dest->family == AF_INET ? 4 : 16;
-	struct pinned_udp_entry *e =
-		&pinned_udp_cache[pinned_udp_slot(dest->family, ip, dest->port)];
+	sa_family_t family;
+	const void *ip;
+	size_t iplen;
+	struct pinned_udp_entry *e;
 
-	if (e->token != 0 && e->family == dest->family &&
+	canonical_dest_key(dest, &family, &ip, &iplen);
+	e = &pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
+	if (e->token != 0 && e->family == family &&
 	    e->port == dest->port && memcmp(e->ip, ip, iplen) == 0)
 		return e->token;
 	return 0;
@@ -929,12 +941,14 @@ static uint32_t lookup_pinned_udp_cache(const struct dest_endpoint *dest)
 static void store_pinned_udp_cache(const struct dest_endpoint *dest,
 				   uint32_t token)
 {
-	const void *ip = dest_raw_ip(dest);
-	size_t iplen = dest->family == AF_INET ? 4 : 16;
-	struct pinned_udp_entry *e =
-		&pinned_udp_cache[pinned_udp_slot(dest->family, ip, dest->port)];
+	sa_family_t family;
+	const void *ip;
+	size_t iplen;
+	struct pinned_udp_entry *e;
 
-	e->family = dest->family;
+	canonical_dest_key(dest, &family, &ip, &iplen);
+	e = &pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
+	e->family = family;
 	e->port = dest->port;
 	memset(e->ip, 0, sizeof(e->ip));
 	memcpy(e->ip, ip, iplen);
@@ -944,10 +958,15 @@ static void store_pinned_udp_cache(const struct dest_endpoint *dest,
 static bool dest_endpoint_equal(const struct dest_endpoint *a,
 				const struct dest_endpoint *b)
 {
-	if (a->family != b->family || a->port != b->port)
+	sa_family_t fa, fb;
+	const void *ipa, *ipb;
+	size_t lena, lenb;
+
+	if (a->port != b->port)
 		return false;
-	return memcmp(dest_raw_ip(a), dest_raw_ip(b),
-		      a->family == AF_INET ? 4 : 16) == 0;
+	canonical_dest_key(a, &fa, &ipa, &lena);
+	canonical_dest_key(b, &fb, &ipb, &lenb);
+	return fa == fb && lena == lenb && memcmp(ipa, ipb, lena) == 0;
 }
 
 /* Rewrites a UDP destination sockaddr. Returns true and populates saved_out
@@ -956,7 +975,7 @@ static bool dest_endpoint_equal(const struct dest_endpoint *a,
  * concurrent or retrying resolvers keep matching the proxy peer address.
  */
 static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
-				 long addrlen, bool may_retain_dest,
+				 int addrlen, bool may_retain_dest,
 				 struct saved_sockaddr *saved_out)
 {
 	struct dest_endpoint dest;
@@ -1044,7 +1063,7 @@ static void tcp_connect_pre_handle(struct proc_info *pinfp,
 				   const struct syscall_entry_info *info)
 {
 	unsigned long addr = info->args[1];
-	long addrlen = (long)info->args[2];
+	int addrlen = (int)info->args[2];
 	struct dest_endpoint dest;
 	uint32_t loopback_token;
 
@@ -1092,7 +1111,7 @@ static void connect_pre_handle(struct proc_info *pinfp,
 	if (sock_type != SOCK_DGRAM)
 		return;
 
-	if (rewrite_udp_sockaddr(pinfp, info->args[1], (long)info->args[2],
+	if (rewrite_udp_sockaddr(pinfp, info->args[1], (int)info->args[2],
 				 true, &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
@@ -1113,7 +1132,7 @@ static void sendto_pre_handle(struct proc_info *pinfp,
 
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
-	if (rewrite_udp_sockaddr(pinfp, info->args[4], (long)info->args[5],
+	if (rewrite_udp_sockaddr(pinfp, info->args[4], (int)info->args[5],
 				 udp_send_may_retain_dest(sock, info->args[3]),
 				 &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
@@ -1139,7 +1158,7 @@ static void sendmsg_pre_handle(struct proc_info *pinfp,
 	if (msg.msg_name == NULL)
 		return;
 	if (rewrite_udp_sockaddr(pinfp, (unsigned long)msg.msg_name,
-				 (long)msg.msg_namelen,
+				 (int)msg.msg_namelen,
 				 udp_send_may_retain_dest(sock, info->args[2]),
 				 &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
@@ -1238,25 +1257,6 @@ static void append_batch_restore(struct proc_info *pinfp,
 	pinfp->batch_restore[pinfp->batch_restore_count++] = *saved;
 }
 
-static bool parse_dest_endpoint_buf(struct dest_endpoint *out, size_t read_len)
-{
-	out->family = out->sa.v4.sin_family;
-	switch (out->family) {
-	case AF_INET:
-		out->len = sizeof(out->sa.v4);
-		out->port = ntohs(out->sa.v4.sin_port);
-		return true;
-	case AF_INET6:
-		if (read_len < sizeof(out->sa.v6))
-			return false;
-		out->len = sizeof(out->sa.v6);
-		out->port = ntohs(out->sa.v6.sin6_port);
-		return true;
-	default:
-		return false;
-	}
-}
-
 /* Batch-rewrite a non-overlapping chunk of sendmmsg destinations in 2 syscalls
  * (1 process_vm_readv + 1 process_vm_writev). Returns false to fall back to
  * sequential handling if buffers overlap or any batch VM operation fails. */
@@ -1280,13 +1280,14 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 
 	for (unsigned int k = 0; k < n; k++) {
 		unsigned long a = (unsigned long)msgs[k].msg_hdr.msg_name;
-		long alen = (long)msgs[k].msg_hdr.msg_namelen;
+		int alen = (int)msgs[k].msg_hdr.msg_namelen;
 		size_t rlen;
 		bool dup = false;
 
-		if (a == 0 || alen < (long)sizeof(struct sockaddr_in))
+		if (a == 0 || alen < (int)sizeof(struct sockaddr_in) ||
+		    alen > (int)sizeof(struct sockaddr_storage))
 			continue;
-		rlen = alen >= (long)sizeof(struct sockaddr_in6) ?
+		rlen = alen >= (int)sizeof(struct sockaddr_in6) ?
 		       sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
 		if (a > ULONG_MAX - rlen)
 			return false;
@@ -1451,16 +1452,23 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 
 	/* Fallback per-entry putdata handles .rodata (FOLL_FORCE) or partial
 	 * write errors cleanly without re-reading already-rewritten buffers. */
+	bool tracee_gone = false;
 	for (unsigned int w = 0; w < nwrite; w++) {
-		bool ok = putdata(pinfp->pid,
+		bool ok = !tracee_gone &&
+			  putdata(pinfp->pid,
 				  (unsigned long)write_remote[w].iov_base,
 				  write_local[w].iov_base,
 				  write_local[w].iov_len) == 0;
 		if (!ok) {
-			if (is_dns[w])
-				fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
-			else
-				fprintf(stderr, "graftcp rewrite UDP failed\n");
+			if (!tracee_gone) {
+				if (errno == ESRCH) {
+					tracee_gone = true;
+				} else if (is_dns[w]) {
+					fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
+				} else {
+					fprintf(stderr, "graftcp rewrite UDP failed\n");
+				}
+			}
 			if (finish_tokens[w] != 0)
 				mgraftcp_finish_udp_rewrite(finish_tokens[w], false);
 			continue;
@@ -1488,7 +1496,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 	struct mmsghdr chunk_msgs[64];
 	bool may_retain;
 
-	finish_udp_batch(pinfp, UINT_MAX, false);
+	assert(pinfp->batch_restore_count == 0);
 	if (count > UIO_MAXIOV)
 		count = UIO_MAXIOV;
 	if (count == 0 || base_addr == 0)
@@ -1538,7 +1546,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 						continue;
 					if (!rewrite_udp_sockaddr(pinfp,
 								  (unsigned long)chunk_msgs[k].msg_hdr.msg_name,
-								  (long)chunk_msgs[k].msg_hdr.msg_namelen,
+								  (int)chunk_msgs[k].msg_hdr.msg_namelen,
 								  may_retain, &saved))
 						continue;
 					saved.index = i;
@@ -1557,7 +1565,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 				    hdr.msg_name != NULL &&
 				    rewrite_udp_sockaddr(pinfp,
 							 (unsigned long)hdr.msg_name,
-							 (long)hdr.msg_namelen,
+							 (int)hdr.msg_namelen,
 							 may_retain, &saved)) {
 					saved.index = i;
 					append_batch_restore(pinfp, &saved, count);
@@ -1579,7 +1587,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 					continue;
 				if (!rewrite_udp_sockaddr(pinfp,
 							  (unsigned long)hdr.msg_name,
-							  (long)hdr.msg_namelen,
+							  (int)hdr.msg_namelen,
 							  may_retain, &saved))
 					continue;
 				saved.index = i;
@@ -1624,13 +1632,15 @@ static void dup_pre_handle(struct proc_info *pinfp,
 {
 	int oldfd = (int)info->args[0];
 
-	if (!is_tracked_socket_fd(pinfp, oldfd))
+	if (!tracked_socket_table_shared(pinfp) &&
+	    !is_tracked_socket_fd(pinfp, oldfd))
 		return;
 	pinfp->exit_op = EXIT_DUP;
 	pinfp->pending.dup.oldfd = oldfd;
 	pinfp->pending.dup.newfd = -1;
 	pinfp->pending.dup.fixed = false;
 	pinfp->pending.dup.cloexec = false;
+	snapshot_pending_dup_socket(pinfp, oldfd);
 }
 
 static void dup2_pre_handle(struct proc_info *pinfp,
@@ -1651,6 +1661,7 @@ static void dup2_pre_handle(struct proc_info *pinfp,
 	pinfp->pending.dup.fixed = true;
 	pinfp->pending.dup.cloexec = pinfp->csn == SYS_dup3 &&
 		(info->args[2] & O_CLOEXEC) != 0;
+	snapshot_pending_dup_socket(pinfp, oldfd);
 }
 
 static void fcntl_pre_handle(struct proc_info *pinfp,
@@ -1659,7 +1670,8 @@ static void fcntl_pre_handle(struct proc_info *pinfp,
 	int oldfd = (int)info->args[0];
 	int cmd = (int)info->args[1];
 
-	if (!is_tracked_socket_fd(pinfp, oldfd))
+	if (!tracked_socket_table_shared(pinfp) &&
+	    !is_tracked_socket_fd(pinfp, oldfd))
 		return;
 	if (cmd == F_SETFD) {
 		pinfp->exit_op = EXIT_CLOEXEC;
@@ -1674,6 +1686,7 @@ static void fcntl_pre_handle(struct proc_info *pinfp,
 	pinfp->pending.dup.newfd = -1;
 	pinfp->pending.dup.fixed = false;
 	pinfp->pending.dup.cloexec = cmd == F_DUPFD_CLOEXEC;
+	snapshot_pending_dup_socket(pinfp, oldfd);
 }
 
 static void dup_exiting_handle(struct proc_info *pinfp, int retfd)
@@ -1681,14 +1694,22 @@ static void dup_exiting_handle(struct proc_info *pinfp, int retfd)
 	int newfd = pinfp->pending.dup.fixed ? pinfp->pending.dup.newfd : retfd;
 
 	if (retfd >= 0 && newfd >= 0) {
+		int rc;
+
 		if (pinfp->pending.dup.fixed)
 			untrack_socket_fd(pinfp, newfd);
-		if (copy_tracked_socket_fd(pinfp, pinfp,
-					   pinfp->pending.dup.oldfd, newfd) < 0)
+		if (pinfp->pending.dup.has_snapshot)
+			rc = apply_pending_dup_snapshot(pinfp, newfd);
+		else
+			rc = copy_tracked_socket_fd(pinfp, pinfp,
+						    pinfp->pending.dup.oldfd,
+						    newfd);
+		if (rc < 0)
 			fprintf(stderr, "graftcp failed to track duplicated socket fd %d\n",
 				newfd);
 		set_socket_cloexec(pinfp, newfd, pinfp->pending.dup.cloexec);
 	}
+	clear_pending_dup_snapshot(pinfp);
 }
 
 static uint64_t clone_pre_handle(struct proc_info *pinfp,
@@ -1705,6 +1726,8 @@ static uint64_t clone_pre_handle(struct proc_info *pinfp,
 		else
 			flags &= ~CLONE_UNTRACED;
 	}
+#else
+	(void)pinfp;
 #endif
 	return (uint64_t)flags;
 }
@@ -1727,7 +1750,7 @@ static char **build_child_env_with_home(const char *home, char **entry_out)
 
 	if (entry == NULL) {
 		perror("malloc");
-		exit(1);
+		return NULL;
 	}
 	memcpy(entry, "HOME=", 5);
 	memcpy(entry + 5, home, home_len + 1);
@@ -1738,8 +1761,9 @@ static char **build_child_env_with_home(const char *home, char **entry_out)
 	}
 	envp = malloc((count + 2) * sizeof(*envp));
 	if (envp == NULL) {
+		free(entry);
 		perror("malloc");
-		exit(1);
+		return NULL;
 	}
 	for (size_t i = 0; i < count; i++) {
 		if (!replaced && strncmp(environ[i], "HOME=", 5) == 0) {
@@ -1789,8 +1813,9 @@ static void do_child(const char *username, char **argv, char **child_envp,
 	/* EXITKILL now owns the tracee lifetime. Avoid inheriting this at exec. */
 	if (prctl(PR_SET_PDEATHSIG, 0L, 0L, 0L, 0L) < 0)
 		child_die_errno("prctl(clear PR_SET_PDEATHSIG)");
-	if (username && run_group_count > 0 &&
-	    setgroups((size_t)run_group_count, run_groups) < 0)
+	if (username &&
+	    setgroups((size_t)run_group_count,
+		      run_group_count > 0 ? run_groups : NULL) < 0)
 		child_die_errno("setgroups");
 #ifdef ENABLE_SECCOMP_BPF
 	install_seccomp();
@@ -1807,7 +1832,7 @@ static void do_child(const char *username, char **argv, char **child_envp,
 		child_die_errno("execvp");
 }
 
-static void start_tracee(const char *username, char **argv, char **child_envp)
+static int start_tracee(const char *username, char **argv, char **child_envp)
 {
 	pid_t child;
 	pid_t tracer_pid = getpid();
@@ -1816,12 +1841,14 @@ static void start_tracee(const char *username, char **argv, char **child_envp)
 
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
 		perror("startup socketpair");
-		exit(1);
+		return -1;
 	}
 	child = fork();
 	if (child < 0) {
 		perror("fork");
-		exit(errno);
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
 	} else if (child == 0) {
 		close(pair[0]);
 		do_child(username, argv, child_envp, pair[1], tracer_pid);
@@ -1832,9 +1859,17 @@ static void start_tracee(const char *username, char **argv, char **child_envp)
 	pi = alloc_proc_info(child);
 	if (pi == NULL) {
 		perror("calloc");
-		exit(errno);
+		close(startup_fd);
+		startup_fd = -1;
+		root_pid = -1;
+		if (kill(child, SIGKILL) == 0 || errno == ESRCH) {
+			while (waitpid(child, NULL, __WALL) < 0 && errno == EINTR)
+				;
+		}
+		return -1;
 	}
 	pi->flags |= FLAG_STARTUP;
+	return 0;
 }
 
 /* A tracee can be in only one creation queue at a time (enforced by queue_state). */
@@ -2066,11 +2101,12 @@ static int trace_syscall_entering(struct proc_info *pinfp)
 			pinfp->exit_op = EXIT_UNSHARE_FILES;
 		break;
 	case SYS_ioctl: {
-		unsigned long req = info.args[1];
+		unsigned int req = (unsigned int)info.args[1];
 		int fd = (int)info.args[0];
 
 		if ((req == FIOCLEX || req == FIONCLEX) &&
-		    is_tracked_socket_fd(pinfp, fd)) {
+		    (tracked_socket_table_shared(pinfp) ||
+		     is_tracked_socket_fd(pinfp, fd))) {
 			pinfp->exit_op = EXIT_CLOEXEC;
 			pinfp->pending.cloexec.fd = fd;
 			pinfp->pending.cloexec.cloexec = (req == FIOCLEX);
@@ -2136,6 +2172,7 @@ static void retire_tracee(struct proc_info *pinfp)
 	/* A surviving socket alias may still use an in-flight destination. */
 	finish_pending_udp_use(pinfp, true);
 	finish_udp_batch(pinfp, UINT_MAX, false);
+	clear_pending_dup_snapshot(pinfp);
 	pinfp->exit_op = EXIT_NONE;
 	finish_child_creation(pinfp, 0);
 	remove_waiting_child(pinfp);
@@ -2168,6 +2205,7 @@ static void handle_exec(struct proc_info *pinfp)
 	close_exec_sockets(pinfp);
 	finish_pending_udp_use(pinfp, true);
 	finish_udp_batch(pinfp, UINT_MAX, false);
+	clear_pending_dup_snapshot(pinfp);
 	pinfp->exit_op = EXIT_NONE;
 #ifdef ENABLE_SECCOMP_BPF
 	pinfp->flags &= ~FLAG_INSYSCALL;
@@ -2241,6 +2279,7 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 	case EXIT_DUP:
 		child_ret = get_retval(pinfp->pid);
 		if (errno) {
+			clear_pending_dup_snapshot(pinfp);
 			if (errno == ESRCH)
 				break;
 			perror("ptrace");
@@ -2429,7 +2468,9 @@ static int do_trace(void)
 		}
 
 		sig = WSTOPSIG(status);
-		if (sig == SIGSTOP || is_group_stop(child))
+		if (sig == SIGSTOP ||
+		    ((sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) &&
+		     is_group_stop(child)))
 			sig = 0;
 end:
 		if (resume_tracee(pinfp, sig) < 0)
@@ -2438,36 +2479,7 @@ end:
 	return 0;
 }
 
-static void usage(char **argv)
-{
-	fprintf(stderr, "Usage: %s [options] prog [prog-args]\n\n"
-		"Options:\n"
-		"  -p --local-port=<embedded-listener-port>\n"
-		"                    Which embedded listener port should be used? Default: 2233\n"
-		"  -b --blackip-file=<black-ip-file-path>\n"
-		"                    The IP in black-ip-file will connect direct\n"
-		"  -w --whiteip-file=<white-ip-file-path>\n"
-		"                    Only redirect the connect that destination ip in the\n"
-		"                    white-ip-file to SOCKS5\n"
-		"  -n --not-ignore-local\n"
-		"                    Connecting to local is not changed by default, this\n"
-		"                    option will redirect it to SOCKS5\n"
-		"  -u --user=<username>\n"
-		"                    Run command as USERNAME handling setuid and/or setgid\n"
-		"  -D --dns-port=<embedded-dns-port>\n"
-		"                    Redirect UDP/53 queries to the embedded IPv4 DNS listener\n"
-		"     --dns6-port=<embedded-dns6-port>\n"
-		"                    Redirect IPv6 UDP/53 queries to [::1] (requires --dns-port)\n"
-		"  -U --udp-port=<embedded-udp-port>\n"
-		"                    Redirect generic UDP packets to the embedded UDP listener\n"
-		"  -V --version\n"
-		"                    Show version\n"
-		"  -h --help\n"
-		"                    Display this help and exit\n"
-		"\n", argv[0]);
-}
-
-static void prepare_run_groups(const char *username, gid_t gid)
+static int prepare_run_groups(const char *username, gid_t gid)
 {
 	gid_t *groups;
 	int ngroups = 16;
@@ -2478,13 +2490,13 @@ static void prepare_run_groups(const char *username, gid_t gid)
 		groups = calloc((size_t)ngroups, sizeof(*groups));
 		if (groups == NULL) {
 			perror("calloc");
-			exit(1);
+			return -1;
 		}
 		if (getgrouplist(username, gid, groups, &requested) >= 0) {
 			free(run_groups);
 			run_groups = groups;
 			run_group_count = requested;
-			return;
+			return 0;
 		}
 		free(groups);
 		if (requested > ngroups) {
@@ -2494,7 +2506,7 @@ static void prepare_run_groups(const char *username, gid_t gid)
 		if (ngroups > INT_MAX / 2) {
 			fprintf(stderr, "too many groups for user '%s'\n",
 				username);
-			exit(1);
+			return -1;
 		}
 		ngroups *= 2;
 	}
@@ -2502,13 +2514,15 @@ static void prepare_run_groups(const char *username, gid_t gid)
 
 static void reset_tracer_state(void)
 {
+	struct proc_info *p;
 	struct reaped_child *rc;
 
 	if (startup_fd >= 0) {
 		close(startup_fd);
 		startup_fd = -1;
 	}
-	free_all_proc_info();
+	while ((p = first_proc_info()) != NULL)
+		retire_tracee(p);
 	creators.head = creators.tail = NULL;
 	waiting_children.head = waiting_children.tail = NULL;
 	while ((rc = reaped_children) != NULL) {
@@ -2518,6 +2532,13 @@ static void reset_tracer_state(void)
 	creation_seq = 0;
 	exit_code = 0;
 	root_pid = -1;
+	LOCAL_PROXY_PORT = 0;
+	DNS_PROXY_PORT = 0;
+	DNS_PROXY_PORT6 = 0;
+	UDP_PROXY_PORT = 0;
+	IGNORE_LOCAL = true;
+	run_uid = 0;
+	run_gid = 0;
 	free(run_groups);
 	run_groups = NULL;
 	run_group_count = 0;
@@ -2528,160 +2549,101 @@ static void reset_tracer_state(void)
 	memset(pinned_udp_cache, 0, sizeof(pinned_udp_cache));
 }
 
-int client_prepare(int argc, char **argv)
+int client_prepare(const struct graftcp_config *cfg, int argc, char **argv)
 {
-	int opt, index;
-	char *blackip_file_path = NULL;
-	char *whiteip_file_path = NULL;
-	char *username = NULL;
 	char **child_envp = NULL;
 	char *home_entry = NULL;
-	bool ignore_local = DEFAULT_IGNORE_LOCAL;
-	uint16_t local_proxy_port = DEFAULT_LOCAL_PORT;
-	uint16_t dns_proxy_port = 0;
-	uint16_t dns_proxy_port6 = 0;
-	uint16_t udp_proxy_port = 0;
-	enum { OPT_DNS6_PORT = 256 };
-	struct option long_opts[] = {
-		{"help", no_argument, 0, 'h'},
-		{"version", no_argument, 0, 'V'},
-		{"local-port", required_argument, 0, 'p'},
-		{"dns-port", required_argument, 0, 'D'},
-		{"dns6-port", required_argument, 0, OPT_DNS6_PORT},
-		{"udp-port", required_argument, 0, 'U'},
-		{"blackip-file", required_argument, 0, 'b'},
-		{"whiteip-file", required_argument, 0, 'w'},
-		{"user", required_argument, 0, 'u'},
-		{"not-ignore-local", no_argument, 0, 'n'},
-		{0, 0, 0, 0}
-	};
+	char **child_argv = NULL;
+	const char *blackip_file_path;
+	const char *whiteip_file_path;
+	const char *username;
 
 	reset_tracer_state();
-	optind = 1;
-	optarg = NULL;
 
-	while ((opt = getopt_long(argc, argv, "+Vhp:D:U:b:w:u:n", long_opts,
-				  &index)) != -1) {
-		switch (opt) {
-		case 'p':
-			local_proxy_port = parse_port(optarg, "--local-port");
-			break;
-		case 'D':
-			dns_proxy_port = parse_port(optarg, "--dns-port");
-			break;
-		case OPT_DNS6_PORT:
-			dns_proxy_port6 = parse_port(optarg, "--dns6-port");
-			break;
-		case 'U':
-			udp_proxy_port = parse_port(optarg, "--udp-port");
-			break;
-		case 'b':
-			free(blackip_file_path);
-			blackip_file_path = xstrdup(optarg);
-			break;
-		case 'w':
-			free(whiteip_file_path);
-			whiteip_file_path = xstrdup(optarg);
-			break;
-		case 'n':
-			ignore_local = false;
-			break;
-		case 'u':
-			free(username);
-			username = xstrdup(optarg);
-			break;
-		case 'V':
-			fprintf(stderr, "graftcp %s\n", VERSION);
-			exit(0);
-		case 'h':
-			usage(argv);
-			exit(0);
-		default:
-			usage(argv);
-			exit(1);
-		}
+	if (cfg == NULL) {
+		fprintf(stderr, "graftcp: missing tracer configuration\n");
+		return 1;
 	}
-	if (dns_proxy_port6 != 0 && dns_proxy_port == 0) {
+	if (cfg->dns6_port != 0 && cfg->dns_port == 0) {
 		fprintf(stderr, "--dns6-port requires --dns-port\n");
-		exit(1);
+		return 1;
 	}
-	if (optind >= argc) {
-		usage(argv);
-		exit(1);
+	if (argc <= 0 || argv == NULL || argv[0] == NULL || argv[0][0] == '\0') {
+		fprintf(stderr, "graftcp: missing target command\n");
+		return 1;
 	}
 
-	IGNORE_LOCAL = ignore_local;
-	if (blackip_file_path)
-		load_ip_file(blackip_file_path, &BLACKLIST_IP);
-	if (whiteip_file_path)
-		load_ip_file(whiteip_file_path, &WHITELIST_IP);
-	LOCAL_PROXY_PORT = local_proxy_port;
-	DNS_PROXY_PORT = dns_proxy_port;
-	DNS_PROXY_PORT6 = dns_proxy_port6;
-	UDP_PROXY_PORT = udp_proxy_port;
+	blackip_file_path = (cfg->blackip_file && cfg->blackip_file[0] != '\0') ?
+			    cfg->blackip_file : NULL;
+	whiteip_file_path = (cfg->whiteip_file && cfg->whiteip_file[0] != '\0') ?
+			    cfg->whiteip_file : NULL;
+	username = (cfg->username && cfg->username[0] != '\0') ?
+		   cfg->username : NULL;
+
+	IGNORE_LOCAL = cfg->ignore_local;
+	if (blackip_file_path && load_ip_file(blackip_file_path, &BLACKLIST_IP) < 0)
+		goto fail;
+	if (whiteip_file_path && load_ip_file(whiteip_file_path, &WHITELIST_IP) < 0)
+		goto fail;
+	LOCAL_PROXY_PORT = cfg->local_port != 0 ? cfg->local_port : DEFAULT_LOCAL_PORT;
+	DNS_PROXY_PORT = cfg->dns_port;
+	DNS_PROXY_PORT6 = cfg->dns6_port;
+	UDP_PROXY_PORT = cfg->udp_port;
 
 	if (username) {
 		struct passwd *pent;
 
 		if (geteuid() != 0) {
 			fprintf(stderr, "You must be root to use the -u option\n");
-			exit(1);
+			goto fail;
 		}
 		pent = getpwnam(username);
 		if (pent == NULL) {
 			fprintf(stderr, "Cannot find user '%s'\n", username);
-			exit(1);
+			goto fail;
 		}
 		run_gid = pent->pw_gid;
 		run_uid = pent->pw_uid;
-		prepare_run_groups(username, run_gid);
+		if (prepare_run_groups(username, run_gid) < 0)
+			goto fail;
 		child_envp = build_child_env_with_home(pent->pw_dir, &home_entry);
+		if (child_envp == NULL)
+			goto fail;
 	}
 
-	/* Ensure target argv is NULL-terminated without a stack VLA in do_child. */
-	char **child_argv = argv + optind;
-	char **owned_argv = NULL;
-	if (argv[argc] != NULL) {
-		int child_argc = argc - optind;
-		owned_argv = malloc(((size_t)child_argc + 1) * sizeof(*owned_argv));
-		if (owned_argv == NULL) {
-			perror("malloc");
-			exit(1);
-		}
-		memcpy(owned_argv, child_argv, (size_t)child_argc * sizeof(*owned_argv));
-		owned_argv[child_argc] = NULL;
-		child_argv = owned_argv;
+	/* Ensure target argv is NULL-terminated without reading past argv[argc - 1]. */
+	child_argv = malloc(((size_t)argc + 1) * sizeof(*child_argv));
+	if (child_argv == NULL) {
+		perror("malloc");
+		goto fail;
 	}
+	memcpy(child_argv, argv, (size_t)argc * sizeof(*child_argv));
+	child_argv[argc] = NULL;
 
-	start_tracee(username, child_argv, child_envp);
-	free(owned_argv);
+	if (start_tracee(username, child_argv, child_envp) < 0)
+		goto fail;
+
+	free(child_argv);
 	free(child_envp);
 	free(home_entry);
 	free(run_groups);
 	run_groups = NULL;
 	run_group_count = 0;
-	free(blackip_file_path);
-	free(whiteip_file_path);
-	free(username);
 	return 0;
+
+fail:
+	free(child_argv);
+	free(child_envp);
+	free(home_entry);
+	reset_tracer_state();
+	return 1;
 }
 
 int client_trace(void)
 {
 	int ret = do_trace();
-	if (startup_fd >= 0) {
-		close(startup_fd);
-		startup_fd = -1;
-	}
-	return ret < 0 ? -1 : exit_code;
-}
+	int code = ret < 0 ? -1 : exit_code;
 
-int client_main(int argc, char **argv)
-{
-	int ret;
-
-	ret = client_prepare(argc, argv);
-	if (ret != 0)
-		return ret;
-	return client_trace();
+	reset_tracer_state();
+	return code;
 }

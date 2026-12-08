@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	dnsSmallBufSize      = 4096
 	dnsPacketMaxSize     = 65535
 	dnsTCPTimeout        = 10 * time.Second
 	dnsPacketConcurrency = 1024
@@ -20,11 +21,38 @@ const (
 	dnsPoolIdleTTL       = 30 * time.Second
 )
 
-var dnsBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 2+dnsPacketMaxSize)
-		return &buf
-	},
+var (
+	dnsSmallBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, dnsSmallBufSize)
+			return &buf
+		},
+	}
+	dnsLargeBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 2+dnsPacketMaxSize)
+			return &buf
+		},
+	}
+)
+
+func getDNSBuf(size int) *[]byte {
+	if size <= dnsSmallBufSize {
+		return dnsSmallBufPool.Get().(*[]byte)
+	}
+	return dnsLargeBufPool.Get().(*[]byte)
+}
+
+func putDNSBuf(p *[]byte) {
+	if p == nil {
+		return
+	}
+	switch cap(*p) {
+	case dnsSmallBufSize:
+		dnsSmallBufPool.Put(p)
+	case 2 + dnsPacketMaxSize:
+		dnsLargeBufPool.Put(p)
+	}
 }
 
 type pooledDNSConn struct {
@@ -38,11 +66,14 @@ type DNSProxy struct {
 	upstream string
 	ipv6Port int
 
+	ctx       context.Context
+	cancel    context.CancelFunc
 	startOnce sync.Once
 	mu        sync.Mutex
 	closed    bool
 	conns     []*net.UDPConn
 	pool      []pooledDNSConn
+	active    map[net.Conn]struct{}
 	packetSem chan struct{}
 }
 
@@ -69,10 +100,14 @@ func (l *Local) ListenDNSProxy(upstream string) (*DNSProxy, int, error) {
 		return nil, 0, fmt.Errorf("listen DNS udp4: %w", err)
 	}
 	port := udp4.LocalAddr().(*net.UDPAddr).Port
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &DNSProxy{
 		local:     l,
 		upstream:  upstream,
+		ctx:       ctx,
+		cancel:    cancel,
 		conns:     []*net.UDPConn{udp4},
+		active:    make(map[net.Conn]struct{}),
 		packetSem: make(chan struct{}, dnsPacketConcurrency),
 	}
 
@@ -120,19 +155,25 @@ func (p *DNSProxy) Start() {
 	})
 }
 
-// Close stops all UDP listeners and closes idle upstream TCP connections.
+// Close stops all UDP listeners and closes idle and in-flight upstream TCP connections.
 func (p *DNSProxy) Close() error {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	p.closed = true
+	cancel := p.cancel
 	conns := p.conns
 	p.conns = nil
 	pool := p.pool
 	p.pool = nil
+	active := p.active
+	p.active = nil
 	p.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	var closeErr error
 	for _, conn := range conns {
 		if err := conn.Close(); err != nil && closeErr == nil {
@@ -142,7 +183,16 @@ func (p *DNSProxy) Close() error {
 	for _, entry := range pool {
 		_ = entry.conn.Close()
 	}
+	for conn := range active {
+		_ = conn.Close()
+	}
 	return closeErr
+}
+
+func (p *DNSProxy) untrackActiveConn(conn net.Conn) {
+	p.mu.Lock()
+	delete(p.active, conn)
+	p.mu.Unlock()
 }
 
 func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
@@ -156,6 +206,10 @@ func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
 			p.pool[len(p.pool)-1] = pooledDNSConn{}
 			p.pool = p.pool[:len(p.pool)-1]
 			if now.Sub(last.lastUsed) <= dnsPoolIdleTTL {
+				if p.active == nil {
+					p.active = make(map[net.Conn]struct{})
+				}
+				p.active[last.conn] = struct{}{}
 				p.mu.Unlock()
 				for _, c := range expired {
 					_ = c.Close()
@@ -182,17 +236,33 @@ func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), dnsTCPTimeout)
+	baseCtx := p.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, dnsTCPTimeout)
 	defer cancel()
 	conn, err := p.local.dialTCPContext(ctx, p.upstream)
 	if err != nil {
 		return nil, false, err
 	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = conn.Close()
+		return nil, false, net.ErrClosed
+	}
+	if p.active == nil {
+		p.active = make(map[net.Conn]struct{})
+	}
+	p.active[conn] = struct{}{}
+	p.mu.Unlock()
 	return conn, false, nil
 }
 
 func (p *DNSProxy) releaseTCPConn(conn net.Conn) {
 	if err := conn.SetDeadline(time.Time{}); err != nil {
+		p.untrackActiveConn(conn)
 		_ = conn.Close()
 		return
 	}
@@ -200,6 +270,7 @@ func (p *DNSProxy) releaseTCPConn(conn net.Conn) {
 	var expired []net.Conn
 
 	p.mu.Lock()
+	delete(p.active, conn)
 	// Trim expired entries from the oldest (front) end of the LIFO pool so
 	// idle sockets at the bottom do not linger or consume pool capacity.
 	evict := 0
@@ -246,13 +317,14 @@ func (p *DNSProxy) serve(conn *net.UDPConn) {
 		select {
 		case p.packetSem <- struct{}{}:
 			// Leave 2 leading bytes for the RFC 7766 TCP length prefix.
-			framePtr := dnsBufPool.Get().(*[]byte)
-			frame := (*framePtr)[:2+n]
+			frameLen := 2 + n
+			framePtr := getDNSBuf(frameLen)
+			frame := (*framePtr)[:frameLen]
 			binary.BigEndian.PutUint16(frame[:2], uint16(n))
 			copy(frame[2:], buf[:n])
 			go func() {
 				defer func() {
-					dnsBufPool.Put(framePtr)
+					putDNSBuf(framePtr)
 					<-p.packetSem
 				}()
 				p.handleFramed(conn, addr, frame)
@@ -266,16 +338,14 @@ func (p *DNSProxy) serve(conn *net.UDPConn) {
 }
 
 func (p *DNSProxy) handleFramed(udpConn *net.UDPConn, clientAddr netip.AddrPort, frame []byte) {
-	respPtr := dnsBufPool.Get().(*[]byte)
-	defer dnsBufPool.Put(respPtr)
-
-	response, err := p.exchangeTCPFramed(frame, *respPtr)
+	respPtr, response, err := p.exchangeTCPFramed(frame)
 	if err != nil {
 		if !errors.Is(err, net.ErrClosed) && logEnabled() {
 			log.Errorf("DNS exchange for %s err: %s", clientAddr.String(), err.Error())
 		}
 		return
 	}
+	defer putDNSBuf(respPtr)
 	if _, err := udpConn.WriteToUDPAddrPort(response, clientAddr); err != nil && !errors.Is(err, net.ErrClosed) {
 		if logEnabled() {
 			log.Errorf("DNS udp write to %s err: %s", clientAddr.String(), err.Error())
@@ -283,49 +353,52 @@ func (p *DNSProxy) handleFramed(udpConn *net.UDPConn, clientAddr netip.AddrPort,
 	}
 }
 
-func (p *DNSProxy) exchangeTCPFramed(frame []byte, respBuf []byte) ([]byte, error) {
+func (p *DNSProxy) exchangeTCPFramed(frame []byte) (*[]byte, []byte, error) {
 	if len(frame) < 2 || len(frame)-2 > dnsPacketMaxSize {
-		return nil, fmt.Errorf("DNS query invalid size: %d", len(frame)-2)
+		return nil, nil, fmt.Errorf("DNS query invalid size: %d", len(frame)-2)
 	}
 
 	var lastErr error
 	for attempt := range 2 {
 		conn, reused, err := p.acquireTCPConn(attempt == 0)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		resp, err := doDNSTCPExchange(conn, frame, respBuf)
+		respPtr, resp, err := doDNSTCPExchange(conn, frame)
 		if err == nil {
 			p.releaseTCPConn(conn)
-			return resp, nil
+			return respPtr, resp, nil
 		}
+		p.untrackActiveConn(conn)
 		_ = conn.Close()
 		lastErr = err
 		if !reused {
 			break
 		}
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
-func doDNSTCPExchange(conn net.Conn, frame []byte, respBuf []byte) ([]byte, error) {
+func doDNSTCPExchange(conn net.Conn, frame []byte) (*[]byte, []byte, error) {
 	if err := conn.SetDeadline(time.Now().Add(dnsTCPTimeout)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := conn.Write(frame); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 	if respLen == 0 {
-		return nil, fmt.Errorf("empty DNS TCP response")
+		return nil, nil, fmt.Errorf("empty DNS TCP response")
 	}
-	response := respBuf[:respLen]
+	respPtr := getDNSBuf(respLen)
+	response := (*respPtr)[:respLen]
 	if _, err := io.ReadFull(conn, response); err != nil {
-		return nil, err
+		putDNSBuf(respPtr)
+		return nil, nil, err
 	}
-	return response, nil
+	return respPtr, response, nil
 }

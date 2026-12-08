@@ -56,62 +56,6 @@
 #endif
 #endif
 
-#if defined(__arm__) || defined(__arm64__) || defined(__aarch64__)
-
-#ifndef SYS_socket
-#define SYS_socket __NR_socket
-#endif
-
-#ifndef SYS_connect
-#define SYS_connect __NR_connect
-#endif
-
-#ifndef SYS_sendto
-#define SYS_sendto __NR_sendto
-#endif
-
-#ifndef SYS_sendmsg
-#define SYS_sendmsg __NR_sendmsg
-#endif
-
-#ifndef SYS_sendmmsg
-#define SYS_sendmmsg __NR_sendmmsg
-#endif
-
-#ifndef SYS_close
-#define SYS_close __NR_close
-#endif
-
-#ifndef SYS_clone
-#define SYS_clone __NR_clone
-#endif
-
-#ifndef SYS_dup
-#define SYS_dup __NR_dup
-#endif
-
-#ifndef SYS_dup2
-#ifdef __NR_dup2
-#define SYS_dup2 __NR_dup2
-#endif
-#endif
-
-#ifndef SYS_dup3
-#define SYS_dup3 __NR_dup3
-#endif
-
-#ifndef SYS_fcntl
-#define SYS_fcntl __NR_fcntl
-#endif
-
-#ifndef SYS_fcntl64
-#ifdef __NR_fcntl64
-#define SYS_fcntl64 __NR_fcntl64
-#endif
-#endif
-
-#endif
-
 #define FLAG_STARTUP   (1U << 0)
 #define FLAG_INSYSCALL (1U << 1)
 
@@ -179,6 +123,9 @@ struct proc_info {
 			int newfd;
 			bool fixed;
 			bool cloexec;
+			bool has_snapshot;
+			int type;
+			struct udp_socket_state *udp;
 		} dup;
 		struct {
 			int fd;
@@ -206,14 +153,32 @@ struct syscall_entry_info {
 	unsigned long args[6];
 };
 
+struct graftcp_config {
+	uint16_t local_port;
+	uint16_t dns_port;
+	uint16_t dns6_port;
+	uint16_t udp_port;
+	bool ignore_local;
+	const char *blackip_file;
+	const char *whiteip_file;
+	const char *username;
+};
+
+int client_prepare(const struct graftcp_config *cfg, int argc, char **argv);
+int client_trace(void);
+
 struct proc_info *find_proc_info(pid_t pid);
 struct proc_info *alloc_proc_info(pid_t pid);
+struct proc_info *first_proc_info(void);
 void free_proc_info(struct proc_info *p);
 void free_all_proc_info(void);
 
 int track_socket_fd(struct proc_info *pinfp, int fd, int type);
 int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 			   int oldfd, int newfd);
+void snapshot_pending_dup_socket(struct proc_info *pinfp, int oldfd);
+int apply_pending_dup_snapshot(struct proc_info *pinfp, int newfd);
+void clear_pending_dup_snapshot(struct proc_info *pinfp);
 int copy_tracked_sockets(struct proc_info *dst, const struct proc_info *src);
 void share_tracked_sockets(struct proc_info *dst, const struct proc_info *src);
 int unshare_tracked_sockets(struct proc_info *pinfp);
@@ -223,11 +188,9 @@ void close_tracked_range(struct proc_info *pinfp, unsigned int first,
 void close_exec_sockets(struct proc_info *pinfp);
 struct tracked_socket *find_tracked_socket(const struct proc_info *pinfp, int fd);
 bool is_tracked_socket_fd(struct proc_info *pinfp, int fd);
-bool is_tracked_stream_socket_fd(struct proc_info *pinfp, int fd);
 bool is_tracked_dgram_socket_fd(struct proc_info *pinfp, int fd);
 void untrack_socket_fd(struct proc_info *pinfp, int fd);
 void mark_socket_may_cork(struct proc_info *pinfp, int fd);
-bool socket_may_cork(struct proc_info *pinfp, int fd);
 bool tracked_socket_may_cork(const struct tracked_socket *sock);
 unsigned int tracked_socket_count(const struct proc_info *pinfp);
 bool tracked_socket_table_shared(const struct proc_info *pinfp);

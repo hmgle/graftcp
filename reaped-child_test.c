@@ -11,11 +11,11 @@ static int fork_status, death_status;
 static bool report_stop, unqueued;
 
 /* The tracee does not open sockets. */
-uint32_t mgraftcp_register_connect(int family, const void *addr, uint16_t port) { abort(); }
+uint32_t mgraftcp_register_connect(int family, const void *addr, uint16_t port) { (void)family; (void)addr; (void)port; abort(); }
 uint64_t mgraftcp_reserve_udp(int family, const void *addr, uint16_t port, int may_retain) { (void)family; (void)addr; (void)port; (void)may_retain; abort(); }
-void mgraftcp_forget_connect(uint32_t token) { abort(); }
-void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten) { abort(); }
-void mgraftcp_start_udp_use(uint32_t token) { abort(); }
+void mgraftcp_forget_connect(uint32_t token) { (void)token; abort(); }
+void mgraftcp_finish_udp_rewrite(uint32_t token, int rewritten) { (void)token; (void)rewritten; abort(); }
+void mgraftcp_start_udp_use(uint32_t token) { (void)token; abort(); }
 int mgraftcp_start_exposed_udp_use(uint32_t token) { (void)token; abort(); }
 void mgraftcp_finish_udp_use(uint32_t token, int accepted) { (void)token; (void)accepted; abort(); }
 
@@ -487,30 +487,134 @@ static int test_dns_rewrite(void)
 			return 22;
 	}
 
-	/* client_prepare must reject --dns6-port without --dns-port. */
+	/* Unspecified addresses (0.0.0.0, ::, ::ffff:0.0.0.0) must match internal
+	 * proxy endpoints and ::/128 must be ignored under IGNORE_LOCAL. */
+	{
+		struct sockaddr_in any4 = {.sin_family = AF_INET, .sin_port = htons(2233)};
+		struct sockaddr_in6 any6 = {.sin6_family = AF_INET6, .sin6_port = htons(2233)};
+		struct in6_addr mapped_any = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0}}};
+		struct in6_addr mapped_10 = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1}}};
+		struct in_addr v4_10;
+		struct dest_endpoint port0 = {.sa.v4 = {.sin_family = AF_INET, .sin_port = 0}};
+		struct dest_endpoint port0_v6 = {.sa.v6 = {.sin6_family = AF_INET6, .sin6_port = 0}};
+
+		LOCAL_PROXY_PORT = 2233;
+		DNS_PROXY_PORT6 = 5355;
+		if (!is_internal_proxy_endpoint4(&any4, true) ||
+		    !is_internal_proxy_endpoint6(&any6, true))
+			return 23;
+		any6.sin6_port = htons(5355);
+		if (!is_internal_proxy_endpoint6(&any6, false))
+			return 24;
+		any6.sin6_addr = mapped_any;
+		any6.sin6_port = htons(2233);
+		if (!is_internal_proxy_endpoint6(&any6, true))
+			return 25;
+		if (parse_dest_endpoint_buf(&port0, sizeof(port0.sa.v4)) ||
+		    parse_dest_endpoint_buf(&port0_v6, sizeof(port0_v6.sa.v6)))
+			return 26;
+
+		IGNORE_LOCAL = true;
+		if (!ip6_is_ignore(in6addr_any.s6_addr))
+			return 27;
+		IGNORE_LOCAL = false;
+		if (ip6_is_ignore(in6addr_any.s6_addr))
+			return 28;
+
+		/* ::ffff:10.0.0.0/104 in BLACKLIST_IP matches ::ffff:10.0.0.1
+		 * without falsely matching pure IPv4 10.0.0.1. */
+		BLACKLIST_IP = cidr_trie_new();
+		if (BLACKLIST_IP == NULL ||
+		    cidr_trie_insert_str(BLACKLIST_IP, "::ffff:10.0.0.0/104", 1) < 0 ||
+		    inet_pton(AF_INET, "10.0.0.1", &v4_10) != 1)
+			return 29;
+		if (!ip6_is_ignore(mapped_10.s6_addr) ||
+		    ip4_is_ignore(v4_10.s_addr))
+			return 30;
+		cidr_trie_free(BLACKLIST_IP);
+		BLACKLIST_IP = NULL;
+		IGNORE_LOCAL = true;
+
+		/* load_ip_file strips # comments and leading/trailing whitespace. */
+		char tmpl[] = "/tmp/graftcp-ipfile-XXXXXX";
+		int fd = mkstemp(tmpl);
+		if (fd < 0)
+			return 31;
+		static const char sample[] =
+			"# full-line comment\n"
+			"   \t# indented comment\n"
+			"  192.0.2.0/24  # inline comment\n"
+			"\t2001:db8::/32\t\n";
+		if (write(fd, sample, sizeof(sample) - 1) != (ssize_t)(sizeof(sample) - 1)) {
+			close(fd);
+			unlink(tmpl);
+			return 32;
+		}
+		close(fd);
+		if (load_ip_file(tmpl, &BLACKLIST_IP) != 0) {
+			unlink(tmpl);
+			return 32;
+		}
+		unlink(tmpl);
+		struct in_addr v4_doc;
+		struct in6_addr v6_doc;
+		if (inet_pton(AF_INET, "192.0.2.42", &v4_doc) != 1 ||
+		    inet_pton(AF_INET6, "2001:db8::1", &v6_doc) != 1 ||
+		    !ip4_is_ignore(v4_doc.s_addr) ||
+		    !ip6_is_ignore(v6_doc.s6_addr)) {
+			cidr_trie_free(BLACKLIST_IP);
+			BLACKLIST_IP = NULL;
+			return 33;
+		}
+		cidr_trie_free(BLACKLIST_IP);
+		BLACKLIST_IP = NULL;
+	}
+
+	/* client_prepare must reject dns6_port without dns_port without exiting. */
 	if (pipe(errpipe) < 0)
 		return 16;
 	pid = fork();
 	if (pid < 0)
 		return 17;
 	if (pid == 0) {
-		char *bad_argv[] = {"graftcp", "--dns6-port", "5355", "--", "/bin/true", NULL};
+		struct graftcp_config bad_cfg = {.dns6_port = 5355, .ignore_local = true};
+		struct graftcp_config empty_cfg = {.ignore_local = true};
+		char *bad_argv[] = {"/bin/true"};
+		int rc;
 
 		close(errpipe[0]);
 		if (dup2(errpipe[1], STDERR_FILENO) < 0)
 			_exit(98);
 		close(errpipe[1]);
-		client_prepare(5, bad_argv);
-		_exit(99);
+		rc = client_prepare(&bad_cfg, 1, bad_argv);
+		if (rc != 1)
+			_exit(97);
+		if (client_prepare(NULL, 1, bad_argv) != 1 ||
+		    client_prepare(&empty_cfg, 0, bad_argv) != 1)
+			_exit(96);
+		_exit(0);
 	}
 	close(errpipe[1]);
-	nread = read(errpipe[0], errbuf, sizeof(errbuf) - 1);
+	{
+		size_t total = 0;
+
+		while (total < sizeof(errbuf) - 1) {
+			nread = read(errpipe[0], errbuf + total, sizeof(errbuf) - 1 - total);
+			if (nread < 0) {
+				if (errno == EINTR)
+					continue;
+				close(errpipe[0]);
+				return 18;
+			}
+			if (nread == 0)
+				break;
+			total += (size_t)nread;
+		}
+		errbuf[total] = '\0';
+	}
 	close(errpipe[0]);
-	if (nread < 0)
-		return 18;
-	errbuf[nread] = '\0';
 	if (waitpid(pid, &status, 0) != pid ||
-	    !WIFEXITED(status) || WEXITSTATUS(status) != 1 ||
+	    !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
 	    strstr(errbuf, "--dns6-port requires --dns-port") == NULL)
 		return 19;
 	return 0;
@@ -547,14 +651,21 @@ int main(int argc, char **argv)
 		       WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL ? 0 : 1;
 	}
 
-	char *command[] = {"graftcp", "--", argv[0], "tracee", NULL};
+	struct graftcp_config cfg = {.ignore_local = true};
+	char *command[] = {argv[0], "tracee"};
 	report_stop = argc == 2 && strcmp(argv[1], "stop-first") == 0;
 	unqueued = argc == 2 && strcmp(argv[1], "unqueued") == 0;
-	if (client_main(4, command) != 0 || child <= 0)
+	if (client_prepare(&cfg, 2, command) != 0)
 		return 1;
-	if (find_proc_info(child)) {
-		fprintf(stderr, "late fork event recreated the reaped child's process table entry\n");
+	if (do_trace() != 0 || exit_code != 0 || child <= 0) {
+		reset_tracer_state();
 		return 1;
 	}
+	if (find_proc_info(child)) {
+		fprintf(stderr, "late fork event recreated the reaped child's process table entry\n");
+		reset_tracer_state();
+		return 1;
+	}
+	reset_tracer_state();
 	return 0;
 }

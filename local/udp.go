@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ func putUDPBuf(p *[]byte) {
 }
 
 type udpForwarder interface {
+	Start()
 	Write([]byte) error
 	Close() error
 }
@@ -73,15 +75,15 @@ type udpSession struct {
 	ready     chan struct{}
 	readyFlag atomic.Bool
 	initErr   error
-	lastSeen  atomic.Int64 // UnixNano
+	lastSeen  atomic.Int64 // monotonic nanoseconds since monotonicEpoch
 }
 
 func (s *udpSession) touch(now time.Time) {
-	s.lastSeen.Store(now.UnixNano())
+	s.lastSeen.Store(monotonicNano(now))
 }
 
 func (s *udpSession) touchIfStale(now time.Time) {
-	nowNano := now.UnixNano()
+	nowNano := monotonicNano(now)
 	if prev := s.lastSeen.Load(); nowNano < prev || nowNano-prev >= sessionTouchInterval {
 		s.lastSeen.Store(nowNano)
 	}
@@ -93,12 +95,15 @@ type UDPProxy struct {
 
 	conn *net.UDPConn
 
-	startOnce sync.Once
-	closeOnce sync.Once
-	mu        sync.RWMutex
-	sessions  map[udpSessionKey]*udpSession
-	closed    chan struct{}
-	packetSem chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	startOnce     sync.Once
+	closeOnce     sync.Once
+	mu            sync.RWMutex
+	sessions      map[udpSessionKey]*udpSession
+	socks5Clients map[netip.AddrPort]*socks5UDPClient
+	closed        chan struct{}
+	packetSem     chan struct{}
 }
 
 func enableIPv4Pktinfo(conn *net.UDPConn) error {
@@ -170,12 +175,16 @@ func (l *Local) ListenUDPProxy() (*UDPProxy, int, error) {
 		_ = udp4.Close()
 		return nil, 0, fmt.Errorf("enable UDP destination control message: %w", err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &UDPProxy{
-		local:     l,
-		conn:      udp4,
-		sessions:  make(map[udpSessionKey]*udpSession),
-		closed:    make(chan struct{}),
-		packetSem: make(chan struct{}, udpPacketConcurrency),
+		local:         l,
+		conn:          udp4,
+		ctx:           ctx,
+		cancel:        cancel,
+		sessions:      make(map[udpSessionKey]*udpSession),
+		socks5Clients: make(map[netip.AddrPort]*socks5UDPClient),
+		closed:        make(chan struct{}),
+		packetSem:     make(chan struct{}, udpPacketConcurrency),
 	}
 
 	port := udp4.LocalAddr().(*net.UDPAddr).Port
@@ -214,10 +223,33 @@ func (p *UDPProxy) Close() error {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
 		close(p.closed)
+		cancel := p.cancel
 		sessions := p.sessions
 		p.sessions = nil
+		socks5Clients := p.socks5Clients
+		p.socks5Clients = nil
+		var assocs []*socks5UDPAssociation
+		for _, sc := range socks5Clients {
+			sc.mu.Lock()
+			sc.closed = true
+			clear(sc.all)
+			clear(sc.byDest)
+			assoc := sc.assoc
+			sc.mu.Unlock()
+			if assoc != nil {
+				assocs = append(assocs, assoc)
+			}
+		}
 		p.mu.Unlock()
 
+		if cancel != nil {
+			cancel()
+		}
+		for _, assoc := range assocs {
+			if err := assoc.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
+		}
 		for _, session := range sessions {
 			if session.forwarder != nil {
 				if err := session.forwarder.Close(); err != nil && closeErr == nil {
@@ -305,24 +337,6 @@ func (p *UDPProxy) serve() {
 	}
 }
 
-func (p *UDPProxy) handlePacket(clientAddr *net.UDPAddr, tokenIP net.IP, payload []byte) {
-	token, ok := ipToToken(tokenIP)
-	if !ok {
-		return
-	}
-	dest, ok := p.local.udpRoutes.LookupToken(token)
-	if !ok {
-		if logEnabled() {
-			log.Errorf("UDP proxy route lookup failed for token %s from %s",
-				tokenIP.String(), clientAddr.String())
-		}
-		return
-	}
-	ap := clientAddr.AddrPort()
-	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	p.handlePacketResolved(client, token, dest, payload, 0, len(payload))
-}
-
 func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, dest netip.AddrPort, buf []byte, headroom, payloadLen int) {
 	session, err := p.getSessionAddrPort(client, token, dest)
 	if err != nil {
@@ -348,17 +362,6 @@ func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, des
 		}
 		p.removeSession(session)
 	}
-}
-
-func (p *UDPProxy) getSession(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (*udpSession, error) {
-	token, _ := ipToToken(tokenIP)
-	dest, err := netip.ParseAddrPort(destAddr)
-	if err != nil {
-		return nil, err
-	}
-	ap := clientAddr.AddrPort()
-	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	return p.getSessionAddrPort(client, token, dest)
 }
 
 func (p *UDPProxy) getSessionAddrPort(client netip.AddrPort, token uint32, dest netip.AddrPort) (*udpSession, error) {
@@ -439,7 +442,9 @@ func (p *UDPProxy) initSession(session *udpSession) {
 
 	if err != nil {
 		p.removeSession(session)
+		return
 	}
+	forwarder.Start()
 }
 
 func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.AddrPort) error {
@@ -475,7 +480,7 @@ func (p *UDPProxy) gcLoop() {
 
 func (p *UDPProxy) closeIdleSessions(now time.Time) {
 	var expired []*udpSession
-	nowNano := now.UnixNano()
+	nowNano := monotonicNano(now)
 	maxIdleNano := udpSessionIdle.Nanoseconds()
 
 	p.mu.Lock()
@@ -532,13 +537,15 @@ func newDirectUDPForwarder(proxy *UDPProxy, session *udpSession) (udpForwarder, 
 	if err != nil {
 		return nil, fmt.Errorf("dial UDP destination %q: %w", session.dest.String(), err)
 	}
-	f := &directUDPForwarder{
+	return &directUDPForwarder{
 		proxy:   proxy,
 		session: session,
 		conn:    conn,
-	}
+	}, nil
+}
+
+func (f *directUDPForwarder) Start() {
 	go f.readLoop()
-	return f, nil
 }
 
 func (f *directUDPForwarder) Write(payload []byte) error {
@@ -575,17 +582,6 @@ func (f *directUDPForwarder) readLoop() {
 			}
 			return
 		}
-	}
-}
-
-func makeUDPSessionKey(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) udpSessionKey {
-	client := clientAddr.AddrPort()
-	token, _ := ipToToken(tokenIP)
-	dest, _ := netip.ParseAddrPort(destAddr)
-	return udpSessionKey{
-		client: netip.AddrPortFrom(client.Addr().Unmap(), client.Port()),
-		token:  token,
-		dest:   dest,
 	}
 }
 

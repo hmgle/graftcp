@@ -1,6 +1,8 @@
 package local
 
 import (
+	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -142,5 +144,77 @@ func TestDialTCPAutoDoesNotDoubleDialDirect(t *testing.T) {
 	}
 	if got := direct.called.Load(); got != 1 {
 		t.Fatalf("direct dialer called %d times, want 1", got)
+	}
+}
+
+func TestDialTCPContextSkipsFallbackOnCanceledContext(t *testing.T) {
+	l, err := NewLocalListener(":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("auto"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	socks := contextTestDialer{
+		dialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+			cancel()
+			return nil, c.Err()
+		},
+	}
+	httpd := &counterDialer{err: errors.New("should not be called")}
+	direct := &counterDialer{err: errors.New("should not be called")}
+	l.socks5Dialer = socks
+	l.httpProxyDialer = httpd
+	l.directDialer = direct
+
+	if _, err := l.dialTCPContext(ctx, "127.0.0.1:1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("dialTCPContext() err = %v, want context.Canceled", err)
+	}
+	if httpd.called.Load() != 0 || direct.called.Load() != 0 {
+		t.Fatalf("unexpected fallback calls after cancel: http=%d direct=%d", httpd.called.Load(), direct.called.Load())
+	}
+}
+
+func TestDialTCPAutoWithNonComparableDirectDialer(t *testing.T) {
+	l, err := NewLocalListener(":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("auto"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	l.directDialer = dialerFunc(func(network, addr string) (net.Conn, error) {
+		calls++
+		return nil, errBadDialer
+	})
+
+	if _, err := l.dialTCP("127.0.0.1:1"); err == nil {
+		t.Fatal("dialTCP() unexpectedly succeeded")
+	}
+	if calls != 1 {
+		t.Fatalf("direct dialer called %d times, want 1", calls)
+	}
+}
+
+func TestConfigureHTTPProxyURLAndAuth(t *testing.T) {
+	l, err := NewLocalListener(":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.ConfigureHTTPProxy("http://alice:secret@127.0.0.1:8080"); err != nil {
+		t.Fatalf("ConfigureHTTPProxy(URL) error = %v", err)
+	}
+	d, ok := l.httpProxyDialer.(*httpDialer)
+	if !ok {
+		t.Fatalf("httpProxyDialer = %T, want *httpDialer", l.httpProxyDialer)
+	}
+	if d.host != "127.0.0.1:8080" || !d.isAuth || d.username != "alice" || d.password != "secret" ||
+		!strings.HasPrefix(d.authHeader, "Proxy-Authorization: Basic ") {
+		t.Fatalf("unexpected httpDialer config: %+v", d)
+	}
+	if err := l.ConfigureHTTPProxy("https://127.0.0.1:8443"); err == nil {
+		t.Fatal("ConfigureHTTPProxy(https://) unexpectedly succeeded")
 	}
 }

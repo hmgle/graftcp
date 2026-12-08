@@ -45,9 +45,9 @@ sudo make install
 
 ```console
 $ ./local/graftcp --help
-Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp] [--dns-server value] [--enable-debug-log] [--enable-dns] [--enable-udp] [--http_proxy value] [--select_proxy_mode value] [--socks5 value] [--socks5_password value] [--socks5_username value] [-u value] [--version] [-w value] [parameters ...]
+Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp] [--dns-server value] [--enable-debug-log] [--enable-dns] [--enable-udp] [--http_proxy value] [--ignore-local] [--select_proxy_mode value] [--socks5 value] [--socks5_password value] [--socks5_username value] [-u value] [--version] [-w value] [parameters ...]
  -b, --blackip-file=value
-                    The IP in black-ip-file will connect direct
+                    Destinations in the black-ip-file connect directly
      --config=value
                     Path to the configuration file
      --disable-dns  Disable DNS proxy
@@ -60,10 +60,13 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
      --enable-udp   Enable generic UDP proxy
  -h, --help         Display this help and exit
      --http_proxy=value
-                    http proxy address, e.g.: 127.0.0.1:8080
+                    HTTP proxy address, e.g.: 127.0.0.1:8080 or
+                    http://user:pass@127.0.0.1:8080
+     --ignore-local
+                    Ignore loopback and unspecified local destinations (default)
  -n, --not-ignore-local
-                    Connecting to local is not changed by default, this option
-                    will redirect it to SOCKS5
+                    Redirect loopback and unspecified local destinations through
+                    the proxy as well
      --select_proxy_mode=value
                     Set the mode for select a proxy [auto | random |
                     only_http_proxy | only_socks5 | direct] [auto]
@@ -78,8 +81,8 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
                     Run command as USERNAME handling setuid and/or setgid
      --version      Print version information
  -w, --whiteip-file=value
-                    Only redirect the connect that destination ip in the
-                    white-ip-file to SOCKS5
+                    Only redirect traffic whose destination IP is in the
+                    white-ip-file
 ```
 
 示例：
@@ -100,8 +103,8 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
 `graftcp` 按下面顺序查找配置文件：
 
 1. `--config` 指定的文件
-2. `$(dirname $0)/graftcp.conf`
-3. `$(dirname $0)/mgraftcp.conf`
+2. `<可执行文件所在目录>/graftcp.conf`（解析符号链接后的实际二进制目录）
+3. `<可执行文件所在目录>/mgraftcp.conf`
 4. `$XDG_CONFIG_HOME/graftcp/graftcp.conf`
 5. `$XDG_CONFIG_HOME/mgraftcp/mgraftcp.conf`
 6. `$HOME/.config/graftcp/graftcp.conf`
@@ -111,7 +114,7 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
 
 示例配置见 [`example-graftcp.conf`](./example-graftcp.conf)。[`example-mgraftcp.conf`](./example-mgraftcp.conf) 作为别名名称的兼容示例保留。
 
-配置项与命令行参数一一对应：`dns_proxy = true` -> `--enable-dns`，`udp_proxy = true` -> `--enable-udp`，`ignore_local = false` -> `--not-ignore-local`。命令行参数会覆盖配置文件。
+配置项与命令行参数一一对应：`dns_proxy = true` -> `--enable-dns`，`udp_proxy = true` -> `--enable-udp`，`ignore_local = false` -> `--not-ignore-local`（可用 `--ignore-local` 覆盖），`enable_debug_log = true` -> `--enable-debug-log`。命令行参数会覆盖配置文件；未知键或非法值会在 stderr 输出警告。
 
 ## 工作原理
 
@@ -133,13 +136,13 @@ Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp]
 - 仍然受 `ptrace(2)` 权限限制；如果跟踪失败，请检查 Yama `ptrace_scope`、能力集或是否需要 root。
 - 如果子进程创建事件丢失，或并发 fork 报告了复用的 PID 导致无法确认创建者，graftcp 会发出告警并恢复子进程。通过继承的 socket 发起的连接可能绕过重定向。使用 `CLONE_FILES` 时，内核仍共享描述符表，但 graftcp 会分别跟踪各任务。一个任务使用另一个任务新建的 socket 时可能漏掉重定向，描述符复用后也可能按旧的 socket 类型处理。
 - 在支持的内核上，`graftcp` 会安装 seccomp-BPF 过滤器，使只有 socket 相关 syscall 才陷入 tracer，从而降低跟踪开销；在不支持 seccomp 过滤的内核上则回退为对每个 syscall 停点。该行为自动生效，无需配置。
-- 默认忽略本地目标地址；如果希望本地连接也走代理，使用 `--not-ignore-local`。
-- DNS 代理默认关闭；使用 `--enable-dns` 启用 UDP/53 DNS-over-TCP 路径，使用 `--dns-server` 指定上游服务器。
+- 默认忽略回环与未指定本地目标地址（`127.0.0.0/8`、`0.0.0.0`、`::1`、`::/128`）；RFC 1918 私网网段（如 `10.0.0.0/8`、`192.168.0.0/16`）默认不忽略，如需直连请写入 `--blackip-file`。如果希望回环与未指定地址也走代理，使用 `--not-ignore-local`。`--blackip-file` 与 `--whiteip-file` 均支持 `#` 注释与前后空白。
+- DNS 代理默认关闭；使用 `--enable-dns` 启用 UDP/53 DNS-over-TCP 路径，使用 `--dns-server` 指定上游服务器。启用后，UDP/53 改写优先于 `--blackip-file` / `--whiteip-file` 生效，以确保 `127.0.0.53:53` 等本机 stub resolver 查询也能被代理。
 - 通用 UDP 代理默认关闭；使用 `--enable-udp` 启用。
 - 通用 UDP 在成功执行 `connect()` 或使用 cork 发送后，内核可能保留目的地址。即使 socket 已关闭，相应映射仍保留到 graftcp 退出。graftcp 观察到 socket 启用 `UDP_CORK` 后，即使随后关闭 cork，也会保留该 socket 后续发送使用的映射。内核可能已发送数据却未能回写 `msg_len`，因此 `sendmmsg()` 部分成功时，使用 cork 的批次可能多保留一条映射。长时间运行的命令如果以这种方式访问大量不同的 IP:port，映射会累积。空闲清理仅扫描临时路由。
-- HTTP 代理模式不支持通用 UDP。`auto` 会优先尝试 SOCKS5 UDP，失败时回退 direct UDP；`only_http_proxy` 会拒绝通用 UDP session。
+- HTTP 代理模式支持 `host:port` 或 `http://[user:pass@]host:port`（不支持连向代理的 `https://` TLS），且不支持通用 UDP。`auto` 会优先尝试 SOCKS5 UDP，失败时回退 direct UDP；`only_http_proxy` 会拒绝通用 UDP session。
 - SOCKS5 可以使用 TCP endpoint（`127.0.0.1:1080`），也可以用 Unix socket endpoint（`unix:/path/tor.sock` 或 `/path/tor.sock`）承载 TCP CONNECT 流量。SOCKS5 UDP ASSOCIATE 仍然要求 TCP SOCKS5 endpoint。
-- 当 `--socks5` 和 `--http_proxy` 都没有配置时，graftcp 会回退到 SOCKS5 `127.0.0.1:1080`。只要配置了任意一个代理，这个隐含默认值就不再生效，因此单独使用 `--http_proxy` 时不会去连接任何 SOCKS5 endpoint。
+- 当 `--socks5` 和 `--http_proxy` 都没有配置且模式不是 `direct` 时，graftcp 会回退到 SOCKS5 `127.0.0.1:1080`。配置任意代理或使用 `direct` 模式都会禁用该隐含默认值，因此单独使用 `--http_proxy` 时不会连接 SOCKS5，`direct` 模式也无需解析代理地址。
 - 同时启用 DNS 和通用 UDP 时，UDP/53 优先走 DNS-over-TCP 路径。
 - 配置文件支持代理地址和常见路由选项；命令行参数仍然覆盖配置文件。
 - TCP 和通用 UDP syscall 地址缓冲区会在 `connect()` / `sendto()` / `sendmsg()` / `sendmmsg()` 返回后 best-effort 恢复；DNS proxy 改写会保留下来，以兼容 resolver 的来源地址校验。如果客户端强依赖 `recvfrom()` 返回原始远端地址，透明性仍可能不完整。

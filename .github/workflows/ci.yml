@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: local/go.mod
+          cache-dependency-path: local/go.sum
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make gcc ripgrep strace
+
+      - name: Check formatting and static analysis
+        run: |
+          unformatted="$(gofmt -l local/)"
+          if [[ -n "$unformatted" ]]; then
+            echo "Unformatted Go files:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+          for f in graftcp.c util.c ptrace-ops.c cidr-trie.c cidr-trie_test.c socket-table_test.c ptrace-ops_test.c reaped-child_test.c; do
+            gcc -Wall -Wextra -Wshadow -Wstrict-aliasing=2 -O2 -fsyntax-only "$f"
+          done
+          make libgraftcp.a
+          go -C local vet ./...
+
+      - name: Build and run tests
+        run: |
+          make
+          make test
+          CGO_ENABLED=1 go -C local test -race -count=1 ./...
+
+      - name: Run build configuration tests
+        run: bash scripts/test-build-config.sh
