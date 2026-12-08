@@ -3,6 +3,7 @@ package local
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"syscall"
@@ -204,6 +205,8 @@ type failingUDPWrite struct {
 	started chan struct{}
 	release chan struct{}
 }
+
+func (f *failingUDPWrite) Start() {}
 
 func (f *failingUDPWrite) Write([]byte) error {
 	close(f.started)
@@ -412,5 +415,41 @@ func TestUDPProxyReplyRefreshesSessionIdleTime(t *testing.T) {
 	proxy.mu.RUnlock()
 	if remaining != 1 {
 		t.Fatalf("reply did not refresh session idle time: remaining = %d, want 1", remaining)
+	}
+}
+
+func (p *UDPProxy) handlePacket(clientAddr *net.UDPAddr, tokenIP net.IP, payload []byte) {
+	token, ok := ipToToken(tokenIP)
+	if !ok {
+		return
+	}
+	dest, ok := p.local.udpRoutes.LookupToken(token)
+	if !ok {
+		return
+	}
+	ap := clientAddr.AddrPort()
+	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	p.handlePacketResolved(client, token, dest, payload, 0, len(payload))
+}
+
+func (p *UDPProxy) getSession(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (*udpSession, error) {
+	token, _ := ipToToken(tokenIP)
+	dest, err := netip.ParseAddrPort(destAddr)
+	if err != nil {
+		return nil, err
+	}
+	ap := clientAddr.AddrPort()
+	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	return p.getSessionAddrPort(client, token, dest)
+}
+
+func makeUDPSessionKey(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) udpSessionKey {
+	client := clientAddr.AddrPort()
+	token, _ := ipToToken(tokenIP)
+	dest, _ := netip.ParseAddrPort(destAddr)
+	return udpSessionKey{
+		client: netip.AddrPortFrom(client.Addr().Unmap(), client.Port()),
+		token:  token,
+		dest:   dest,
 	}
 }

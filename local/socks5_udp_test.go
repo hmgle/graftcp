@@ -2,6 +2,7 @@ package local
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -242,6 +243,21 @@ func (s *fakeSocks5UDPServer) serveTCP(t *testing.T, response []byte) {
 		return
 	}
 	_, _ = io.Copy(io.Discard, conn)
+}
+
+func encodeSocks5UDPDatagram(dest *net.UDPAddr, payload []byte) ([]byte, error) {
+	if dest == nil {
+		return nil, fmt.Errorf("nil SOCKS5 UDP destination")
+	}
+	var header [22]byte
+	n, err := encodeSocks5UDPHeader(dest.AddrPort(), header[:])
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, n+len(payload))
+	copy(out, header[:n])
+	copy(out[n:], payload)
+	return out, nil
 }
 
 func (s *fakeSocks5UDPServer) serveUDP(t *testing.T, response []byte) {

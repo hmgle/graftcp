@@ -188,11 +188,9 @@ void close_tracked_range(struct proc_info *pinfp, unsigned int first,
 void close_exec_sockets(struct proc_info *pinfp);
 struct tracked_socket *find_tracked_socket(const struct proc_info *pinfp, int fd);
 bool is_tracked_socket_fd(struct proc_info *pinfp, int fd);
-bool is_tracked_stream_socket_fd(struct proc_info *pinfp, int fd);
 bool is_tracked_dgram_socket_fd(struct proc_info *pinfp, int fd);
 void untrack_socket_fd(struct proc_info *pinfp, int fd);
 void mark_socket_may_cork(struct proc_info *pinfp, int fd);
-bool socket_may_cork(struct proc_info *pinfp, int fd);
 bool tracked_socket_may_cork(const struct tracked_socket *sock);
 unsigned int tracked_socket_count(const struct proc_info *pinfp);
 bool tracked_socket_table_shared(const struct proc_info *pinfp);

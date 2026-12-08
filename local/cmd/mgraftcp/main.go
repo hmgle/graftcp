@@ -107,9 +107,11 @@ func clientTrace() int {
 	return int(C.client_trace())
 }
 
-var version = "v0.10.0"
-
-var cfg = defaultConfig()
+var (
+	version   = "v0.10.0"
+	appLogger = local.NewStderrLogger()
+	cfg       = defaultConfig()
+)
 
 func init() {
 	cfg.registerFlags()

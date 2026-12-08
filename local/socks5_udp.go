@@ -84,16 +84,18 @@ func (l *Local) newSocks5UDPForwarder(proxy *UDPProxy, session *udpSession) (udp
 	if err != nil {
 		return nil, err
 	}
-	forwarder := &socks5UDPForwarder{
+	return &socks5UDPForwarder{
 		proxy:       proxy,
 		session:     session,
 		header:      header,
 		headerLen:   headerLen,
 		association: association,
-	}
-	go forwarder.watchControl()
-	go forwarder.readLoop()
-	return forwarder, nil
+	}, nil
+}
+
+func (f *socks5UDPForwarder) Start() {
+	go f.watchControl()
+	go f.readLoop()
 }
 
 func (f *socks5UDPForwarder) Write(payload []byte) error {
@@ -426,21 +428,6 @@ func readSocks5Address(r io.Reader, atyp byte) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported SOCKS5 address type %d", atyp)
 	}
-}
-
-func encodeSocks5UDPDatagram(dest *net.UDPAddr, payload []byte) ([]byte, error) {
-	if dest == nil {
-		return nil, fmt.Errorf("nil SOCKS5 UDP destination")
-	}
-	var header [22]byte
-	n, err := encodeSocks5UDPHeader(dest.AddrPort(), header[:])
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, n+len(payload))
-	copy(out, header[:n])
-	copy(out[n:], payload)
-	return out, nil
 }
 
 // The returned payload shares the packet's backing array.

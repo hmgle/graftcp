@@ -413,7 +413,7 @@ func TestTracerInheritsSocketWhenChildStopsFirst(t *testing.T) {
 
 func TestTracerKeepsRootStatusAfterWorkerESRCH(t *testing.T) {
 	if runtime.GOARCH != "amd64" {
-		t.Skip("the probe targets x86-64 PTRACE_PEEKUSER register reads")
+		t.Skip("the probe hooks PTRACE_GET_SYSCALL_INFO with an x86-64 PTRACE_PEEKUSER fallback")
 	}
 
 	for _, operation := range []string{"socket", "dup", "fcntl", "sendto", "sendmmsg"} {

@@ -157,7 +157,7 @@ int main(int argc, char **argv)
 			return 2;
 		if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0)
 			return 3;
-		if (sendmmsg(fd, batch, 2, 0) != 2)
+		if (syscall(SYS_sendmmsg, fd, batch, 2, 0) != 2)
 			return 4;
 		if (!IN6_IS_ADDR_LOOPBACK(&dst_native.sin6_addr) ||
 		    !IN6_IS_ADDR_V4MAPPED(&dst_mapped.sin6_addr))
@@ -196,7 +196,7 @@ int main(int argc, char **argv)
 			parts[i].iov_len = 1;
 			batch[i] = to(&dst, &parts[i]);
 		}
-		if (sendmmsg(fd, batch, 16, 0) != 16)
+		if (syscall(SYS_sendmmsg, fd, batch, 16, 0) != 16)
 			return 2;
 		if (memcmp(&dst, &orig, sizeof(dst)) != 0)
 			return 3;
@@ -209,18 +209,18 @@ int main(int argc, char **argv)
 
 	if (argc == 2 && strcmp(argv[1], "dns") == 0) {
 		/* Without generic UDP, a MSG_MORE batch needs no rewrite. */
-		if (sendmmsg(fd, msgs, 2, MSG_MORE) != 2 || send(fd, buf, 1, 0) != 1)
+		if (syscall(SYS_sendmmsg, fd, msgs, 2, MSG_MORE) != 2 || send(fd, buf, 1, 0) != 1)
 			return 1;
 		/* A DNS destination stays rewritten to match the reply source. */
 		msgs[0] = to(&dns, &small);
-		if (sendmmsg(fd, msgs, 1, 0) != 1 ||
+		if (syscall(SYS_sendmmsg, fd, msgs, 1, 0) != 1 ||
 		    recvfrom(fd, buf, 1, 0, (struct sockaddr *)&from, &fromlen) != 1 ||
 		    from.sin_port != dns.sin_port)
 			return 2;
 		return 0;
 	}
 
-	if (sendmmsg(fd, msgs, 0, 0) != 0)
+	if (syscall(SYS_sendmmsg, fd, msgs, 0, 0) != 0)
 		return 1;
 	/* The kernel ignores the upper bits of vlen: c must stay unregistered. */
 	msgs[1] = to(&c, &small);
@@ -232,20 +232,20 @@ int main(int argc, char **argv)
 	    setsockopt(fd, IPPROTO_UDP, UDP_CORK, &off, sizeof(off)) < 0)
 		return 3;
 	/* Shared buffers and a partial send: the last datagram is too large. */
-	if (sendmmsg(fd, msgs, 4, 0) != 3 || !RESTORED())
+	if (syscall(SYS_sendmmsg, fd, msgs, 4, 0) != 3 || !RESTORED())
 		return 4;
 	/* The unsent message has its own buffer and can be retried once it fits. */
 	msgs[3].msg_hdr.msg_iov = &small;
-	if (sendmmsg(fd, msgs + 3, 1, 0) != 1 || !RESTORED())
+	if (syscall(SYS_sendmmsg, fd, msgs + 3, 1, 0) != 1 || !RESTORED())
 		return 5;
 	/* A rejected MSG_MORE batch must not pin its destination. */
 	msgs[0] = to(&c, &oversized);
-	if (sendmmsg(fd, msgs, 1, MSG_MORE) != -1 || !RESTORED())
+	if (syscall(SYS_sendmmsg, fd, msgs, 1, MSG_MORE) != -1 || !RESTORED())
 		return 6;
 	/* A short MSG_MORE batch may have queued the message it stopped at. */
 	msgs[0] = to(&e, &small);
 	msgs[1] = to(&f, &oversized);
-	if (sendmmsg(fd, msgs, 2, MSG_MORE) != 1)
+	if (syscall(SYS_sendmmsg, fd, msgs, 2, MSG_MORE) != 1)
 		return 7;
 	return 0;
 }

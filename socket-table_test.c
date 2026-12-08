@@ -18,6 +18,18 @@ static int failures;
 		}								\
 	} while (0)
 
+static bool is_stream_fd(const struct proc_info *pinfp, int fd)
+{
+	struct tracked_socket *sock = find_tracked_socket(pinfp, fd);
+
+	return sock != NULL && (sock->type & SOCK_TYPE_MASK) == SOCK_STREAM;
+}
+
+static bool fd_may_cork(const struct proc_info *pinfp, int fd)
+{
+	return tracked_socket_may_cork(find_tracked_socket(pinfp, fd));
+}
+
 static void test_basic_and_swap_remove(void)
 {
 	struct proc_info *p = alloc_proc_info(100);
@@ -40,7 +52,7 @@ static void test_basic_and_swap_remove(void)
 		CHECK((s != NULL) == expected, "fd %d presence mismatch", fd);
 		if (expected && s != NULL) {
 			CHECK(s->fd == fd, "fd %d stored as %d", fd, s->fd);
-			CHECK(is_tracked_stream_socket_fd(p, fd) == ((fd & 1) != 0),
+			CHECK(is_stream_fd(p, fd) == ((fd & 1) != 0),
 			      "fd %d stream type mismatch", fd);
 			CHECK(is_tracked_dgram_socket_fd(p, fd) == ((fd & 1) == 0),
 			      "fd %d dgram type mismatch", fd);
@@ -65,18 +77,18 @@ static void test_high_fds_and_ranges(void)
 	CHECK(track_socket_fd(p, 1000000, SOCK_STREAM) == 0, "track high 1000000");
 	CHECK(track_socket_fd(p, 500, SOCK_DGRAM) == 0, "track mid 500");
 
-	CHECK(is_tracked_stream_socket_fd(p, 5), "low 5 missing");
+	CHECK(is_stream_fd(p, 5), "low 5 missing");
 	CHECK(is_tracked_dgram_socket_fd(p, 500), "mid 500 missing");
 	CHECK(is_tracked_dgram_socket_fd(p, 70000), "high 70000 missing");
-	CHECK(is_tracked_stream_socket_fd(p, 1000000), "high 1000000 missing");
+	CHECK(is_stream_fd(p, 1000000), "high 1000000 missing");
 	CHECK(!is_tracked_socket_fd(p, 70001), "high 70001 false positive");
 
 	close_tracked_range(p, 400, 80000, true);
 	close_exec_sockets(p);
-	CHECK(is_tracked_stream_socket_fd(p, 5), "low 5 wrongly closed");
+	CHECK(is_stream_fd(p, 5), "low 5 wrongly closed");
 	CHECK(!is_tracked_socket_fd(p, 500), "mid 500 survived cloexec");
 	CHECK(!is_tracked_socket_fd(p, 70000), "high 70000 survived cloexec");
-	CHECK(is_tracked_stream_socket_fd(p, 1000000), "high 1000000 wrongly closed");
+	CHECK(is_stream_fd(p, 1000000), "high 1000000 wrongly closed");
 
 	close_tracked_range(p, 0, UINT_MAX, false);
 	CHECK(tracked_socket_count(p) == 0, "range close left %u", tracked_socket_count(p));
@@ -100,18 +112,18 @@ static void test_share_clone_and_cork(void)
 	CHECK(tracked_socket_table_shared(parent) && tracked_socket_table_shared(thread),
 	      "table should be shared");
 	CHECK(track_socket_fd(thread, 11, SOCK_STREAM) == 0, "track 11 in thread");
-	CHECK(is_tracked_stream_socket_fd(parent, 11), "parent did not see thread fd");
+	CHECK(is_stream_fd(parent, 11), "parent did not see thread fd");
 
 	CHECK(copy_tracked_sockets(child, parent) == 0, "copy to child");
 	CHECK(!tracked_socket_table_shared(child), "child table should be private");
 	mark_socket_may_cork(child, 80000);
-	CHECK(socket_may_cork(parent, 10), "cork state should share across fork+dup");
+	CHECK(fd_may_cork(parent, 10), "cork state should share across fork+dup");
 
 	CHECK(unshare_tracked_sockets(thread) == 0, "unshare thread");
 	CHECK(!tracked_socket_table_shared(parent) && !tracked_socket_table_shared(thread),
 	      "tables should be unshared");
 	untrack_socket_fd(thread, 11);
-	CHECK(is_tracked_stream_socket_fd(parent, 11), "parent lost fd after unshare");
+	CHECK(is_stream_fd(parent, 11), "parent lost fd after unshare");
 	CHECK(!is_tracked_socket_fd(thread, 11), "thread kept untracked fd");
 
 	set_socket_cloexec(child, 10, true);
@@ -143,7 +155,7 @@ static void test_pending_dup_snapshot_survives_close(void)
 
 	CHECK(is_tracked_dgram_socket_fd(p, 15), "duplicated fd 15 lost after oldfd close");
 	mark_socket_may_cork(sibling, 15);
-	CHECK(socket_may_cork(p, 15), "cork state missing on snapshot-applied fd");
+	CHECK(fd_may_cork(p, 15), "cork state missing on snapshot-applied fd");
 
 	/* Snapshot cleared cleanly if tracee retires before EXIT_DUP finishes. */
 	p->exit_op = EXIT_DUP;

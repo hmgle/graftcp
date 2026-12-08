@@ -41,6 +41,7 @@ func putUDPBuf(p *[]byte) {
 }
 
 type udpForwarder interface {
+	Start()
 	Write([]byte) error
 	Close() error
 }
@@ -305,24 +306,6 @@ func (p *UDPProxy) serve() {
 	}
 }
 
-func (p *UDPProxy) handlePacket(clientAddr *net.UDPAddr, tokenIP net.IP, payload []byte) {
-	token, ok := ipToToken(tokenIP)
-	if !ok {
-		return
-	}
-	dest, ok := p.local.udpRoutes.LookupToken(token)
-	if !ok {
-		if logEnabled() {
-			log.Errorf("UDP proxy route lookup failed for token %s from %s",
-				tokenIP.String(), clientAddr.String())
-		}
-		return
-	}
-	ap := clientAddr.AddrPort()
-	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	p.handlePacketResolved(client, token, dest, payload, 0, len(payload))
-}
-
 func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, dest netip.AddrPort, buf []byte, headroom, payloadLen int) {
 	session, err := p.getSessionAddrPort(client, token, dest)
 	if err != nil {
@@ -348,17 +331,6 @@ func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, des
 		}
 		p.removeSession(session)
 	}
-}
-
-func (p *UDPProxy) getSession(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (*udpSession, error) {
-	token, _ := ipToToken(tokenIP)
-	dest, err := netip.ParseAddrPort(destAddr)
-	if err != nil {
-		return nil, err
-	}
-	ap := clientAddr.AddrPort()
-	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	return p.getSessionAddrPort(client, token, dest)
 }
 
 func (p *UDPProxy) getSessionAddrPort(client netip.AddrPort, token uint32, dest netip.AddrPort) (*udpSession, error) {
@@ -439,7 +411,9 @@ func (p *UDPProxy) initSession(session *udpSession) {
 
 	if err != nil {
 		p.removeSession(session)
+		return
 	}
+	forwarder.Start()
 }
 
 func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.AddrPort) error {
@@ -532,13 +506,15 @@ func newDirectUDPForwarder(proxy *UDPProxy, session *udpSession) (udpForwarder, 
 	if err != nil {
 		return nil, fmt.Errorf("dial UDP destination %q: %w", session.dest.String(), err)
 	}
-	f := &directUDPForwarder{
+	return &directUDPForwarder{
 		proxy:   proxy,
 		session: session,
 		conn:    conn,
-	}
+	}, nil
+}
+
+func (f *directUDPForwarder) Start() {
 	go f.readLoop()
-	return f, nil
 }
 
 func (f *directUDPForwarder) Write(payload []byte) error {
@@ -575,17 +551,6 @@ func (f *directUDPForwarder) readLoop() {
 			}
 			return
 		}
-	}
-}
-
-func makeUDPSessionKey(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) udpSessionKey {
-	client := clientAddr.AddrPort()
-	token, _ := ipToToken(tokenIP)
-	dest, _ := netip.ParseAddrPort(destAddr)
-	return udpSessionKey{
-		client: netip.AddrPortFrom(client.Addr().Unmap(), client.Port()),
-		token:  token,
-		dest:   dest,
 	}
 }
 

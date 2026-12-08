@@ -335,3 +335,86 @@ func TestDNSProxyCloseCancelsInFlightDial(t *testing.T) {
 		t.Fatal("DNSProxy.Close() did not cancel in-flight dial")
 	}
 }
+
+func TestDNSProxyTieredBuffersLargeQueryAndResponse(t *testing.T) {
+	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+
+	largeResp := make([]byte, dnsSmallBufSize+1024)
+	for i := range largeResp {
+		largeResp[i] = byte(i*31 + 7)
+	}
+	smallResp := []byte{0xde, 0xad, 0xbe, 0xef}
+
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var lenBuf [2]byte
+		for range 2 {
+			if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+				return
+			}
+			qlen := int(binary.BigEndian.Uint16(lenBuf[:]))
+			q := make([]byte, qlen)
+			if _, err := io.ReadFull(conn, q); err != nil {
+				return
+			}
+			resp := smallResp
+			if qlen > dnsSmallBufSize {
+				resp = largeResp
+			}
+			binary.BigEndian.PutUint16(lenBuf[:], uint16(len(resp)))
+			_, _ = conn.Write(lenBuf[:])
+			_, _ = conn.Write(resp)
+		}
+	}()
+
+	l, err := NewLocal(":0", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetSelectMode("direct"); err != nil {
+		t.Fatal(err)
+	}
+	proxy, port, err := l.StartDNSProxy(upstream.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	client, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// 1. Small query -> small response (uses small buffer tier).
+	if _, err := client.Write([]byte{0x01, 0x02, 0x03, 0x04}); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, len(largeResp)+64)
+	n, err := client.Read(buf)
+	if err != nil || string(buf[:n]) != string(smallResp) {
+		t.Fatalf("small DNS response = %x, %v, want %x", buf[:n], err, smallResp)
+	}
+
+	// 2. Oversized query (> dnsSmallBufSize) -> oversized response (> dnsSmallBufSize).
+	largeQuery := make([]byte, dnsSmallBufSize+256)
+	largeQuery[0] = 0xaa
+	largeQuery[len(largeQuery)-1] = 0x55
+	if _, err := client.Write(largeQuery); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = client.Read(buf)
+	if err != nil || n != len(largeResp) || string(buf[:n]) != string(largeResp) {
+		t.Fatalf("large DNS response len = %d, err = %v, want len %d", n, err, len(largeResp))
+	}
+}

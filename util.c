@@ -219,21 +219,11 @@ bool is_tracked_socket_fd(struct proc_info *pinfp, int fd)
 	return find_tracked_socket(pinfp, fd) != NULL;
 }
 
-static bool is_tracked_socket_type(struct proc_info *pinfp, int fd, int type)
+bool is_tracked_dgram_socket_fd(struct proc_info *pinfp, int fd)
 {
 	struct tracked_socket *sock = find_tracked_socket(pinfp, fd);
 
-	return sock != NULL && (sock->type & SOCK_TYPE_MASK) == type;
-}
-
-bool is_tracked_stream_socket_fd(struct proc_info *pinfp, int fd)
-{
-	return is_tracked_socket_type(pinfp, fd, SOCK_STREAM);
-}
-
-bool is_tracked_dgram_socket_fd(struct proc_info *pinfp, int fd)
-{
-	return is_tracked_socket_type(pinfp, fd, SOCK_DGRAM);
+	return sock != NULL && (sock->type & SOCK_TYPE_MASK) == SOCK_DGRAM;
 }
 
 void mark_socket_may_cork(struct proc_info *pinfp, int fd)
@@ -247,11 +237,6 @@ void mark_socket_may_cork(struct proc_info *pinfp, int fd)
 bool tracked_socket_may_cork(const struct tracked_socket *sock)
 {
 	return sock != NULL && sock->udp != NULL && sock->udp->may_cork;
-}
-
-bool socket_may_cork(struct proc_info *pinfp, int fd)
-{
-	return tracked_socket_may_cork(find_tracked_socket(pinfp, fd));
 }
 
 unsigned int tracked_socket_count(const struct proc_info *pinfp)
