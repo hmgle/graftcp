@@ -15,8 +15,10 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"unsafe"
 
 	"github.com/hmgle/graftcp/local"
@@ -178,6 +180,12 @@ func main() {
 	if udpProxy != nil {
 		udpProxy.Start()
 	}
+
+	// Let interactive tracees (e.g. shells) handle foreground Ctrl+C instead
+	// of killing the tracer and SIGKILLing the tracee via PTRACE_O_EXITKILL.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT)
+	defer signal.Stop(sigCh)
 
 	retCode = clientTrace()
 	if retCode < 0 {

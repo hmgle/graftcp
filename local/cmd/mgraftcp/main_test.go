@@ -435,3 +435,104 @@ func TestTracerKeepsRootStatusAfterWorkerESRCH(t *testing.T) {
 		})
 	}
 }
+
+func TestTracerPreservesInteractiveSIGINT(t *testing.T) {
+	t.Run("trapped_by_shell", func(t *testing.T) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		defer writer.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], startupHelperTest, "--", "--",
+			"/bin/sh", "-c", `trap 'printf C; exit 42' INT; printf R; read -r line`)
+		cmd.Env = append(os.Environ(), startupHelperEnv)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Stdout = writer
+		cmd.Stderr = os.Stderr
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stdin.Close()
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cmd.ProcessState == nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				_ = cmd.Wait()
+			}
+		}()
+		writer.Close()
+
+		if err := reader.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var ready [1]byte
+		if _, err := io.ReadFull(reader, ready[:]); err != nil || ready[0] != 'R' {
+			t.Fatalf("waiting for shell readiness: got %q, err %v", ready, err)
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err != nil {
+			t.Fatalf("Kill(-pgid, SIGINT): %v", err)
+		}
+		var caught [1]byte
+		if _, err := io.ReadFull(reader, caught[:]); err != nil || caught[0] != 'C' {
+			t.Fatalf("expected shell SIGINT trap output 'C', got %q, err %v", caught, err)
+		}
+		err = cmd.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
+			t.Fatalf("graftcp exited with %v, want trapped shell exit code 42", err)
+		}
+	})
+
+	t.Run("default_disposition", func(t *testing.T) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		defer writer.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], startupHelperTest, "--", "--",
+			"/bin/sh", "-c", `printf R; exec sleep 30`)
+		cmd.Env = append(os.Environ(), startupHelperEnv)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Stdout = writer
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cmd.ProcessState == nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				_ = cmd.Wait()
+			}
+		}()
+		writer.Close()
+
+		if err := reader.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var ready [1]byte
+		if _, err := io.ReadFull(reader, ready[:]); err != nil || ready[0] != 'R' {
+			t.Fatalf("waiting for sleep readiness: got %q, err %v", ready, err)
+		}
+		// Give exec sleep a brief moment after printf R.
+		time.Sleep(50 * time.Millisecond)
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err != nil {
+			t.Fatalf("Kill(-pgid, SIGINT): %v", err)
+		}
+		err = cmd.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 130 {
+			t.Fatalf("graftcp exited with %v, want 130 (128+SIGINT)", err)
+		}
+	})
+}
