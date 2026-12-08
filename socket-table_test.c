@@ -124,11 +124,39 @@ static void test_share_clone_and_cork(void)
 	      find_proc_info(202) == NULL, "free_all_proc_info left entries");
 }
 
+static void test_pending_dup_snapshot_survives_close(void)
+{
+	struct proc_info *p = alloc_proc_info(300);
+	struct proc_info *sibling = alloc_proc_info(301);
+	CHECK(p && sibling, "alloc_proc_info failed");
+
+	share_tracked_sockets(sibling, p);
+	CHECK(track_socket_fd(p, 12, SOCK_DGRAM) == 0, "track 12");
+	p->exit_op = EXIT_DUP;
+	snapshot_pending_dup_socket(p, 12);
+	/* Simulate sibling closing oldfd before dup exits. */
+	untrack_socket_fd(sibling, 12);
+	CHECK(!is_tracked_socket_fd(p, 12), "fd 12 still tracked after close");
+	CHECK(apply_pending_dup_snapshot(p, 15) == 0, "apply dup snapshot to 15");
+	clear_pending_dup_snapshot(p);
+	p->exit_op = EXIT_NONE;
+
+	CHECK(is_tracked_dgram_socket_fd(p, 15), "duplicated fd 15 lost after oldfd close");
+	mark_socket_may_cork(sibling, 15);
+	CHECK(socket_may_cork(p, 15), "cork state missing on snapshot-applied fd");
+
+	/* Snapshot cleared cleanly if tracee retires before EXIT_DUP finishes. */
+	p->exit_op = EXIT_DUP;
+	snapshot_pending_dup_socket(p, 15);
+	free_all_proc_info();
+}
+
 int main(void)
 {
 	test_basic_and_swap_remove();
 	test_high_fds_and_ranges();
 	test_share_clone_and_cork();
+	test_pending_dup_snapshot_survives_close();
 
 	if (failures != 0) {
 		fprintf(stderr, "%d socket-table test(s) failed\n", failures);

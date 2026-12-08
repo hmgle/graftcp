@@ -161,6 +161,47 @@ int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 	return set_tracked_socket(dst, socket);
 }
 
+void snapshot_pending_dup_socket(struct proc_info *pinfp, int oldfd)
+{
+	struct tracked_socket *sock;
+
+	if (pinfp == NULL)
+		return;
+	pinfp->pending.dup.has_snapshot = false;
+	pinfp->pending.dup.type = 0;
+	pinfp->pending.dup.udp = NULL;
+	sock = find_tracked_socket(pinfp, oldfd);
+	if (sock == NULL)
+		return;
+	pinfp->pending.dup.has_snapshot = true;
+	pinfp->pending.dup.type = sock->type;
+	pinfp->pending.dup.udp = sock->udp;
+	if (sock->udp != NULL)
+		sock->udp->refs++;
+}
+
+int apply_pending_dup_snapshot(struct proc_info *pinfp, int newfd)
+{
+	struct tracked_socket socket;
+
+	if (pinfp == NULL || newfd < 0 || !pinfp->pending.dup.has_snapshot)
+		return 0;
+	socket.fd = newfd;
+	socket.type = pinfp->pending.dup.type;
+	socket.udp = pinfp->pending.dup.udp;
+	return set_tracked_socket(pinfp, socket);
+}
+
+void clear_pending_dup_snapshot(struct proc_info *pinfp)
+{
+	if (pinfp == NULL || pinfp->exit_op != EXIT_DUP ||
+	    !pinfp->pending.dup.has_snapshot)
+		return;
+	release_udp_socket_state(pinfp->pending.dup.udp);
+	pinfp->pending.dup.udp = NULL;
+	pinfp->pending.dup.has_snapshot = false;
+}
+
 struct tracked_socket *find_tracked_socket(const struct proc_info *pinfp, int fd)
 {
 	int idx;
@@ -442,6 +483,7 @@ void free_proc_info(struct proc_info *p)
 	assert(p->batch_restore_count == 0 &&
 	       !(p->exit_op == EXIT_SOCKADDR_RESTORE &&
 		 p->pending.sockaddr.udp_token != 0));
+	clear_pending_dup_snapshot(p);
 	del_proc_info(p);
 	release_socket_table(p->files);
 	free(p->batch_restore);

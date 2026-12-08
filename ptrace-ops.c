@@ -330,8 +330,10 @@ static int putdata_ptrace(pid_t child, unsigned long addr, const void *src,
 
 int getdata(pid_t child, unsigned long addr, void *dst, size_t len)
 {
-	if (addr == 0 || dst == NULL)
+	if (addr == 0 || dst == NULL) {
+		errno = EINVAL;
 		return -1;
+	}
 	if (len == 0)
 		return 0;
 
@@ -376,23 +378,33 @@ ssize_t getdata_partial(pid_t child, unsigned long addr, void *dst, size_t len)
 int getdata_iov(pid_t child, const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len)
 {
-	if (!process_vm_rw_enabled || iovcnt == 0 || total_len == 0) {
+	if (!process_vm_rw_enabled) {
 		errno = ENOSYS;
+		return -1;
+	}
+	if (local_iov == NULL || remote_iov == NULL || iovcnt == 0 || total_len == 0) {
+		errno = EINVAL;
 		return -1;
 	}
 	ssize_t n = process_vm_readv(child, local_iov, (unsigned long)iovcnt,
 				     remote_iov, (unsigned long)iovcnt, 0);
 	if (n == (ssize_t)total_len)
 		return 0;
-	if (n < 0 && (errno == ENOSYS || errno == EPERM))
+	if (n >= 0) {
+		errno = EFAULT;
+		return -1;
+	}
+	if (errno == ENOSYS || errno == EPERM)
 		process_vm_rw_enabled = 0;
 	return -1;
 }
 
 int putdata(pid_t child, unsigned long addr, const void *src, size_t len)
 {
-	if (addr == 0 || src == NULL)
+	if (addr == 0 || src == NULL) {
+		errno = EINVAL;
 		return -1;
+	}
 	if (len == 0)
 		return 0;
 
@@ -418,15 +430,23 @@ int putdata(pid_t child, unsigned long addr, const void *src, size_t len)
 int putdata_iov(pid_t child, const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len)
 {
-	if (!process_vm_rw_enabled || iovcnt == 0 || total_len == 0) {
+	if (!process_vm_rw_enabled) {
 		errno = ENOSYS;
+		return -1;
+	}
+	if (local_iov == NULL || remote_iov == NULL || iovcnt == 0 || total_len == 0) {
+		errno = EINVAL;
 		return -1;
 	}
 	ssize_t n = process_vm_writev(child, local_iov, (unsigned long)iovcnt,
 				      remote_iov, (unsigned long)iovcnt, 0);
 	if (n == (ssize_t)total_len)
 		return 0;
-	if (n < 0 && (errno == ENOSYS || errno == EPERM))
+	if (n >= 0) {
+		errno = EFAULT;
+		return -1;
+	}
+	if (errno == ENOSYS || errno == EPERM)
 		process_vm_rw_enabled = 0;
 	return -1;
 }

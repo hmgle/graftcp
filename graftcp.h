@@ -179,6 +179,9 @@ struct proc_info {
 			int newfd;
 			bool fixed;
 			bool cloexec;
+			bool has_snapshot;
+			int type;
+			struct udp_socket_state *udp;
 		} dup;
 		struct {
 			int fd;
@@ -214,6 +217,9 @@ void free_all_proc_info(void);
 int track_socket_fd(struct proc_info *pinfp, int fd, int type);
 int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 			   int oldfd, int newfd);
+void snapshot_pending_dup_socket(struct proc_info *pinfp, int oldfd);
+int apply_pending_dup_snapshot(struct proc_info *pinfp, int newfd);
+void clear_pending_dup_snapshot(struct proc_info *pinfp);
 int copy_tracked_sockets(struct proc_info *dst, const struct proc_info *src);
 void share_tracked_sockets(struct proc_info *dst, const struct proc_info *src);
 int unshare_tracked_sockets(struct proc_info *pinfp);

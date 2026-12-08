@@ -161,12 +161,21 @@ static void run_syscall_and_mem_tests(int use_syscall_info, int use_vm_rw)
 	CHECK(putdata(child, (unsigned long)ro_map, "rodata-cow-write", 16) == 0,
 	      "putdata ro_map failed (vm=%d)", use_vm_rw);
 
+	/* NULL / zero-address guards must set EINVAL instead of leaving stale errno. */
+	errno = 0;
+	CHECK(getdata(child, 0, got, 4) < 0 && errno == EINVAL,
+	      "getdata(addr=0) errno = %d, want EINVAL", errno);
+	errno = 0;
+	CHECK(putdata(child, 0, got, 4) < 0 && errno == EINVAL,
+	      "putdata(addr=0) errno = %d, want EINVAL", errno);
+
 	/* Multi-iovec batch write to rw_map. */
 	if (use_vm_rw && process_vm_rw_enabled) {
 		char a[4] = "ABCD", b[4] = "EFGH";
 		char check_a[4] = {0}, check_b[4] = {0};
 		struct iovec local_iov[2] = {{a, 4}, {b, 4}};
 		struct iovec remote_iov[2] = {{rw_map, 4}, {rw_map + 64, 4}};
+		struct iovec short_remote[2] = {{rw_map, 4}, {ro_map, 4}};
 
 		CHECK(putdata_iov(child, local_iov, remote_iov, 2, 8) == 0,
 		      "putdata_iov failed (errno=%d)", errno);
@@ -174,6 +183,12 @@ static void run_syscall_and_mem_tests(int use_syscall_info, int use_vm_rw)
 		      memcmp(check_a, a, 4) == 0, "putdata_iov verify a");
 		CHECK(getdata(child, (unsigned long)(rw_map + 64), check_b, 4) == 0 &&
 		      memcmp(check_b, b, 4) == 0, "putdata_iov verify b");
+
+		/* Short write (second iov read-only) must set errno = EFAULT. */
+		errno = 0;
+		CHECK(putdata_iov(child, local_iov, short_remote, 2, 8) < 0 &&
+		      errno == EFAULT,
+		      "putdata_iov short write errno = %d, want EFAULT", errno);
 	}
 
 	/* Advance to syscall exit and check -EBADF return value. */
