@@ -534,6 +534,37 @@ static int test_dns_rewrite(void)
 		cidr_trie_free(BLACKLIST_IP);
 		BLACKLIST_IP = NULL;
 		IGNORE_LOCAL = true;
+
+		/* load_ip_file strips # comments and leading/trailing whitespace. */
+		char tmpl[] = "/tmp/graftcp-ipfile-XXXXXX";
+		int fd = mkstemp(tmpl);
+		if (fd < 0)
+			return 31;
+		static const char sample[] =
+			"# full-line comment\n"
+			"   \t# indented comment\n"
+			"  192.0.2.0/24  # inline comment\n"
+			"\t2001:db8::/32\t\n";
+		if (write(fd, sample, sizeof(sample) - 1) != (ssize_t)(sizeof(sample) - 1)) {
+			close(fd);
+			unlink(tmpl);
+			return 32;
+		}
+		close(fd);
+		load_ip_file(tmpl, &BLACKLIST_IP);
+		unlink(tmpl);
+		struct in_addr v4_doc;
+		struct in6_addr v6_doc;
+		if (inet_pton(AF_INET, "192.0.2.42", &v4_doc) != 1 ||
+		    inet_pton(AF_INET6, "2001:db8::1", &v6_doc) != 1 ||
+		    !ip4_is_ignore(v4_doc.s_addr) ||
+		    !ip6_is_ignore(v6_doc.s6_addr)) {
+			cidr_trie_free(BLACKLIST_IP);
+			BLACKLIST_IP = NULL;
+			return 33;
+		}
+		cidr_trie_free(BLACKLIST_IP);
+		BLACKLIST_IP = NULL;
 	}
 
 	/* client_prepare must reject --dns6-port without --dns-port. */

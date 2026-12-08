@@ -72,6 +72,16 @@ func TestDNSConfigFlagOverrides(t *testing.T) {
 			keys:    []string{"udp_proxy", "enable_udp", "enable-udp"},
 		},
 		{
+			name:    "ignore local",
+			flagset: map[string]bool{"ignore-local": true},
+			keys:    []string{"ignore_local", "not_ignore_local", "not-ignore-local"},
+		},
+		{
+			name:    "enable debug log",
+			flagset: map[string]bool{"enable-debug-log": true},
+			keys:    []string{"enable_debug_log", "enable-debug-log"},
+		},
+		{
 			name:    "disable udp",
 			flagset: map[string]bool{"disable-udp": true},
 			keys:    []string{"udp_proxy", "enable_udp", "enable-udp"},
@@ -318,5 +328,56 @@ func TestFindDefaultConfigPathKeepsMGraftcpFallback(t *testing.T) {
 	cfg := defaultConfig()
 	if got := cfg.findDefaultConfigPath(); got != homeConfig {
 		t.Fatalf("findDefaultConfigPath() = %q, want %q", got, homeConfig)
+	}
+}
+
+func TestConfigDirectModeSkipsDefaultSocks5(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.selectProxyMode = "direct"
+	if err := cfg.resolve(); err != nil {
+		t.Fatalf("resolve() error = %v", err)
+	}
+	if cfg.socks5Addr != "" {
+		t.Fatalf("direct mode resolve() socks5Addr = %q, want empty", cfg.socks5Addr)
+	}
+}
+
+func TestConfigIgnoreLocalConflictAndDebugLogKey(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ignoreLocal = true
+	cfg.notIgnoreLocal = true
+	if err := cfg.resolve(); err == nil {
+		t.Fatal("resolve() accepted both --ignore-local and --not-ignore-local")
+	}
+
+	cfg2 := defaultConfig()
+	if got := cfg2.set("enable_debug_log", "true"); got != configSetApplied || !cfg2.enableDebugLog {
+		t.Fatalf("set(enable_debug_log) = (%v, %v), want applied+true", got, cfg2.enableDebugLog)
+	}
+}
+
+func TestFindDefaultConfigPathSkipsDirectory(t *testing.T) {
+	xdgDir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	t.Setenv("HOME", homeDir)
+
+	// Create a directory at the higher-priority graftcp.conf path.
+	dirAsConf := filepath.Join(xdgDir, "graftcp", "graftcp.conf")
+	if err := os.MkdirAll(dirAsConf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fallbackDir := filepath.Join(homeDir, ".config", "graftcp")
+	if err := os.MkdirAll(fallbackDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(fallbackDir, "graftcp.conf")
+	if err := os.WriteFile(want, []byte("dns_proxy = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	if got := cfg.findDefaultConfigPath(); got != want {
+		t.Fatalf("findDefaultConfigPath() = %q, want %q", got, want)
 	}
 }

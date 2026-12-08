@@ -73,10 +73,14 @@ func main() {
 		fmt.Printf("%s version %s\n", progName(), version)
 		return
 	}
-	args := getopt.Args()
-	if len(args) == 0 || cfg.help {
+	if cfg.help {
 		getopt.Usage()
 		return
+	}
+	args := getopt.Args()
+	if len(args) == 0 {
+		getopt.Usage()
+		os.Exit(1)
 	}
 	if cfg.enableDebugLog {
 		local.SetLogger(appLogger)
@@ -89,6 +93,9 @@ func main() {
 		appErrorf("%v\n", err)
 		retCode = 1
 		return
+	}
+	if cfg.enableDebugLog {
+		local.SetLogger(appLogger)
 	}
 	if err := cfg.resolve(); err != nil {
 		appErrorf("%v\n", err)
@@ -107,10 +114,12 @@ func main() {
 		retCode = 1
 		return
 	}
-	if err := l.ConfigureProxy(cfg.socks5Addr, cfg.socks5User, cfg.socks5Pwd, cfg.httpProxyAddr); err != nil {
-		appErrorf("%v\n", err)
-		retCode = 1
-		return
+	if cfg.selectProxyMode != "direct" {
+		if err := l.ConfigureProxy(cfg.socks5Addr, cfg.socks5User, cfg.socks5Pwd, cfg.httpProxyAddr); err != nil {
+			appErrorf("%v\n", err)
+			retCode = 1
+			return
+		}
 	}
 	activeRegistry = l.Registry()
 	activeUDPRegistry = l.UDPRegistry()
@@ -171,4 +180,7 @@ func main() {
 	}
 
 	retCode = clientTrace()
+	if retCode < 0 {
+		retCode = 1
+	}
 }

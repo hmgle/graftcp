@@ -29,6 +29,7 @@ type appConfig struct {
 	whiteIPFile    string
 	userName       string
 	notIgnoreLocal bool
+	ignoreLocal    bool
 	enableDebugLog bool
 
 	help        bool
@@ -69,9 +70,9 @@ func defaultConfig() appConfig {
 // that contradict each other.
 func (c *appConfig) resolve() error {
 	// Install the loopback SOCKS5 fallback only when the user configured no
-	// proxy at all, so auto/random mode never dials a SOCKS5 endpoint that
-	// was not asked for. An address configured as empty counts as unset.
-	if c.socks5Addr == "" && c.httpProxyAddr == "" {
+	// proxy at all and did not select direct mode, so auto/random mode never
+	// dials an unrequested SOCKS5 endpoint and offline direct mode never fails.
+	if c.selectProxyMode != "direct" && c.socks5Addr == "" && c.httpProxyAddr == "" {
 		c.socks5Addr = defaultSocks5Addr
 	}
 
@@ -81,11 +82,14 @@ func (c *appConfig) resolve() error {
 	if c.disableUDP && c.udpProxy {
 		return errors.New("--enable-udp and --disable-udp cannot be used together")
 	}
+	if c.ignoreLocal && c.notIgnoreLocal {
+		return errors.New("--ignore-local and --not-ignore-local cannot be used together")
+	}
 	return nil
 }
 
 func (c *appConfig) registerFlags() {
-	getopt.FlagLong(&c.httpProxyAddr, "http_proxy", 0, "http proxy address, e.g.: 127.0.0.1:8080")
+	getopt.FlagLong(&c.httpProxyAddr, "http_proxy", 0, "HTTP proxy address, e.g.: 127.0.0.1:8080 or http://user:pass@127.0.0.1:8080")
 	getopt.FlagLong(&c.selectProxyMode, "select_proxy_mode", 0, "Set the mode for select a proxy [auto | random | only_http_proxy | only_socks5 | direct]")
 	getopt.FlagLong(&c.socks5Addr, "socks5", 0, socks5FlagHelp)
 	getopt.FlagLong(&c.socks5User, "socks5_username", 0, "SOCKS5 username")
@@ -98,9 +102,10 @@ func (c *appConfig) registerFlags() {
 	getopt.FlagLong(&c.enableDebugLog, "enable-debug-log", 0, "Enable debug log")
 	getopt.FlagLong(&c.configFile, "config", 0, "Path to the configuration file")
 
-	getopt.FlagLong(&c.blackIPFile, "blackip-file", 'b', "The IP in black-ip-file will connect direct")
-	getopt.FlagLong(&c.whiteIPFile, "whiteip-file", 'w', "Only redirect the connect that destination ip in the white-ip-file to SOCKS5")
-	getopt.FlagLong(&c.notIgnoreLocal, "not-ignore-local", 'n', "Connecting to local is not changed by default, this option will redirect it to SOCKS5")
+	getopt.FlagLong(&c.blackIPFile, "blackip-file", 'b', "Destinations in the black-ip-file connect directly")
+	getopt.FlagLong(&c.whiteIPFile, "whiteip-file", 'w', "Only redirect traffic whose destination IP is in the white-ip-file")
+	getopt.FlagLong(&c.ignoreLocal, "ignore-local", 0, "Ignore loopback and unspecified local destinations (default)")
+	getopt.FlagLong(&c.notIgnoreLocal, "not-ignore-local", 'n', "Redirect loopback and unspecified local destinations through the proxy as well")
 	getopt.FlagLong(&c.userName, "username", 'u', "Run command as USERNAME handling setuid and/or setgid")
 	getopt.FlagLong(&c.help, "help", 'h', "Display this help and exit")
 	getopt.FlagLong(&c.showVersion, "version", 0, "Print version information")
@@ -138,6 +143,8 @@ func (c *appConfig) set(key, val string) configSetResult {
 		}
 	case "not_ignore_local", "not-ignore-local":
 		return setBoolField(&c.notIgnoreLocal, val)
+	case "enable_debug_log", "enable-debug-log":
+		return setBoolField(&c.enableDebugLog, val)
 	default:
 		return configSetUnknown
 	}
@@ -176,7 +183,9 @@ func configKeyOverriddenByFlag(flagset map[string]bool, key string) bool {
 	case "whiteip_file_path":
 		return flagset["whiteip-file"]
 	case "ignore_local", "not_ignore_local":
-		return flagset["not-ignore-local"]
+		return flagset["not-ignore-local"] || flagset["ignore-local"]
+	case "enable_debug_log":
+		return flagset["enable-debug-log"]
 	case "dns_proxy", "enable_dns":
 		return flagset["enable-dns"] || flagset["disable-dns"]
 	case "dns_server":
@@ -239,13 +248,9 @@ func (c *appConfig) parseConfigFile(path string) error {
 		}
 		switch c.set(k, v) {
 		case configSetUnknown:
-			if c.enableDebugLog {
-				appLogger.Warnf("ignore unknown config key %s:%d: %s", path, lineNo, k)
-			}
+			appErrorf("warning: ignore unknown config key %s:%d: %s\n", path, lineNo, k)
 		case configSetInvalid:
-			if c.enableDebugLog {
-				appLogger.Warnf("ignore invalid config value %s:%d: %s=%s", path, lineNo, k, v)
-			}
+			appErrorf("warning: ignore invalid config value %s:%d: %s=%s\n", path, lineNo, k, v)
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -284,7 +289,8 @@ func (c *appConfig) findDefaultConfigPath() string {
 	candidates = append(candidates, "/etc/graftcp/graftcp.conf", "/etc/mgraftcp/mgraftcp.conf")
 
 	for _, p := range candidates {
-		if _, err := os.Stat(p); err != nil {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
 			continue
 		}
 		if c.enableDebugLog {

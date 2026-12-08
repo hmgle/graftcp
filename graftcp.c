@@ -436,16 +436,26 @@ static void load_ip_file(const char *path, cidr_trie_t **trie)
 		}
 	}
 	while ((read = getline(&line, &len, f)) != -1) {
-		line_no++;
-		while (read > 0 && isspace((unsigned char)line[read - 1]))
-			line[--read] = '\0';
+		char *entry = line;
+		char *comment;
+		size_t entry_len;
 
-		/* skip empty lines; let the parser validate the rest */
-		if (read == 0)
+		line_no++;
+		comment = strchr(entry, '#');
+		if (comment != NULL)
+			*comment = '\0';
+		while (*entry != '\0' && isspace((unsigned char)*entry))
+			entry++;
+		entry_len = strlen(entry);
+		while (entry_len > 0 && isspace((unsigned char)entry[entry_len - 1]))
+			entry[--entry_len] = '\0';
+
+		/* skip empty/comment lines; let the parser validate the rest */
+		if (entry_len == 0)
 			continue;
-		if (cidr_trie_insert_str(*trie, line, 1) < 0)
+		if (cidr_trie_insert_str(*trie, entry, 1) < 0)
 			fprintf(stderr, "%s:%u: invalid CIDR entry: %s\n",
-				path, line_no, line);
+				path, line_no, entry);
 	}
 	free(line);
 	fclose(f);
