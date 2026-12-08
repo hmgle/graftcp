@@ -934,14 +934,32 @@ static unsigned int pinned_udp_slot(sa_family_t family, const void *ip,
 	return h & (PINNED_UDP_CACHE_SIZE - 1U);
 }
 
+static void canonical_dest_key(const struct dest_endpoint *dest,
+			       sa_family_t *family_out, const void **ip_out,
+			       size_t *iplen_out)
+{
+	if (dest->family == AF_INET6 &&
+	    IN6_IS_ADDR_V4MAPPED(&dest->sa.v6.sin6_addr)) {
+		*family_out = AF_INET;
+		*ip_out = dest->sa.v6.sin6_addr.s6_addr + 12;
+		*iplen_out = 4;
+		return;
+	}
+	*family_out = dest->family;
+	*ip_out = dest_raw_ip(dest);
+	*iplen_out = dest->family == AF_INET ? 4 : 16;
+}
+
 static uint32_t lookup_pinned_udp_cache(const struct dest_endpoint *dest)
 {
-	const void *ip = dest_raw_ip(dest);
-	size_t iplen = dest->family == AF_INET ? 4 : 16;
-	struct pinned_udp_entry *e =
-		&pinned_udp_cache[pinned_udp_slot(dest->family, ip, dest->port)];
+	sa_family_t family;
+	const void *ip;
+	size_t iplen;
+	struct pinned_udp_entry *e;
 
-	if (e->token != 0 && e->family == dest->family &&
+	canonical_dest_key(dest, &family, &ip, &iplen);
+	e = &pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
+	if (e->token != 0 && e->family == family &&
 	    e->port == dest->port && memcmp(e->ip, ip, iplen) == 0)
 		return e->token;
 	return 0;
@@ -950,12 +968,14 @@ static uint32_t lookup_pinned_udp_cache(const struct dest_endpoint *dest)
 static void store_pinned_udp_cache(const struct dest_endpoint *dest,
 				   uint32_t token)
 {
-	const void *ip = dest_raw_ip(dest);
-	size_t iplen = dest->family == AF_INET ? 4 : 16;
-	struct pinned_udp_entry *e =
-		&pinned_udp_cache[pinned_udp_slot(dest->family, ip, dest->port)];
+	sa_family_t family;
+	const void *ip;
+	size_t iplen;
+	struct pinned_udp_entry *e;
 
-	e->family = dest->family;
+	canonical_dest_key(dest, &family, &ip, &iplen);
+	e = &pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
+	e->family = family;
 	e->port = dest->port;
 	memset(e->ip, 0, sizeof(e->ip));
 	memcpy(e->ip, ip, iplen);
@@ -965,10 +985,15 @@ static void store_pinned_udp_cache(const struct dest_endpoint *dest,
 static bool dest_endpoint_equal(const struct dest_endpoint *a,
 				const struct dest_endpoint *b)
 {
-	if (a->family != b->family || a->port != b->port)
+	sa_family_t fa, fb;
+	const void *ipa, *ipb;
+	size_t lena, lenb;
+
+	if (a->port != b->port)
 		return false;
-	return memcmp(dest_raw_ip(a), dest_raw_ip(b),
-		      a->family == AF_INET ? 4 : 16) == 0;
+	canonical_dest_key(a, &fa, &ipa, &lena);
+	canonical_dest_key(b, &fb, &ipb, &lenb);
+	return fa == fb && lena == lenb && memcmp(ipa, ipb, lena) == 0;
 }
 
 /* Rewrites a UDP destination sockaddr. Returns true and populates saved_out

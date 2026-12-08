@@ -16,6 +16,21 @@ const (
 	loopbackEndToken   uint32 = 0x7ffffffe // 127.255.255.254
 )
 
+// monotonicEpoch anchors monotonic nanosecond timestamps stored in atomic.Int64
+// so idle sweeps are unaffected by wall-clock adjustments (NTP/suspend).
+var monotonicEpoch = time.Now()
+
+func monotonicNano(t time.Time) int64 {
+	return t.Sub(monotonicEpoch).Nanoseconds()
+}
+
+func canonicalAddrPort(ap netip.AddrPort) netip.AddrPort {
+	if ap.Addr().Is4In6() {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
+	return ap
+}
+
 // LoopbackGen returns loopback token IPs from the 127.0.0.0/8 range.
 //
 // The generator cycles through the entire range. The pool is large enough that
@@ -84,6 +99,7 @@ func (r *RouteRegistry) RegisterAddrPort(dest netip.AddrPort) (uint32, error) {
 	if !dest.IsValid() {
 		return 0, fmt.Errorf("invalid destination address")
 	}
+	dest = canonicalAddrPort(dest)
 
 	token := r.allocator.nextToken()
 	now := time.Now()
@@ -289,6 +305,7 @@ func (r *DatagramRouteRegistry) ReserveAddrPortFast(dest netip.AddrPort, mayReta
 	if !dest.IsValid() {
 		return 0, false, false, fmt.Errorf("invalid UDP destination address")
 	}
+	dest = canonicalAddrPort(dest)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -301,7 +318,7 @@ func (r *DatagramRouteRegistry) ReserveAddrPortFast(dest netip.AddrPort, mayReta
 		}
 		route := r.transient[tok]
 		if !mayRetain && route != nil && route.committed {
-			route.touchIfStale(time.Now().UnixNano())
+			route.touchIfStale(monotonicNano(time.Now()))
 			return tok, true, false, nil
 		}
 	} else {
@@ -324,6 +341,7 @@ func (r *DatagramRouteRegistry) register(dest netip.AddrPort, reserve bool) (uin
 	if r == nil || r.allocator == nil {
 		return 0, fmt.Errorf("datagram route registry is not initialized")
 	}
+	dest = canonicalAddrPort(dest)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -351,7 +369,7 @@ func (r *DatagramRouteRegistry) register(dest netip.AddrPort, reserve bool) (uin
 		route.rewriting++
 	} else {
 		route.committed = true
-		route.lastSeenNano.Store(time.Now().UnixNano())
+		route.lastSeenNano.Store(monotonicNano(time.Now()))
 	}
 	return token, nil
 }
@@ -414,7 +432,7 @@ func (r *DatagramRouteRegistry) FinishUse(token uint32, accepted bool) {
 	}
 	route.inFlight--
 	route.committed = true
-	route.lastSeenNano.Store(time.Now().UnixNano())
+	route.lastSeenNano.Store(monotonicNano(time.Now()))
 }
 
 // FinishRewrite completes a rewrite for an individual datagram.
@@ -431,7 +449,7 @@ func (r *DatagramRouteRegistry) FinishRewrite(token uint32, rewritten bool) {
 	route.rewriting--
 	if rewritten {
 		route.committed = true
-		route.lastSeenNano.Store(time.Now().UnixNano())
+		route.lastSeenNano.Store(monotonicNano(time.Now()))
 	}
 	if route.rewriting == 0 && route.inFlight == 0 && !route.committed {
 		delete(r.transient, token)
@@ -457,7 +475,7 @@ func (r *DatagramRouteRegistry) LookupToken(token uint32) (netip.AddrPort, bool)
 		return netip.AddrPort{}, false
 	}
 	if route.committed {
-		route.touchIfStale(time.Now().UnixNano())
+		route.touchIfStale(monotonicNano(time.Now()))
 	}
 	dest := route.dest
 	r.mu.RUnlock()
@@ -484,7 +502,7 @@ func (r *DatagramRouteRegistry) SweepIdle(now time.Time, maxIdle time.Duration) 
 	if r == nil || maxIdle <= 0 {
 		return
 	}
-	nowNano := now.UnixNano()
+	nowNano := monotonicNano(now)
 	maxIdleNano := maxIdle.Nanoseconds()
 
 	r.mu.Lock()

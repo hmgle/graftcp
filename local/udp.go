@@ -73,15 +73,15 @@ type udpSession struct {
 	ready     chan struct{}
 	readyFlag atomic.Bool
 	initErr   error
-	lastSeen  atomic.Int64 // UnixNano
+	lastSeen  atomic.Int64 // monotonic nanoseconds since monotonicEpoch
 }
 
 func (s *udpSession) touch(now time.Time) {
-	s.lastSeen.Store(now.UnixNano())
+	s.lastSeen.Store(monotonicNano(now))
 }
 
 func (s *udpSession) touchIfStale(now time.Time) {
-	nowNano := now.UnixNano()
+	nowNano := monotonicNano(now)
 	if prev := s.lastSeen.Load(); nowNano < prev || nowNano-prev >= sessionTouchInterval {
 		s.lastSeen.Store(nowNano)
 	}
@@ -475,7 +475,7 @@ func (p *UDPProxy) gcLoop() {
 
 func (p *UDPProxy) closeIdleSessions(now time.Time) {
 	var expired []*udpSession
-	nowNano := now.UnixNano()
+	nowNano := monotonicNano(now)
 	maxIdleNano := udpSessionIdle.Nanoseconds()
 
 	p.mu.Lock()
