@@ -40,7 +40,7 @@
 #include "cidr-trie.h"
 
 #ifndef VERSION
-#define VERSION "v0.9.0"
+#define VERSION "v0.10.0"
 #endif
 
 #ifdef SYS_close_range

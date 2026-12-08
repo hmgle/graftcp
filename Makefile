@@ -34,9 +34,21 @@ endif
 
 CROSS_COMPILE ?=
 
-CC = $(CROSS_COMPILE)gcc
-CXX = $(CROSS_COMPILE)g++
-AR = $(CROSS_COMPILE)ar
+ifneq ($(CROSS_COMPILE),)
+	CC = $(CROSS_COMPILE)gcc
+	CXX = $(CROSS_COMPILE)g++
+	AR = $(CROSS_COMPILE)ar
+else
+	ifeq ($(origin CC),default)
+		CC := gcc
+	endif
+	ifeq ($(origin CXX),default)
+		CXX := g++
+	endif
+	ifeq ($(origin AR),default)
+		AR := ar
+	endif
+endif
 ifeq ($(origin ARFLAGS),default)
 	ARFLAGS := rcs
 endif
@@ -53,8 +65,12 @@ CPPFLAGS += -DVERSION=\"$(VERSION)\"
 CFLAGS += -Wall -MMD -MP
 ifeq ($(DEBUG),1)
 	CFLAGS += -O0 -g
+	GO_LDFLAGS ?=
+	GO_GCFLAGS ?= all=-N -l
 else
 	CFLAGS += -O2 -DNDEBUG
+	GO_LDFLAGS ?= -s -w
+	GO_GCFLAGS ?=
 endif
 
 LOCAL_DIR := local
@@ -66,7 +82,6 @@ LIB_OBJS := $(LIB_SRCS:.c=.o)
 LIB_DEPS := $(LIB_OBJS:.o=.d)
 
 GO_BUILD_FILES := $(filter-out %_test.go,$(wildcard $(LOCAL_DIR)/*.go $(LOCAL_DIR)/cmd/mgraftcp/*.go))
-GO_LDFLAGS ?= -s -w
 GO_CACHE_DIR ?= $(CURDIR)/$(LOCAL_DIR)/.cache/go-build
 GO_MOD_CACHE_DIR ?= $(CURDIR)/.gomodcache
 
@@ -116,6 +131,7 @@ all: $(TARGET) $(ALIAS_TARGET)
 # Stamps record the effective Make variable values.
 C_CONFIG_STAMP := .cache/make/c-config
 AR_CONFIG_STAMP := .cache/make/ar-config
+GO_CONFIG_STAMP := .cache/make/go-config
 
 FORCE:
 
@@ -138,6 +154,11 @@ $(AR_CONFIG_STAMP): FORCE
 	@$(call update_config_stamp,$(call shell_quote,AR=$(AR)) \
 		$(call shell_quote,ARFLAGS=$(ARFLAGS)))
 
+$(GO_CONFIG_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@$(call update_config_stamp,$(call shell_quote,GO=$(GO)) \
+		$(call shell_quote,GO_LDFLAGS=$(GO_LDFLAGS)) \
+		$(call shell_quote,GO_GCFLAGS=$(GO_GCFLAGS)))
 
 libgraftcp.a: $(LIB_OBJS) $(AR_CONFIG_STAMP) Makefile
 	$(RM) $@
@@ -146,9 +167,9 @@ libgraftcp.a: $(LIB_OBJS) $(AR_CONFIG_STAMP) Makefile
 %.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
-$(TARGET): libgraftcp.a $(GO_BUILD_FILES) $(LOCAL_DIR)/go.mod $(LOCAL_DIR)/go.sum Makefile
+$(TARGET): libgraftcp.a $(GO_BUILD_FILES) $(LOCAL_DIR)/go.mod $(LOCAL_DIR)/go.sum $(GO_CONFIG_STAMP) Makefile
 	$(RM) $@
-	$(GO_ENV) $(GO) -C $(LOCAL_DIR) build -o $(notdir $@) -ldflags "$(GO_LDFLAGS) -X main.version=$(VERSION)" ./cmd/mgraftcp
+	$(GO_ENV) $(GO) -C $(LOCAL_DIR) build -o $(notdir $@) $(if $(GO_GCFLAGS),-gcflags "$(GO_GCFLAGS)") -ldflags "$(GO_LDFLAGS) -X main.version=$(VERSION)" ./cmd/mgraftcp
 
 $(ALIAS_TARGET): $(TARGET)
 	$(RM) $@
@@ -207,6 +228,6 @@ clean:
 		$(SOCKET_TABLE_TEST_BIN) $(SOCKET_TABLE_TEST_OBJS) socket-table_test.d \
 		$(PTRACE_OPS_TEST_BIN) $(PTRACE_OPS_TEST_OBJS) ptrace-ops_test.d \
 		reaped-child_test reaped-child_test.o reaped-child_test.d \
-		$(C_CONFIG_STAMP) $(AR_CONFIG_STAMP)
+		$(C_CONFIG_STAMP) $(AR_CONFIG_STAMP) $(GO_CONFIG_STAMP)
 
 -include $(LIB_DEPS) cidr-trie_test.d socket-table_test.d ptrace-ops_test.d reaped-child_test.d
