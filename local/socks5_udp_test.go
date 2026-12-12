@@ -83,6 +83,50 @@ func TestEncodeSocks5UDPAssociateRequestUsesBindPort(t *testing.T) {
 	}
 }
 
+func TestSocks5UDPReplacesTokenForSameDestination(t *testing.T) {
+	server := startFakeSocks5UDPServer(t, nil)
+	defer server.Close()
+	p := listenTestUDPProxy(t)
+	if err := p.local.SetSelectMode("only_socks5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.local.ConfigureSOCKS5(server.TCPAddr(), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	key := udpSessionKey{
+		client: netip.MustParseAddrPort("127.0.0.1:12345"),
+		token:  loopbackStartToken,
+		dest:   netip.MustParseAddrPort("198.51.100.10:9999"),
+	}
+	old, err := p.getSession(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key.token++
+	current, err := p.getSession(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A delayed close of the old forwarder must not detach its replacement.
+	if err := old.forwarder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.RLock()
+	c := p.socks5Clients[key.client]
+	ok := len(p.sessions) == 1 && p.sessions[key] == current && c != nil && c.byDest[key.dest] == current
+	p.mu.RUnlock()
+	if !ok {
+		t.Fatal("expected only the replacement session to own the destination")
+	}
+
+	p.removeSession(current)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.socks5Clients) != 0 {
+		t.Fatal("last destination left its association registered")
+	}
+}
+
 func TestSocks5UDPControlCloseRemovesSession(t *testing.T) {
 	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -387,10 +431,10 @@ func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
 	f := &socks5UDPForwarder{
 		header:    hdr,
 		headerLen: hdrLen,
-		association: &socks5UDPAssociation{
+		client: &socks5UDPClient{assoc: &socks5UDPAssociation{
 			udp:       clientUDP,
-			relayAddr: netip.AddrPortFrom(relayAP.Addr().Unmap(), relayAP.Port()),
-		},
+			relayAddr: canonicalAddrPort(relayAP),
+		}},
 	}
 
 	payload := []byte("headroom-payload")

@@ -221,22 +221,13 @@ func (p *UDPProxy) Close() error {
 		p.sessions = nil
 		socks5Clients := p.socks5Clients
 		p.socks5Clients = nil
-		var assocs []*socks5UDPAssociation
-		for _, sc := range socks5Clients {
-			sc.mu.Lock()
-			sc.closed = true
-			clear(sc.all)
-			clear(sc.byDest)
-			assoc := sc.assoc
-			sc.mu.Unlock()
-			if assoc != nil {
-				assocs = append(assocs, assoc)
-			}
+		for _, c := range socks5Clients {
+			c.byDest = nil
 		}
 		p.mu.Unlock()
 
-		for _, assoc := range assocs {
-			if err := assoc.Close(); err != nil && closeErr == nil {
+		for _, c := range socks5Clients {
+			if err := c.assoc.Close(); err != nil && closeErr == nil {
 				closeErr = err
 			}
 		}
@@ -369,7 +360,7 @@ func (p *UDPProxy) getSession(key udpSessionKey) (*udpSession, error) {
 	p.sessions[key] = session
 	p.mu.Unlock()
 
-	forwarder, err := p.local.newUDPForwarder(p, session)
+	forwarder, err := p.newUDPForwarder(session)
 
 	p.mu.Lock()
 	switch {
@@ -447,23 +438,24 @@ func (p *UDPProxy) closeIdleSessions(now time.Time) {
 	p.local.udpRoutes.SweepIdle(now, udpSessionIdle)
 }
 
-func (l *Local) newUDPForwarder(proxy *UDPProxy, session *udpSession) (udpForwarder, error) {
+func (p *UDPProxy) newUDPForwarder(session *udpSession) (udpForwarder, error) {
+	l := p.local
 	switch l.selectMode {
 	case OnlyHTTPProxyMode:
 		return nil, fmt.Errorf("HTTP proxy mode does not support UDP")
 	case DirectMode:
-		return newDirectUDPForwarder(proxy, session)
+		return newDirectUDPForwarder(p, session)
 	case OnlySocks5Mode:
-		return l.newSocks5UDPForwarder(proxy, session)
+		return p.newSocks5UDPForwarder(session)
 	default:
 		if l.socks5Addr != "" {
-			forwarder, err := l.newSocks5UDPForwarder(proxy, session)
-			if err == nil {
-				return forwarder, nil
+			forwarder, err := p.newSocks5UDPForwarder(session)
+			if err == nil || p.ctx.Err() != nil || errors.Is(err, errSessionEvicted) {
+				return forwarder, err
 			}
 			log.Infof("SOCKS5 UDP associate failed for %s, fallback direct: %s", session.dest.String(), err.Error())
 		}
-		return newDirectUDPForwarder(proxy, session)
+		return newDirectUDPForwarder(p, session)
 	}
 }
 
