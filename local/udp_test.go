@@ -2,6 +2,7 @@ package local
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -232,17 +233,15 @@ func TestUDPProxyOldWriteFailureKeepsReplacement(t *testing.T) {
 	ready := make(chan struct{})
 	close(ready)
 	oldSession := &udpSession{
-		key: key, ready: ready, forwarder: oldForwarder,
-		client: key.client, token: token, dest: key.dest,
+		udpSessionKey: key, ready: ready, forwarder: oldForwarder,
 	}
-	oldSession.readyFlag.Store(true)
 	oldSession.touch(time.Now())
 	proxy.sessions[key] = oldSession
 
 	handlerDone := make(chan struct{})
 	go func() {
 		defer close(handlerDone)
-		proxy.handlePacket(clientAddr, tokenIP, []byte("old packet"))
+		proxy.handlePacket(key, []byte("old packet"), 0, len("old packet"))
 	}()
 	select {
 	case <-oldForwarder.started:
@@ -251,17 +250,9 @@ func TestUDPProxyOldWriteFailureKeepsReplacement(t *testing.T) {
 	}
 
 	proxy.closeIdleSessions(time.Now().Add(udpSessionIdle + time.Second))
-	replacement, err := proxy.getSession(clientAddr, tokenIP, destAddr)
+	replacement, err := proxy.getSession(key)
 	if err != nil {
 		t.Fatal(err)
-	}
-	select {
-	case <-replacement.ready:
-		if replacement.initErr != nil || replacement.forwarder == nil {
-			t.Fatalf("replacement initialization: %v", replacement.initErr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("replacement session did not initialize")
 	}
 
 	releaseWrite()
@@ -278,18 +269,60 @@ func TestUDPProxyOldWriteFailureKeepsReplacement(t *testing.T) {
 	}
 }
 
+func TestUDPProxyCloseCancelsPendingSessions(t *testing.T) {
+	p := listenTestUDPProxy(t)
+	if err := p.local.SetSelectMode("only_socks5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.local.ConfigureSOCKS5("127.0.0.1:1080", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	client, peer := net.Pipe()
+	defer peer.Close()
+	p.local.directDialer = &counterDialer{conn: client}
+	key := udpSessionKey{
+		client: netip.MustParseAddrPort("127.0.0.1:12345"),
+		token:  loopbackStartToken,
+		dest:   netip.MustParseAddrPort("198.51.100.10:9999"),
+	}
+	done := make(chan error, 3)
+	get := func(k udpSessionKey) {
+		_, err := p.getSession(k)
+		done <- err
+	}
+	go get(key)
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(peer, make([]byte, 3)); err != nil {
+		t.Fatal(err)
+	}
+	// One worker waits for this session, another shares the stalled handshake.
+	go get(key)
+	key.token++
+	key.dest = netip.MustParseAddrPort("198.51.100.20:9999")
+	go get(key)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		select {
+		case err := <-done:
+			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, errSessionEvicted) {
+				t.Fatalf("pending session returned %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Close did not interrupt UDP initialization")
+		}
+	}
+}
+
 func TestUDPProxyRejectsSessionAfterClose(t *testing.T) {
 	proxy := listenTestUDPProxy(t)
 	if err := proxy.Close(); err != nil {
 		t.Fatal(err)
 	}
 	clientAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
-	session, err := proxy.getSession(clientAddr, tokenToIP(loopbackStartToken), "127.0.0.1:9999")
+	session, err := proxy.getSession(makeUDPSessionKey(clientAddr, tokenToIP(loopbackStartToken), "127.0.0.1:9999"))
 	if session != nil {
-		<-session.ready
-		if session.forwarder != nil {
-			_ = session.forwarder.Close()
-		}
 		t.Fatal("getSession created a forwarder after Close")
 	}
 	if !errors.Is(err, net.ErrClosed) {
@@ -318,11 +351,11 @@ func TestUDPProxyUsesNewSessionWhenTokenIsReassigned(t *testing.T) {
 	proxy := listenTestUDPProxy(t)
 	clientAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 	tokenIP := tokenToIP(loopbackStartToken)
-	first, err := proxy.getSession(clientAddr, tokenIP, "127.0.0.1:9998")
+	first, err := proxy.getSession(makeUDPSessionKey(clientAddr, tokenIP, "127.0.0.1:9998"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := proxy.getSession(clientAddr, tokenIP, "127.0.0.1:9999")
+	second, err := proxy.getSession(makeUDPSessionKey(clientAddr, tokenIP, "127.0.0.1:9999"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,37 +451,12 @@ func TestUDPProxyReplyRefreshesSessionIdleTime(t *testing.T) {
 	}
 }
 
-func (p *UDPProxy) handlePacket(clientAddr *net.UDPAddr, tokenIP net.IP, payload []byte) {
-	token, ok := ipToToken(tokenIP)
-	if !ok {
-		return
-	}
-	dest, ok := p.local.udpRoutes.LookupToken(token)
-	if !ok {
-		return
-	}
-	ap := clientAddr.AddrPort()
-	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	p.handlePacketResolved(client, token, dest, payload, 0, len(payload))
-}
-
-func (p *UDPProxy) getSession(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) (*udpSession, error) {
-	token, _ := ipToToken(tokenIP)
-	dest, err := netip.ParseAddrPort(destAddr)
-	if err != nil {
-		return nil, err
-	}
-	ap := clientAddr.AddrPort()
-	client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	return p.getSessionAddrPort(client, token, dest)
-}
-
 func makeUDPSessionKey(clientAddr *net.UDPAddr, tokenIP net.IP, destAddr string) udpSessionKey {
 	client := clientAddr.AddrPort()
 	token, _ := ipToToken(tokenIP)
 	dest, _ := netip.ParseAddrPort(destAddr)
 	return udpSessionKey{
-		client: netip.AddrPortFrom(client.Addr().Unmap(), client.Port()),
+		client: canonicalAddrPort(client),
 		token:  token,
 		dest:   dest,
 	}

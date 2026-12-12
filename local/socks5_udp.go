@@ -108,14 +108,9 @@ func (l *Local) newSocks5UDPForwarder(proxy *UDPProxy, session *udpSession) (udp
 func (p *UDPProxy) acquireAndAttachSocks5Client(l *Local, session *udpSession) (*socks5UDPClient, error) {
 	for {
 		p.mu.Lock()
-		select {
-		case <-p.closed:
+		if p.ctx.Err() != nil {
 			p.mu.Unlock()
 			return nil, net.ErrClosed
-		default:
-		}
-		if p.socks5Clients == nil {
-			p.socks5Clients = make(map[netip.AddrPort]*socks5UDPClient)
 		}
 		sc, exists := p.socks5Clients[session.client]
 		if exists {
@@ -132,7 +127,7 @@ func (p *UDPProxy) acquireAndAttachSocks5Client(l *Local, session *udpSession) (
 
 			select {
 			case <-sc.ready:
-			case <-p.closed:
+			case <-p.ctx.Done():
 				return nil, net.ErrClosed
 			}
 			if sc.initErr != nil {
@@ -290,8 +285,8 @@ func (c *socks5UDPClient) shutdown() {
 	clear(c.byDest)
 	c.mu.Unlock()
 	for _, s := range sessions {
-		if c.proxy.sessions[s.key] == s {
-			delete(c.proxy.sessions, s.key)
+		if c.proxy.sessions[s.udpSessionKey] == s {
+			delete(c.proxy.sessions, s.udpSessionKey)
 		}
 	}
 	c.proxy.mu.Unlock()

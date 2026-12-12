@@ -66,14 +66,10 @@ type udpSessionKey struct {
 }
 
 type udpSession struct {
-	key       udpSessionKey
-	client    netip.AddrPort
-	token     uint32
+	udpSessionKey
 	tokenOOB  []byte
-	dest      netip.AddrPort
 	forwarder udpForwarder
 	ready     chan struct{}
-	readyFlag atomic.Bool
 	initErr   error
 	lastSeen  atomic.Int64 // monotonic nanoseconds since monotonicEpoch
 }
@@ -102,7 +98,6 @@ type UDPProxy struct {
 	mu            sync.RWMutex
 	sessions      map[udpSessionKey]*udpSession
 	socks5Clients map[netip.AddrPort]*socks5UDPClient
-	closed        chan struct{}
 	packetSem     chan struct{}
 }
 
@@ -183,7 +178,6 @@ func (l *Local) ListenUDPProxy() (*UDPProxy, int, error) {
 		cancel:        cancel,
 		sessions:      make(map[udpSessionKey]*udpSession),
 		socks5Clients: make(map[netip.AddrPort]*socks5UDPClient),
-		closed:        make(chan struct{}),
 		packetSem:     make(chan struct{}, udpPacketConcurrency),
 	}
 
@@ -222,8 +216,7 @@ func (p *UDPProxy) Close() error {
 	var closeErr error
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
-		close(p.closed)
-		cancel := p.cancel
+		p.cancel()
 		sessions := p.sessions
 		p.sessions = nil
 		socks5Clients := p.socks5Clients
@@ -242,9 +235,6 @@ func (p *UDPProxy) Close() error {
 		}
 		p.mu.Unlock()
 
-		if cancel != nil {
-			cancel()
-		}
 		for _, assoc := range assocs {
 			if err := assoc.Close(); err != nil && closeErr == nil {
 				closeErr = err
@@ -289,7 +279,7 @@ func (p *UDPProxy) serve() {
 			}
 			continue
 		}
-		client := netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+		client := canonicalAddrPort(src)
 
 		// Fast path: established, ready session writes synchronously in FIFO
 		// order without copying the payload or spawning a goroutine.
@@ -304,16 +294,11 @@ func (p *UDPProxy) serve() {
 		key := udpSessionKey{client: client, token: token, dest: dest}
 		p.mu.RLock()
 		session := p.sessions[key]
+		ready := session != nil && session.forwarder != nil
 		p.mu.RUnlock()
-		if session != nil && session.readyFlag.Load() {
+		if ready {
 			session.touchIfStale(time.Now())
-			if err := writeForwarderWithHeadroom(session.forwarder, buf, socks5UDPMaxHeaderLen, n); err != nil {
-				if logEnabled() {
-					log.Errorf("UDP proxy write for %s -> %s err: %s",
-						client.String(), dest.String(), err.Error())
-				}
-				p.removeSession(session)
-			}
+			p.writePacket(session, buf, socks5UDPMaxHeaderLen, n)
 			continue
 		}
 
@@ -326,7 +311,7 @@ func (p *UDPProxy) serve() {
 					putUDPBuf(pktBuf)
 					<-p.packetSem
 				}()
-				p.handlePacketResolved(client, token, dest, *pktBuf, socks5UDPMaxHeaderLen, n)
+				p.handlePacket(key, *pktBuf, socks5UDPMaxHeaderLen, n)
 			}()
 		default:
 			if logEnabled() {
@@ -337,114 +322,73 @@ func (p *UDPProxy) serve() {
 	}
 }
 
-func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, dest netip.AddrPort, buf []byte, headroom, payloadLen int) {
-	session, err := p.getSessionAddrPort(client, token, dest)
+func (p *UDPProxy) handlePacket(key udpSessionKey, buf []byte, headroom, payloadLen int) {
+	session, err := p.getSession(key)
 	if err != nil {
-		if !errors.Is(err, net.ErrClosed) && logEnabled() {
-			log.Errorf("UDP proxy session for %s -> %s err: %s", client.String(), dest.String(), err.Error())
+		if logEnabled() && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errSessionEvicted) {
+			log.Errorf("UDP proxy session for %s -> %s err: %s", key.client.String(), key.dest.String(), err.Error())
 		}
 		return
 	}
-	select {
-	case <-session.ready:
-	case <-p.closed:
-		return
-	}
-	if session.initErr != nil {
-		if !errors.Is(session.initErr, errSessionEvicted) && !errors.Is(session.initErr, net.ErrClosed) && logEnabled() {
-			log.Errorf("UDP proxy session for %s -> %s err: %s", client.String(), dest.String(), session.initErr.Error())
-		}
-		return
-	}
+	p.writePacket(session, buf, headroom, payloadLen)
+}
+
+func (p *UDPProxy) writePacket(session *udpSession, buf []byte, headroom, payloadLen int) {
 	if err := writeForwarderWithHeadroom(session.forwarder, buf, headroom, payloadLen); err != nil {
 		if logEnabled() {
-			log.Errorf("UDP proxy write for %s -> %s err: %s", client.String(), dest.String(), err.Error())
+			log.Errorf("UDP proxy write for %s -> %s err: %s", session.client.String(), session.dest.String(), err.Error())
 		}
 		p.removeSession(session)
 	}
 }
 
-func (p *UDPProxy) getSessionAddrPort(client netip.AddrPort, token uint32, dest netip.AddrPort) (*udpSession, error) {
-	key := udpSessionKey{client: client, token: token, dest: dest}
-	now := time.Now()
-
-	p.mu.RLock()
-	select {
-	case <-p.closed:
-		p.mu.RUnlock()
-		return nil, net.ErrClosed
-	default:
-	}
-	if session, ok := p.sessions[key]; ok {
-		session.touch(now)
-		p.mu.RUnlock()
-		return session, nil
-	}
-	p.mu.RUnlock()
-
+// The first packet's worker initializes the session. Only other workers for
+// the same key wait on ready. The listener never waits for a handshake.
+func (p *UDPProxy) getSession(key udpSessionKey) (*udpSession, error) {
 	p.mu.Lock()
-	select {
-	case <-p.closed:
+	if p.ctx.Err() != nil {
 		p.mu.Unlock()
 		return nil, net.ErrClosed
-	default:
 	}
-	if session, ok := p.sessions[key]; ok {
-		session.touch(now)
+	if session := p.sessions[key]; session != nil {
+		session.touch(time.Now())
 		p.mu.Unlock()
-		return session, nil
+		select {
+		case <-session.ready:
+			return session, session.initErr
+		case <-p.ctx.Done():
+			return nil, net.ErrClosed
+		}
 	}
 	session := &udpSession{
-		key:      key,
-		client:   client,
-		token:    token,
-		tokenOOB: buildIPv4PktinfoOOB(token),
-		dest:     dest,
-		ready:    make(chan struct{}),
+		udpSessionKey: key,
+		tokenOOB:      buildIPv4PktinfoOOB(key.token),
+		ready:         make(chan struct{}),
 	}
-	session.touch(now)
+	session.touch(time.Now())
 	p.sessions[key] = session
 	p.mu.Unlock()
 
-	go p.initSession(session)
-	return session, nil
-}
-
-func (p *UDPProxy) initSession(session *udpSession) {
-	defer close(session.ready)
-	select {
-	case <-p.closed:
-		session.initErr = net.ErrClosed
-		return
-	default:
-	}
 	forwarder, err := p.local.newUDPForwarder(p, session)
 
 	p.mu.Lock()
-	current := p.sessions[session.key] == session
-	if current {
+	switch {
+	case p.sessions[key] != session:
+		err = errSessionEvicted
+	case err != nil:
+		delete(p.sessions, key)
+	default:
 		session.forwarder = forwarder
-		session.initErr = err
-		if err == nil && forwarder != nil {
-			session.readyFlag.Store(true)
-		}
-	} else {
-		session.initErr = errSessionEvicted
+		forwarder.Start()
 	}
+	session.initErr = err
+	close(session.ready)
 	p.mu.Unlock()
 
-	if !current {
-		if forwarder != nil {
-			_ = forwarder.Close()
-		}
-		return
+	if err != nil && forwarder != nil {
+		_ = forwarder.Close()
 	}
-
-	if err != nil {
-		p.removeSession(session)
-		return
-	}
-	forwarder.Start()
+	return session, err
 }
 
 func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.AddrPort) error {
@@ -454,11 +398,11 @@ func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.Ad
 
 func (p *UDPProxy) removeSession(session *udpSession) {
 	p.mu.Lock()
-	if p.sessions[session.key] != session {
+	if p.sessions[session.udpSessionKey] != session {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.sessions, session.key)
+	delete(p.sessions, session.udpSessionKey)
 	p.mu.Unlock()
 	if session.forwarder != nil {
 		_ = session.forwarder.Close()
@@ -472,7 +416,7 @@ func (p *UDPProxy) gcLoop() {
 		select {
 		case <-ticker.C:
 			p.closeIdleSessions(time.Now())
-		case <-p.closed:
+		case <-p.ctx.Done():
 			return
 		}
 	}
