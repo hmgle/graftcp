@@ -110,14 +110,11 @@ func clientTrace() int {
 var (
 	version   = "v0.11.0"
 	appLogger = local.NewStderrLogger()
-	cfg       = defaultConfig()
 )
 
-func init() {
-	cfg.registerFlags()
-}
-
 func main() {
+	cfg := defaultConfig()
+	cfg.registerFlags()
 	getopt.Parse()
 	if cfg.showVersion {
 		fmt.Printf("%s version %s\n", progName(), version)
@@ -132,44 +129,43 @@ func main() {
 		getopt.Usage()
 		os.Exit(1)
 	}
-	if cfg.enableDebugLog {
-		local.SetLogger(appLogger)
-	}
-
-	retCode := 0
-	defer func() { os.Exit(retCode) }()
-
 	if err := cfg.parseConfigFile(cfg.configFile); err != nil {
 		appErrorf("%v\n", err)
-		retCode = 1
-		return
+		os.Exit(1)
 	}
 	if cfg.enableDebugLog {
 		local.SetLogger(appLogger)
 	}
 	if err := cfg.resolve(); err != nil {
 		appErrorf("%v\n", err)
-		retCode = 1
-		return
+		os.Exit(1)
 	}
 
+	os.Exit(run(cfg, args))
+}
+
+func (cfg appConfig) newLocal() (*local.Local, error) {
 	l, err := local.NewLocalListener(":0")
 	if err != nil {
-		appErrorf("%v\n", err)
-		retCode = 1
-		return
+		return nil, err
 	}
 	if err := l.SetSelectMode(cfg.selectProxyMode); err != nil {
-		appErrorf("%v\n", err)
-		retCode = 1
-		return
+		return nil, err
 	}
+	// Direct mode must work without resolving any configured proxy hosts.
 	if cfg.selectProxyMode != "direct" {
 		if err := l.ConfigureProxy(cfg.socks5Addr, cfg.socks5User, cfg.socks5Pwd, cfg.httpProxyAddr); err != nil {
-			appErrorf("%v\n", err)
-			retCode = 1
-			return
+			return nil, err
 		}
+	}
+	return l, nil
+}
+
+func run(cfg appConfig, args []string) int {
+	l, err := cfg.newLocal()
+	if err != nil {
+		appErrorf("%v\n", err)
+		return 1
 	}
 	activeRegistry = l.Registry()
 	activeUDPRegistry = l.UDPRegistry()
@@ -177,38 +173,28 @@ func main() {
 	ln, err := l.StartListen()
 	if err != nil {
 		appErrorf("l.StartListen err: %s\n", err.Error())
-		retCode = 1
-		return
+		return 1
 	}
 	defer ln.Close()
 
-	dnsPort := 0
-	dnsPort6 := 0
+	var dnsPort, udpPort int
 	var dnsProxy *local.DNSProxy
 	if cfg.dnsProxy {
-		var port int
-		dnsProxy, port, err = l.ListenDNSProxy(cfg.dnsServer)
+		dnsProxy, dnsPort, err = l.ListenDNSProxy(cfg.dnsServer)
 		if err != nil {
 			appErrorf("%v\n", err)
-			retCode = 1
-			return
+			return 1
 		}
 		defer dnsProxy.Close()
-		dnsPort = port
-		dnsPort6 = dnsProxy.IPv6Port()
 	}
-	udpPort := 0
 	var udpProxy *local.UDPProxy
 	if cfg.udpProxy {
-		var port int
-		udpProxy, port, err = l.ListenUDPProxy()
+		udpProxy, udpPort, err = l.ListenUDPProxy()
 		if err != nil {
 			appErrorf("%v\n", err)
-			retCode = 1
-			return
+			return 1
 		}
 		defer udpProxy.Close()
-		udpPort = port
 	}
 
 	_, faddr := l.GetFAddr()
@@ -216,18 +202,14 @@ func main() {
 	// Linux ties ptrace ownership to the thread that forks the tracee.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	retCode = clientPrepare(cfg.tracerConfig(faddr.Port, dnsPort, dnsPort6, udpPort), args)
-	if retCode != 0 {
-		return
+	tc := cfg.tracerConfig(faddr.Port, dnsPort, dnsProxy.IPv6Port(), udpPort)
+	if code := clientPrepare(tc, args); code != 0 {
+		return code
 	}
 
 	go l.StartService(ln)
-	if dnsProxy != nil {
-		dnsProxy.Start()
-	}
-	if udpProxy != nil {
-		udpProxy.Start()
-	}
+	dnsProxy.Start()
+	udpProxy.Start()
 
 	// Let interactive tracees (e.g. shells) handle foreground Ctrl+C instead
 	// of killing the tracer and SIGKILLing the tracee via PTRACE_O_EXITKILL.
@@ -235,8 +217,9 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT)
 	defer signal.Stop(sigCh)
 
-	retCode = clientTrace()
-	if retCode < 0 {
-		retCode = 1
+	code := clientTrace()
+	if code < 0 {
+		return 1
 	}
+	return code
 }
