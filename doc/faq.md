@@ -8,7 +8,7 @@
 
 `graftcp` intercepts `connect(2)` at the Linux syscall level, after the application has already resolved hostnames to IP addresses. As a result, `graftcp` always forwards `IP:port` (never a hostname) to the upstream SOCKS5 or HTTP proxy.
 
-When you also enable `--enable-dns`, UDP/53 DNS queries are redirected to `graftcp`'s embedded local listener and forwarded over the proxy to `--dns-server` (default `1.1.1.1:53`), returning real IP addresses.
+When `--enable-dns` is also enabled, `graftcp` forwards UDP/53 queries over DNS-over-TCP to `--dns-server` (default `1.1.1.1:53`) through the configured proxy selection path, and the traced process connects to whichever IPs the upstream resolver returns.
 
 Because the upstream proxy only receives an IP target:
 
@@ -17,24 +17,24 @@ Because the upstream proxy only receives an IP target:
 - For non-TLS/non-HTTP traffic (or without sniffing), the upstream proxy falls back to IP/GeoIP rules.
 - To keep specific networks or direct destinations from going through the proxy at all, list their IP/CIDR ranges in `--blackip-file` (`-b`).
 
-### Why does `graftcp --enable-dns` resolve real IPs instead of Fake-IPs (`198.18.0.0/15`) in TUN mode?
+### Why does `graftcp --enable-dns` often return real IPs instead of Fake-IPs in TUN mode?
 
-In a TUN + Fake-IP setup, the TUN driver hijacks UDP/53 traffic leaving the host and replies with synthetic Fake-IPs (such as `198.18.0.0/15`).
+In a typical TUN + Fake-IP setup, the TUN driver hijacks outbound UDP/53 traffic and replies with synthetic Fake-IPs from a configured address pool (commonly `198.18.0.0/15`).
 
-With `--enable-dns`, `graftcp` rewrites UDP/53 queries to `127.0.0.1` before packets ever reach the TUN interface, then forwards them over TCP through your proxy to `--dns-server`. This gives you real A/AAAA records rather than Fake-IPs.
+With `--enable-dns`, `graftcp` intercepts the traced process's UDP/53 queries on `127.0.0.1` and forwards them via DNS-over-TCP to `--dns-server`. Under common TUN Fake-IP configurations, this usually bypasses local UDP DNS hijacking and returns the upstream resolver's records—though the final result still depends on the upstream resolver, whether `auto` mode falls back to a direct TCP connection, and whether TUN is configured to hijack TCP/53 as well.
 
-- **When this helps**: Useful per command for tools that reject reserved `198.18.0.0/15` addresses (e.g., SSRF guards), cache resolved IPs across proxy restarts, or need real IPv4/IPv6 DNS records for debugging.
-- **When to turn it off**: For everyday browsing behind a TUN proxy where you want zero-RTT Fake-IP lookups and full upstream domain/domestic CDN routing, either run without `graftcp` or pass `--disable-dns`.
+- **When this helps**: Useful per command for tools that reject reserved Fake-IP ranges (e.g., SSRF guards), cache resolved IPs across proxy restarts, or need upstream IPv4/IPv6 DNS records for debugging.
+- **When to turn it off**: If you prefer the host's normal TUN DNS handling and domain routing, either run without `graftcp` or pass `--disable-dns`.
 
 ## DNS and Local Addresses
 
-### I am suffering from DNS cache poisoning. Can `graftcp` protect DNS?
+### I am suffering from DNS cache poisoning. Can `graftcp` help?
 
-Yes. Pass `--enable-dns` to forward UDP/53 queries as DNS-over-TCP through the configured proxy, and use `--dns-server` to pick the upstream resolver (default `1.1.1.1:53`). Dedicated DNS tools such as [`dnscrypt-proxy`](https://github.com/jedisct1/dnscrypt-proxy) also remain good complements.
+It can help mitigate common UDP DNS spoofing or hijacking. Pass `--enable-dns` to forward UDP/53 queries as DNS-over-TCP through the configured proxy, and use `--dns-server` to pick the upstream resolver (default `1.1.1.1:53`). Note that plain DNS-over-TCP does not provide transport encryption or cryptographic DNS data authenticity (see [RFC 4033](https://www.rfc-editor.org/rfc/rfc4033)); dedicated DNS tools such as [`dnscrypt-proxy`](https://github.com/jedisct1/dnscrypt-proxy) remain good complements.
 
 ### Does `graftcp` redirect connections to `localhost` or LAN addresses?
 
-- **Loopback and unspecified local addresses** (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::/128`) are ignored by default. Pass `--not-ignore-local` (`-n`) to proxy them too (avoid this if your proxy itself listens on loopback, or traffic may loop).
+- **Loopback and unspecified local addresses** (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::/128`) are ignored by default. Pass `--not-ignore-local` (`-n`) to forward loopback connections initiated by the traced process through the upstream proxy as well (`graftcp`'s own embedded proxy outbound connections are not traced).
 - **Private LAN ranges** (such as RFC 1918 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are **not** ignored by default. Put them in `--blackip-file` (`-b`) to connect directly.
 - To proxy **only** specific IP/CIDR ranges, use `--whiteip-file` (`-w`). Both files support `#` comments and surrounding whitespace.
 
@@ -68,6 +68,17 @@ sudo setcap 'cap_sys_ptrace,cap_sys_admin+ep' ./graftcp-cap
 
 No. macOS's `ptrace(2)` does not provide the tracing primitives `graftcp` requires. See [issue #12](https://github.com/hmgle/graftcp/issues/12).
 
-### What is `mgraftcp`?
+### What is `mgraftcp`, and what is the full configuration search order?
 
-`mgraftcp` is a compatibility symlink to `graftcp` kept for existing scripts and configurations. `graftcp` also continues to search `mgraftcp.conf` paths (and ships `example-mgraftcp.conf`) as fallbacks if no `graftcp.conf` is found. New setups should use `graftcp` and `graftcp.conf`.
+`mgraftcp` is a compatibility symlink to `graftcp` kept for existing scripts and configurations. New setups should use `graftcp` and `graftcp.conf`.
+
+When `--config` is passed explicitly, `graftcp` reads only that file and fails if it cannot be opened (no fallback to default paths). Otherwise, it searches the following paths in order and loads the first regular file found:
+
+1. `<executable-dir>/graftcp.conf`
+2. `<executable-dir>/mgraftcp.conf`
+3. `$XDG_CONFIG_HOME/graftcp/graftcp.conf` *(when `XDG_CONFIG_HOME` is set)*
+4. `$XDG_CONFIG_HOME/mgraftcp/mgraftcp.conf` *(when `XDG_CONFIG_HOME` is set)*
+5. `$HOME/.config/graftcp/graftcp.conf`
+6. `$HOME/.config/mgraftcp/mgraftcp.conf`
+7. `/etc/graftcp/graftcp.conf`
+8. `/etc/mgraftcp/mgraftcp.conf`

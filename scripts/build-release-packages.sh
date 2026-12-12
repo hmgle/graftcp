@@ -54,7 +54,7 @@ fi
 install -m 0755 local/graftcp "$pkgroot/usr/bin/graftcp"
 ln -s graftcp "$pkgroot/usr/bin/mgraftcp"
 install -m 0644 COPYING README.md README.zh-CN.md CHANGELOG.md "$pkgroot/usr/share/doc/graftcp/"
-install -m 0644 doc/architecture.md doc/architecture.zh-CN.md doc/faq.md doc/faq.zh-CN.md "$pkgroot/usr/share/doc/graftcp/doc/"
+install -m 0644 doc/*.md "$pkgroot/usr/share/doc/graftcp/doc/"
 install -m 0644 example-graftcp.conf "$pkgroot/usr/share/doc/graftcp/examples/graftcp.conf"
 install -m 0644 example-mgraftcp.conf "$pkgroot/usr/share/doc/graftcp/examples/mgraftcp.conf"
 install -m 0644 example-blacklist-ip.txt "$pkgroot/usr/share/doc/graftcp/examples/blacklist-ip.txt"

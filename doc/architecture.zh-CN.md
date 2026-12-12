@@ -38,7 +38,7 @@ DNS 代理默认关闭。启用后：
 
 DNS 关键行为：
 
-- **优先于 IP 黑白名单**：UDP/53 改写先于 `--blackip-file` / `--whiteip-file` 生效，以确保 `127.0.0.53:53` 等本机 stub resolver 查询也能被代理。
+- **优先于 IP 黑白名单与本地地址过滤**：UDP/53 改写先于本地地址过滤（`--ignore-local`）以及 `--blackip-file` / `--whiteip-file` 生效，以确保 `127.0.0.53:53` 等本机 stub resolver 查询也能被代理。
 - **优先于通用 UDP**：同时启用 `--enable-dns` 与 `--enable-udp` 时，UDP/53 始终走 DNS-over-TCP 路径。
 - **保留 `sockaddr` 改写**：与 TCP 和通用 UDP 不同，DNS 的 `sockaddr` 改写在 syscall 返回后会被刻意保留，以确保 musl 等会对照发送侧 `sockaddr` 校验响应来源的 resolver 能继续把内嵌 DNS 代理视为预期 peer。
 
@@ -48,7 +48,7 @@ DNS 关键行为：
 
 1. `graftcp` 启动一个独立的内嵌 UDP listener。
 2. UDP `connect()`、`sendto()`、`sendmsg()`、`sendmmsg()` 的目的地址会被改写为 loopback token endpoint。
-3. 内嵌 UDP listener 将 token 映射回原始目标地址：选中 SOCKS5 时通过 **SOCKS5 UDP ASSOCIATE** 转发；在 `direct` 模式或 `auto` 回退场景下通过直连 UDP 转发。
+3. 内嵌 UDP listener 将 token 映射回原始目标地址：选中 SOCKS5 时通过 **SOCKS5 UDP ASSOCIATE** 转发；在 `direct` 模式或回退场景下通过直连 UDP 转发。
 
 UDP 注意事项：
 
@@ -61,31 +61,35 @@ UDP 注意事项：
 因为 `graftcp` 在 socket syscall 层工作，目标进程在调用 `connect(2)` 前就已经完成了域名解析。因此：
 
 - `graftcp` 发往上游 SOCKS5 / HTTP 代理的目标地址始终是 **IP:port**，而不是域名。
-- 即便启用了 `--enable-dns`，查询也会先解析出真实 IP 再由目标进程建连，`graftcp` 不会把代理目标还原回域名。
+- 开启 `--enable-dns` 后，`graftcp` 会截获目标进程的 UDP/53 查询，并按当前代理选择策略以 DNS-over-TCP 转发至 `--dns-server`；目标进程拿到的是上游解析器实际返回的地址，后续建连时 `graftcp` 不会把代理目标还原回域名。
 - 上游如果是规则分流代理（如 Clash/mihomo、sing-box），基于请求目标的域名规则无法直接命中，需要依赖上游的流量嗅探（TLS SNI / HTTP `Host`）或回退到 IP/GeoIP 规则。
 
 关于与 TUN Fake-IP 或规则分流代理配合使用的实践建议，请参见 [常见问题与排障](./faq.zh-CN.md#与规则分流代理或-tun-fake-ip-同时使用)。
 
 ## 代理选择策略与地址规则
 
-`--select_proxy_mode` 决定出站拨号策略：
+`--select_proxy_mode` 决定出站拨号策略（未配置的代理会被跳过）：
 
-- `auto`（默认）：SOCKS5 已配置且可达时优先使用 SOCKS5；TCP 场景不可达时回退到 HTTP 代理；通用 UDP 在 SOCKS5 UDP ASSOCIATE 失败时回退直连 UDP。
-- `random`：在已配置的代理间随机选择。
-- `only_socks5`：仅使用 SOCKS5 代理。
-- `only_http_proxy`：仅使用 HTTP 代理。由于 HTTP CONNECT 不支持 UDP，会拒绝通用 UDP 会话。
-- `direct`：直连目标，不拨号任何代理，也无需解析代理地址。
+| 模式 | TCP 与 DNS-over-TCP | 通用 UDP（`--enable-udp`） |
+| :--- | :--- | :--- |
+| `auto`（默认） | SOCKS5 → HTTP → 直连 | SOCKS5 → 直连 |
+| `random` | 在已配置的 SOCKS5 / HTTP 中随机选一个（拨号失败不回退） | SOCKS5 → 直连 |
+| `only_socks5` | 仅 SOCKS5 | 仅 SOCKS5 |
+| `only_http_proxy` | 仅 HTTP | 拒绝（HTTP CONNECT 不支持 UDP） |
+| `direct` | 仅直连 | 仅直连 |
+
+> **关于 `auto` 模式直连回退**：在 `auto` 模式下，如果已配置的所有代理都拨号失败，TCP、DNS-over-TCP 以及通用 UDP 最终都会回退为**直连**。如果不允许流量意外绕过代理，请使用 `--select_proxy_mode only_socks5` 或 `only_http_proxy`。
 
 其他地址规则：
 
-- **隐含 SOCKS5 默认值**：当 `--socks5` 与 `--http_proxy` 均未配置且模式不是 `direct` 时，默认回退到 SOCKS5 `127.0.0.1:1080`。配置任意代理或设为 `direct` 都会禁用该隐含默认值，因此单独配置 `--http_proxy` 时不会去连 SOCKS5。
+- **隐含 SOCKS5 默认值**：当 `--socks5` 与 `--http_proxy` 均未配置且模式不是 `direct` 时，默认回退到 SOCKS5 `127.0.0.1:1080`。配置任意代理或设为 `direct` 都会禁用该隐含默认值，因此单独配置 `--http_proxy` 时不会去连 SOCKS5，`direct` 模式也无需解析代理地址。
 - **SOCKS5 Unix socket**：`--socks5` 对 TCP CONNECT 同时支持 TCP 地址（`127.0.0.1:1080`）和 Unix socket（`unix:/path/tor.sock` 或 `/path/tor.sock`）。SOCKS5 UDP ASSOCIATE 仍要求 TCP SOCKS5 endpoint。
 - **HTTP 代理格式**：`--http_proxy` 支持 `host:port` 或 `http://[user:pass@]host:port`；不支持连向代理本身的 `https://` TLS。
 
 ## 内核要求、跟踪机制与边界行为
 
 - **最低内核版本**：需要 Linux 3.8+（依赖 `PTRACE_O_EXITKILL`；如果 tracer 异常退出，内核会终止被跟踪进程）。
-- **seccomp-BPF 加速**：在支持的内核上自动安装 seccomp-BPF 过滤器，仅让 socket 相关 syscall 陷入 tracer；不支持时自动回退为全 syscall 停点，无需手动配置。
+- **seccomp-BPF 加速**：在支持的内核上自动安装 seccomp-BPF 过滤器，仅让必要的网络、描述符管理（`close`、`close_range`、`dup*`、`fcntl`、`ioctl`）以及进程创建（`clone`、`clone3`、`fork`、`vfork`、`unshare`）相关 syscall 陷入 tracer；不支持时自动回退为全 syscall 停点，无需手动配置。
 - **权限限制**：受标准 `ptrace(2)` 权限约束（Yama `ptrace_scope`、setuid 程序、Linux capabilities）。
 - **IPv6 双栈要求**：TCP 与通用 UDP 的 token 路由使用 `::ffff:127.x.y.z`，要求双栈 socket；强依赖 `IPV6_V6ONLY=1` 的 socket 不在 token 路由支持范围内（原生 IPv6 UDP/53 DNS 在 `[::1]` 可用时走独立 listener）。
 - **文件描述符跟踪**：跟踪 `dup*`、`fcntl(F_DUPFD*)`、`unshare(CLONE_FILES)`，以及编译头文件支持时的 `close_range()`（含 `CLOSE_RANGE_UNSHARE` 和 `CLOSE_RANGE_CLOEXEC`）。通过 `SCM_RIGHTS` 接收的描述符可能漏跟踪。

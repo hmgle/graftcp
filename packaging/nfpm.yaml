@@ -31,20 +31,8 @@ contents:
     dst: /usr/share/doc/graftcp/README.zh-CN.md
     file_info:
       mode: 0644
-  - src: ./doc/architecture.md
-    dst: /usr/share/doc/graftcp/doc/architecture.md
-    file_info:
-      mode: 0644
-  - src: ./doc/architecture.zh-CN.md
-    dst: /usr/share/doc/graftcp/doc/architecture.zh-CN.md
-    file_info:
-      mode: 0644
-  - src: ./doc/faq.md
-    dst: /usr/share/doc/graftcp/doc/faq.md
-    file_info:
-      mode: 0644
-  - src: ./doc/faq.zh-CN.md
-    dst: /usr/share/doc/graftcp/doc/faq.zh-CN.md
+  - src: ./doc/*.md
+    dst: /usr/share/doc/graftcp/doc/
     file_info:
       mode: 0644
   - src: ./CHANGELOG.md
