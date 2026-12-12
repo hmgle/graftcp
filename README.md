@@ -2,198 +2,135 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-## Introduction
+`graftcp` redirects TCP connections from any Linux command through a SOCKS5 or HTTP proxy without `LD_PRELOAD`, with optional DNS-over-TCP forwarding and SOCKS5 UDP proxying.
 
-`graftcp` redirects TCP connections from an arbitrary Linux process to SOCKS5 or HTTP proxies by tracing socket syscalls with `ptrace(2)`. It can also redirect UDP/53 DNS queries to an embedded DNS-over-TCP forwarder and proxy generic UDP through SOCKS5 UDP ASSOCIATE or direct UDP when explicitly enabled.
+## Highlights
 
-The old `graftcp` + `graftcp-local` split runtime has been merged into a single command:
-
-- `graftcp` is now the primary entrypoint.
-- `mgraftcp` remains available as a compatibility alias.
-- There is no standalone local daemon.
-- There is no FIFO, `/proc` scan, or `netlink` socket reverse lookup.
-- Each intercepted connection gets a unique loopback token IP, and the embedded local proxy resolves that token in-process.
-
-Compared with `tsocks`, `proxychains`, or `proxychains-ng`, this still does not depend on `LD_PRELOAD`, so statically linked binaries such as most Go programs can be traced as well.
+- **No `LD_PRELOAD` required**: Traces syscalls with `ptrace(2)` and seccomp-BPF, so statically linked binaries (Go, Rust, etc.) work out of the box.
+- **Flexible upstream support**: SOCKS5 (TCP or Unix domain socket), HTTP CONNECT (with optional `user:pass` auth), or `direct` mode.
+- **Optional DNS and UDP**: Forward UDP/53 via DNS-over-TCP (`--enable-dns`) and generic UDP via SOCKS5 UDP ASSOCIATE (`--enable-udp`).
+- **IP/CIDR routing filters**: Bypass listed ranges with `--blackip-file` or proxy only selected ranges with `--whiteip-file`.
+- **Single-command workflow**: No separate daemon to start or manage; wrap a single command or an interactive shell.
 
 ## Installation
 
-Download `.deb`, `.rpm`, or `.tar.gz` packages for Linux `amd64`, `arm64`,
-`armv7`, and `386`, along with `SHA256SUMS`, from the
-[latest GitHub release](https://github.com/hmgle/graftcp/releases/latest).
+### Prebuilt Packages (`.deb`, `.rpm`, `.tar.gz`)
 
-Arch Linux `x86_64` users can install the stable release from
-[the `graftcp` AUR package](https://aur.archlinux.org/packages/graftcp).
+Download prebuilt packages for Linux `amd64`, `arm64`, `armv7`, and `386` (with `SHA256SUMS`) from [GitHub Releases](https://github.com/hmgle/graftcp/releases/latest).
 
-Building from source requires Linux, the Go version specified in
-[`local/go.mod`](./local/go.mod), and a C toolchain.
+### Arch Linux (AUR)
+
+Install the stable release from the [AUR `graftcp` package](https://aur.archlinux.org/packages/graftcp):
+
+```sh
+yay -S graftcp
+```
+
+### Build from Source
+
+Requires Linux, a C toolchain (`gcc`, `make`), and the Go version specified in [`local/go.mod`](https://github.com/hmgle/graftcp/blob/master/local/go.mod):
 
 ```sh
 git clone https://github.com/hmgle/graftcp.git
 cd graftcp
 make
-```
-
-The build output is `local/graftcp`. `local/mgraftcp` is created as a compatibility alias.
-
-To install it:
-
-```sh
 sudo make install
 ```
 
-## Usage
+`make` produces `local/graftcp` (if running from the build tree without installing, replace `graftcp` with `./local/graftcp` below).
 
-```console
-$ ./local/graftcp --help
-Usage: graftcp [-hn] [-b value] [--config value] [--disable-dns] [--disable-udp] [--dns-server value] [--enable-debug-log] [--enable-dns] [--enable-udp] [--http_proxy value] [--ignore-local] [--select_proxy_mode value] [--socks5 value] [--socks5_password value] [--socks5_username value] [-u value] [--version] [-w value] [parameters ...]
- -b, --blackip-file=value
-                    Destinations in the black-ip-file connect directly
-     --config=value
-                    Path to the configuration file
-     --disable-dns  Disable DNS proxy
-     --disable-udp  Disable generic UDP proxy
-     --dns-server=value
-                    DNS upstream server address, e.g.: 1.1.1.1:53 [1.1.1.1:53]
-     --enable-debug-log
-                    Enable debug log
-     --enable-dns   Enable DNS proxy for UDP/53 queries
-     --enable-udp   Enable generic UDP proxy
- -h, --help         Display this help and exit
-     --http_proxy=value
-                    HTTP proxy address, e.g.: 127.0.0.1:8080 or
-                    http://user:pass@127.0.0.1:8080
-     --ignore-local
-                    Ignore loopback and unspecified local destinations (default)
- -n, --not-ignore-local
-                    Redirect loopback and unspecified local destinations through
-                    the proxy as well
-     --select_proxy_mode=value
-                    Set the mode for select a proxy [auto | random |
-                    only_http_proxy | only_socks5 | direct] [auto]
-     --socks5=value
-                    SOCKS5 address, e.g.: 127.0.0.1:1080 or unix:/path/tor.sock
-                    (default 127.0.0.1:1080 when no proxy is configured)
-     --socks5_password=value
-                    SOCKS5 password
-     --socks5_username=value
-                    SOCKS5 username
- -u, --username=value
-                    Run command as USERNAME handling setuid and/or setgid
-     --version      Print version information
- -w, --whiteip-file=value
-                    Only redirect traffic whose destination IP is in the
-                    white-ip-file
+## Quick Start
+
+When no proxy is configured, `graftcp` defaults to SOCKS5 at `127.0.0.1:1080`.
+
+```bash
+# Route a command through a SOCKS5 proxy
+graftcp --socks5 127.0.0.1:1080 curl https://example.com
+
+# Route through an HTTP proxy (credentials optional)
+graftcp --http_proxy http://user:pass@127.0.0.1:8080 git clone https://github.com/hmgle/graftcp.git
+
+# Proxy UDP/53 DNS queries via DNS-over-TCP (default upstream: 1.1.1.1:53)
+graftcp --enable-dns --dns-server 1.1.1.1:53 curl https://example.com
+
+# Start a proxied interactive Bash shell
+graftcp bash --rcfile <(echo 'PS1="(graftcp) $PS1"')
+
+# Strict SOCKS5 over a Unix socket (e.g., Tor; never falls back to direct)
+graftcp --select_proxy_mode only_socks5 --socks5 unix:/path/tor.sock curl https://example.com
+
+# Enable generic UDP proxying (SOCKS5 UDP ASSOCIATE)
+graftcp --enable-udp --socks5 127.0.0.1:1080 your-udp-client
+
+# Connect directly to listed IPs/CIDRs (e.g., private LAN ranges)
+graftcp --blackip-file /usr/share/doc/graftcp/examples/blacklist-ip.txt curl https://example.com
 ```
 
-Examples:
+> **Direct fallback in `auto` mode**: By default (`--select_proxy_mode auto`), if every configured proxy fails to dial, TCP, DNS-over-TCP, and generic UDP connections fall back to **direct** connections. Use `--select_proxy_mode only_socks5` or `only_http_proxy` if traffic must never bypass the proxy.
 
-```sh
-./local/graftcp --socks5 127.0.0.1:1080 curl https://example.com
-./local/graftcp --select_proxy_mode only_socks5 --socks5 unix:/path/tor.sock curl https://example.com
-./local/graftcp --enable-dns --dns-server 1.1.1.1:53 curl https://example.com
-./local/graftcp --enable-udp --socks5 127.0.0.1:1080 your-udp-client
-./local/graftcp --http_proxy 127.0.0.1:8080 git clone https://github.com/hmgle/graftcp.git
-./local/graftcp bash --rcfile <(echo 'PS1="(graftcp) $PS1"')
-```
+### Common Options
 
-`mgraftcp` can be used in the same way for users who adopted the merged binary before this command name was restored.
+Run `graftcp --help` for the complete list of flags.
+
+| Option | Config Key | Description |
+| :--- | :--- | :--- |
+| `--socks5 <addr>` | `socks5` | SOCKS5 endpoint (`127.0.0.1:1080` or `unix:/path/tor.sock`) |
+| `--socks5_username` / `--socks5_password` | `socks5_username` / `socks5_password` | SOCKS5 credentials |
+| `--http_proxy <addr>` | `http_proxy` | HTTP proxy (`host:port` or `http://[user:pass@]host:port`) |
+| `--select_proxy_mode <mode>` | `select_proxy_mode` | `auto` (default), `random`, `only_socks5`, `only_http_proxy`, or `direct` |
+| `--enable-dns` / `--disable-dns` | `dns_proxy` | Enable or disable UDP/53 DNS-over-TCP proxying (default: off) |
+| `--dns-server <addr>` | `dns_server` | Upstream DNS server for `--enable-dns` (default: `1.1.1.1:53`) |
+| `--enable-udp` / `--disable-udp` | `udp_proxy` | Enable or disable generic UDP proxying (default: off) |
+| `-b, --blackip-file <path>` | `blackip_file_path` | Bypass proxy (connect directly) for listed IPs/CIDRs |
+| `-w, --whiteip-file <path>` | `whiteip_file_path` | Proxy only traffic matching listed IPs/CIDRs |
+| `--ignore-local` / `-n, --not-ignore-local` | `ignore_local` | Ignore loopback/unspecified destinations (default: ignore) |
+| `-u, --username <user>` | `username` | Drop privileges and run the traced command as `<user>` |
+| `--config <path>` | — | Load a specific configuration file (fails if missing; no fallback) |
+| `--enable-debug-log` | `enable_debug_log` | Enable debug logs on stderr |
+
+When `--enable-dns` is enabled, UDP/53 redirection takes precedence over `--blackip-file`, `--whiteip-file`, and local-address filtering.
 
 ## Configuration
 
-`graftcp` looks for configuration files in this order:
+Create `~/.config/graftcp/graftcp.conf` to avoid repeating proxy flags on every command:
 
-1. The file passed by `--config`
-2. `<executable-dir>/graftcp.conf` (next to the resolved binary)
-3. `<executable-dir>/mgraftcp.conf`
-4. `$XDG_CONFIG_HOME/graftcp/graftcp.conf`
-5. `$XDG_CONFIG_HOME/mgraftcp/mgraftcp.conf`
-6. `$HOME/.config/graftcp/graftcp.conf`
-7. `$HOME/.config/mgraftcp/mgraftcp.conf`
-8. `/etc/graftcp/graftcp.conf`
-9. `/etc/mgraftcp/mgraftcp.conf`
-
-An example config is available in [`example-graftcp.conf`](./example-graftcp.conf). [`example-mgraftcp.conf`](./example-mgraftcp.conf) is kept for compatibility with the alias name.
-
-Config keys mirror the CLI flags: `dns_proxy = true` -> `--enable-dns`, `udp_proxy = true` -> `--enable-udp`, `ignore_local = false` -> `--not-ignore-local` (override with `--ignore-local`), and `enable_debug_log = true` -> `--enable-debug-log`. CLI flags override config values. Unknown keys or invalid values emit a warning on stderr.
-
-## How It Works
-
-1. `graftcp` starts an embedded local TCP listener and then traces the target command with `ptrace(2)`.
-2. For every intercepted `connect(2)`, it records the original destination in an in-process route table and allocates a unique loopback token IP from `127.0.0.0/8`.
-3. The tracee's destination sockaddr is rewritten to that token IP plus the embedded listener port.
-4. When the embedded listener accepts the connection, it reads the token from `LocalAddr()`, resolves the original destination from the route table, then dials the configured SOCKS5/HTTP/direct path.
-5. After the syscall returns, `graftcp` restores the tracee's original sockaddr buffer on a best-effort basis.
-
-For IPv6 `connect(2)`, `graftcp` rewrites to an IPv4-mapped loopback address (`::ffff:127.x.y.z`) so the same token registry can be reused.
-
-When DNS proxying is enabled, `graftcp` also starts an embedded UDP DNS listener (binding an independent `[::1]` port when IPv6 loopback is available, and falling back to `::ffff:127.0.0.1` on the IPv4 DNS port otherwise). UDP destinations on port 53 in `connect()`, `sendto()`, `sendmsg()`, and `sendmmsg()` are rewritten to that listener, and each DNS payload is forwarded to the configured upstream DNS server over TCP through the same proxy selection path. DNS sockaddr rewrites are intentionally left in place after the syscall returns so resolvers such as musl, which validate replies against the send-side sockaddr buffer, continue to see the embedded DNS proxy as the expected peer.
-
-When generic UDP proxying is enabled, `graftcp` starts a separate UDP listener. UDP `connect()`, `sendto()`, `sendmsg()`, and `sendmmsg()` targets are rewritten to loopback token endpoints; the embedded listener maps each token back to the original destination and forwards packets through SOCKS5 UDP ASSOCIATE when SOCKS5 is selected, or direct UDP in `direct` mode and fallback cases.
-
-## Notes
-
-- Requires Linux 3.8 or later for `PTRACE_O_EXITKILL`. If the tracer dies, the kernel kills the processes it is tracing.
-- `ptrace(2)` permissions still apply. If tracing is blocked, check Yama `ptrace_scope`, capabilities, or run as root when appropriate.
-- If a child creation event is lost or concurrent forks report a reused PID and the creator is ambiguous, graftcp warns and resumes the child. Connections on inherited sockets can bypass redirection. With `CLONE_FILES`, the kernel still shares the descriptor table, but graftcp tracks the tasks separately. One task can miss a socket opened by another or use stale socket type information after a descriptor is reused.
-- On supported kernels `graftcp` installs a seccomp-BPF filter so only socket-related syscalls trap into the tracer, reducing tracing overhead; on kernels without seccomp filtering it falls back to stopping on every syscall. This is automatic and needs no configuration.
-- Loopback and unspecified local destinations (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::/128`) are ignored by default. Private LAN ranges (such as RFC 1918 `10.0.0.0/8` or `192.168.0.0/16`) are not ignored unless listed in `--blackip-file`. Use `--not-ignore-local` to proxy loopback/unspecified destinations as well. Both `--blackip-file` and `--whiteip-file` ignore `#` comments and surrounding whitespace.
-- DNS proxying is disabled by default. Use `--enable-dns` to enable the UDP/53 DNS-over-TCP path, and `--dns-server` to choose the upstream server. When enabled, UDP/53 rewrites apply before `--blackip-file` / `--whiteip-file` checks so stub resolvers such as `127.0.0.53:53` are redirected as well.
-- Generic UDP proxying is disabled by default. Use `--enable-udp` to enable it.
-- Generic UDP mappings that the kernel may retain after a successful `connect()` or corked send stay allocated until graftcp exits, even after the socket closes. Once graftcp observes `UDP_CORK` being enabled, it also retains mappings from subsequent sends on that socket after corking is disabled. A short `sendmmsg()` result can hide a send whose `msg_len` writeback failed, so a corked batch can retain one additional mapping. Long-running commands that use many distinct IP:port pairs this way can accumulate mappings. Idle cleanup scans only transient routes.
-- HTTP proxy mode accepts `host:port` or `http://[user:pass@]host:port` (TLS `https://` to the proxy is unsupported) and does not support generic UDP. `auto` prefers SOCKS5 UDP when available and falls back to direct UDP if the SOCKS5 UDP association fails; `only_http_proxy` rejects generic UDP sessions.
-- SOCKS5 can use a TCP endpoint (`127.0.0.1:1080`) or a Unix socket endpoint (`unix:/path/tor.sock` or `/path/tor.sock`) for TCP CONNECT traffic. SOCKS5 UDP ASSOCIATE still requires a TCP SOCKS5 endpoint.
-- When neither `--socks5` nor `--http_proxy` is configured (and `--select_proxy_mode` is not `direct`), graftcp falls back to SOCKS5 `127.0.0.1:1080`. Configuring any proxy or selecting `direct` disables this implicit default, so `--http_proxy` alone never dials a SOCKS5 endpoint and `direct` mode does not require resolving proxy addresses.
-- DNS proxying has precedence over generic UDP for UDP/53 when both are enabled.
-- The proxy configuration file covers proxy endpoints and the common routing flags. CLI flags still override config values.
-- TCP and generic UDP syscall address buffers are restored after `connect()` / `sendto()` / `sendmsg()` / `sendmmsg()` returns on a best-effort basis; DNS proxy rewrites are kept in place for resolver source-address checks. Clients that require `recvfrom()` to report the original remote address may still not be fully transparent.
-- IPv6 token routing uses IPv4-mapped loopback addresses and requires a dual-stack socket; sockets that require `IPV6_V6ONLY=1` are out of scope for token-routed TCP/generic UDP (native IPv6 UDP/53 DNS uses the independent `[::1]` listener when available). A UDP socket connected to a mapped token can only send to IPv4 destinations, including within a batch.
-- Socket tracking uses the descriptor operations graftcp observes. It tracks aliases created by `dup*` and `fcntl(F_DUPFD*)`. A successful `unshare(CLONE_FILES)` separates the caller’s tracked table. When the build headers expose `close_range()`, graftcp handles successful range closes, including `CLOSE_RANGE_UNSHARE` and `CLOSE_RANGE_CLOEXEC`. Descriptors received via `SCM_RIGHTS` can go untracked.
-- Loopback-token registrations are reclaimed on accept or by idle cleanup, not on every failed or abandoned connect.
-- The design intentionally favors a single in-process tracer/proxy and loopback-token routing over the old daemon/FIFO/socket-lookup model.
-
-## FAQ and Tips
-
-### Will `graftcp` redirect a connection whose target is localhost?
-
-Not by default. Local destinations are ignored. Use `--not-ignore-local` to redirect them too. To ignore more addresses, add them to a black-ip file (`-b`); to redirect only certain addresses, add them to a white-ip file (`-w`). See `graftcp --help`.
-
-### I am suffering a DNS cache-poisoning attack. Does `graftcp` handle DNS?
-
-It can. Use `--enable-dns` to forward UDP/53 queries as DNS-over-TCP through the selected proxy, and `--dns-server` to choose the upstream resolver. Tools like [`dnscrypt-proxy`](https://github.com/jedisct1/dnscrypt-proxy) remain good complements.
-
-### Running `graftcp yay` or `graftcp sudo ...` errors out and exits. How to fix?
-
-`yay` on Arch Linux actually invokes `sudo pacman ...`, which requires the tracer to have privileges to trace the child process. Start `graftcp` with `sudo` and drop back to your user for the command: `sudo graftcp sudo -u $USER yay`, or `sudo graftcp -u $USER sudo ...`.
-
-If that is too verbose, give a copy of the binary the needed capabilities:
-
-```sh
-cp local/graftcp sumg
-sudo setcap 'cap_sys_ptrace,cap_sys_admin+ep' ./sumg
-# ./sumg yay
-# ./sumg sudo ...
+```ini
+socks5 = 127.0.0.1:1080
+dns_proxy = true
+dns_server = 1.1.1.1:53
 ```
 
-### `clone(2)` has a `CLONE_UNTRACED` flag to avoid being traced. How does `graftcp` force tracing?
+Example files are available on GitHub ([`example-graftcp.conf`](https://github.com/hmgle/graftcp/blob/master/example-graftcp.conf), [`example-blacklist-ip.txt`](https://github.com/hmgle/graftcp/blob/master/example-blacklist-ip.txt), [`example-whitelist-ip.txt`](https://github.com/hmgle/graftcp/blob/master/example-whitelist-ip.txt)) and in `/usr/share/doc/graftcp/examples/` when installed from release packages.
 
-On x86-64, `graftcp` attempts to clear `CLONE_UNTRACED` in the flags register for legacy `clone(2)`. This rewrite is specific to that syscall and architecture. Linux can also restrict `ptrace(2)` via [`/proc/sys/kernel/yama/ptrace_scope`](https://www.kernel.org/doc/Documentation/security/Yama.txt). If tracing fails, check this value.
+Without `--config`, `graftcp` searches these standard locations in order (CLI flags always override config file values):
 
-### Does it support macOS?
+1. `<executable-dir>/graftcp.conf`
+2. `$XDG_CONFIG_HOME/graftcp/graftcp.conf`
+3. `$HOME/.config/graftcp/graftcp.conf`
+4. `/etc/graftcp/graftcp.conf`
 
-No. macOS's `ptrace(2)` is not capable enough for this. See [issue 12](https://github.com/hmgle/graftcp/issues/12).
+*(Legacy `mgraftcp.conf` paths are also checked for compatibility; see the [FAQ](./doc/faq.md#what-is-mgraftcp-and-what-is-the-full-configuration-search-order) for the exact search order.)*
 
-## TODO
+## Key Notes
 
-- [ ] Virtualize `getpeername()` / `getsockname()` so traced programs observe the original remote address
+- **Linux & `ptrace` requirements**: Requires Linux 3.8+ (`PTRACE_O_EXITKILL`) and permission to `ptrace(2)` the target process. For `sudo` / `yay` or Yama `ptrace_scope` errors, see the [FAQ](./doc/faq.md#permissions-and-process-tracing).
+- **Local vs. LAN traffic**: Loopback and unspecified local addresses (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::/128`) are ignored by default. Private LAN ranges (`10.0.0.0/8`, `192.168.0.0/16`, etc.) are **not** ignored unless listed in `--blackip-file`.
+- **IP-based forwarding & rule-based proxies**: Because `graftcp` intercepts socket syscalls after name resolution, it always forwards `IP:port`—not hostnames—to the upstream proxy. With `--enable-dns`, UDP/53 queries are sent to `--dns-server` over DNS-over-TCP, which under common TUN Fake-IP setups usually bypasses local UDP DNS hijacking; see the [FAQ](./doc/faq.md#using-graftcp-with-rule-based-proxies-and-tun-fake-ip) for upstream domain routing and sniffing guidance.
+- **DNS and UDP are opt-in**: Both DNS proxying and generic UDP proxying are disabled by default; enable them via CLI flags (`--enable-dns` / `--enable-udp`) or the config file (`dns_proxy = true` / `udp_proxy = true`).
+
+## Documentation
+
+- [**Architecture & Technical Details**](./doc/architecture.md) — TCP, DNS-over-TCP, generic UDP, proxy selection matrix, IPv6, syscall/FD tracking, and edge cases.
+- [**FAQ & Troubleshooting**](./doc/faq.md) — Rule-based proxies and TUN Fake-IP, DNS spoofing, `sudo`/`yay`, `ptrace_scope`, macOS, and `mgraftcp` compatibility.
+- [**Changelog**](./CHANGELOG.md) — Release history.
 
 ## Acknowledgements
 
-- [maybe](https://github.com/p-e-w/maybe), [proxychains](http://proxychains.sourceforge.net/) and [proxychains-ng](https://github.com/rofl0r/proxychains-ng) for inspiration
+- [maybe](https://github.com/p-e-w/maybe), [proxychains](http://proxychains.sourceforge.net/), and [proxychains-ng](https://github.com/rofl0r/proxychains-ng) for inspiration
 - [strace](https://strace.io/)
 - [uthash](https://troydhanson.github.io/uthash/)
 
-## LICENSE
+## License
 
 Copyright &copy; 2016, 2018-2026 Hmgle &lt;dustgle@gmail.com&gt;
 

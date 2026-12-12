@@ -31,6 +31,10 @@ contents:
     dst: /usr/share/doc/graftcp/README.zh-CN.md
     file_info:
       mode: 0644
+  - src: ./doc/*.md
+    dst: /usr/share/doc/graftcp/doc/
+    file_info:
+      mode: 0644
   - src: ./CHANGELOG.md
     dst: /usr/share/doc/graftcp/CHANGELOG.md
     file_info:

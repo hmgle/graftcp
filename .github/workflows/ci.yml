@@ -53,3 +53,6 @@ jobs:
 
       - name: Run build configuration tests
         run: bash scripts/test-build-config.sh
+
+      - name: Check documentation links
+        run: python3 scripts/check-doc-links.py
