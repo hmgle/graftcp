@@ -164,14 +164,10 @@ func NewLocal(listenAddr, socks5Addr, socks5Username, socks5Password, httpProxyA
 // corresponding dialer without touching the other one. Errors leave the
 // affected dialer unset and are returned to the caller.
 func (l *Local) ConfigureProxy(socks5Addr, socks5Username, socks5Password, httpProxyAddr string) error {
-	var errs []error
-	if err := l.ConfigureSOCKS5(socks5Addr, socks5Username, socks5Password); err != nil {
-		errs = append(errs, err)
-	}
-	if err := l.ConfigureHTTPProxy(httpProxyAddr); err != nil {
-		errs = append(errs, err)
-	}
-	if err := errors.Join(errs...); err != nil {
+	if err := errors.Join(
+		l.ConfigureSOCKS5(socks5Addr, socks5Username, socks5Password),
+		l.ConfigureHTTPProxy(httpProxyAddr),
+	); err != nil {
 		return err
 	}
 	return l.ValidateProxyConfig()
@@ -216,11 +212,10 @@ func (l *Local) ConfigureHTTPProxy(addr string) error {
 	if addr == "" {
 		return nil
 	}
-	hostPort := addr
-	var isAuth bool
-	var username, password string
+	u := &url.URL{Host: addr}
 	if strings.Contains(addr, "://") {
-		u, err := url.Parse(addr)
+		var err error
+		u, err = url.Parse(addr)
 		if err != nil {
 			return fmt.Errorf("parse http proxy %q: %w", addr, err)
 		}
@@ -230,29 +225,14 @@ func (l *Local) ConfigureHTTPProxy(addr string) error {
 		if u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 			return fmt.Errorf("invalid http proxy URL %q", addr)
 		}
-		hostPort = u.Host
-		if u.User != nil {
-			isAuth = true
-			username = u.User.Username()
-			password, _ = u.User.Password()
-		}
 	}
-	tcpAddr, err := net.ResolveTCPAddr("tcp", hostPort)
+	tcpAddr, err := net.ResolveTCPAddr("tcp", u.Host)
 	if err != nil {
 		return fmt.Errorf("resolve http proxy %q: %w", addr, err)
 	}
-	d := &httpDialer{
-		host:     tcpAddr.String(),
-		isAuth:   isAuth,
-		username: username,
-		password: password,
-		forward:  l.forwardDialer(),
-	}
-	if d.isAuth {
-		d.authHeader = d.proxyAuthHeader()
-	}
-	l.httpProxyDialer = d
-	return nil
+	u.Host = tcpAddr.String()
+	l.httpProxyDialer, err = newHTTPProxy(u, l.forwardDialer())
+	return err
 }
 
 // Registry exposes the route registry used by the local proxy listener.

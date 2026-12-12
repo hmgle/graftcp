@@ -7,11 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 type dialerFunc func(network, addr string) (net.Conn, error)
@@ -314,14 +317,10 @@ func TestHTTPProxyUsesProxyAuthorizationHeader(t *testing.T) {
 		_, _ = io.WriteString(clientConn, "HTTP/1.1 200 OK\r\n\r\n")
 	}()
 
-	dialer := &httpDialer{
-		host:     "proxy.test:8080",
-		isAuth:   true,
-		username: "alice",
-		password: "secret",
-		forward: dialerFunc(func(network, addr string) (net.Conn, error) {
-			return serverConn, nil
-		}),
+	u := &url.URL{Scheme: "http", Host: "proxy.test:8080", User: url.UserPassword("alice", "secret")}
+	dialer, err := proxy.FromURL(u, &counterDialer{conn: serverConn})
+	if err != nil {
+		t.Fatal(err)
 	}
 	conn, err := dialer.Dial("tcp", "target.test:443")
 	if err != nil {

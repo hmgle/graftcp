@@ -202,8 +202,7 @@ func TestConfigureHTTPProxyURLAndAuth(t *testing.T) {
 	if !ok {
 		t.Fatalf("httpProxyDialer = %T, want *httpDialer", l.httpProxyDialer)
 	}
-	if d.host != "127.0.0.1:8080" || !d.isAuth || d.username != "alice" || d.password != "secret" ||
-		!strings.HasPrefix(d.authHeader, "Proxy-Authorization: Basic ") {
+	if d.host != "127.0.0.1:8080" || d.authHeader != "Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n" {
 		t.Fatalf("unexpected httpDialer config: %+v", d)
 	}
 	if err := l.ConfigureHTTPProxy("https://127.0.0.1:8443"); err == nil {

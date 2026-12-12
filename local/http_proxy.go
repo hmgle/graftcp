@@ -31,12 +31,8 @@ var httpReaderPool = sync.Pool{
 
 type httpDialer struct {
 	host       string
-	isAuth     bool
-	username   string
-	password   string
 	authHeader string
-
-	forward proxy.Dialer
+	forward    proxy.Dialer
 }
 
 type bufferedConn struct {
@@ -82,17 +78,6 @@ func (c *bufferedConn) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(c.Conn, r)
 }
 
-func (h *httpDialer) proxyAuthHeader() string {
-	if h.authHeader != "" {
-		return h.authHeader
-	}
-	if !h.isAuth {
-		return ""
-	}
-	return "Proxy-Authorization: Basic " +
-		base64.StdEncoding.EncodeToString([]byte(h.username+":"+h.password)) + "\r\n"
-}
-
 func (h *httpDialer) Dial(network, addr string) (net.Conn, error) {
 	return h.DialContext(context.Background(), network, addr)
 }
@@ -113,9 +98,7 @@ func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net
 	req = append(req, " HTTP/1.1\r\nHost: "...)
 	req = append(req, addr...)
 	req = append(req, "\r\n"...)
-	if auth := h.proxyAuthHeader(); auth != "" {
-		req = append(req, auth...)
-	}
+	req = append(req, h.authHeader...)
 	req = append(req, "\r\n"...)
 
 	if _, err := conn.Write(req); err != nil {
@@ -125,9 +108,11 @@ func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net
 
 	r := httpReaderPool.Get().(*bufio.Reader)
 	r.Reset(conn)
-	if err := readConnectResponse(r); err != nil {
+	defer func() {
 		r.Reset(nil)
 		httpReaderPool.Put(r)
+	}()
+	if err := readConnectResponse(r); err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -137,8 +122,6 @@ func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net
 		buffered = make([]byte, n)
 		_, _ = io.ReadFull(r, buffered)
 	}
-	r.Reset(nil)
-	httpReaderPool.Put(r)
 
 	if err := clearProxyDeadline(conn); err != nil {
 		return nil, err
@@ -266,10 +249,10 @@ func newHTTPProxy(u *url.URL, forward proxy.Dialer) (proxy.Dialer, error) {
 		forward: forward,
 	}
 	if u.User != nil {
-		httpProxy.isAuth = true
-		httpProxy.username = u.User.Username()
-		httpProxy.password, _ = u.User.Password()
-		httpProxy.authHeader = httpProxy.proxyAuthHeader()
+		password, _ := u.User.Password()
+		credentials := u.User.Username() + ":" + password
+		httpProxy.authHeader = "Proxy-Authorization: Basic " +
+			base64.StdEncoding.EncodeToString([]byte(credentials)) + "\r\n"
 	}
 	return httpProxy, nil
 }
