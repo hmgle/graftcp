@@ -270,6 +270,64 @@ func TestUDPProxyOldWriteFailureKeepsReplacement(t *testing.T) {
 	}
 }
 
+func newUDPHandshakeTest(t *testing.T, mode string) (*UDPProxy, net.Conn, udpSessionKey) {
+	t.Helper()
+	p := listenTestUDPProxy(t)
+	if err := p.local.SetSelectMode(mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.local.ConfigureSOCKS5("127.0.0.1:1080", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	client, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	p.local.directDialer = &counterDialer{conn: client}
+	key := udpSessionKey{
+		client: netip.MustParseAddrPort("127.0.0.1:12345"),
+		token:  loopbackStartToken,
+		dest:   netip.MustParseAddrPort("127.0.0.1:9999"),
+	}
+	return p, peer, key
+}
+
+func TestUDPProxySkipsFallbackForSupersededSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, peer, key := newUDPHandshakeTest(t, "auto")
+		defer p.Close()
+
+		// Inspect the old worker's result before getSession discards it.
+		old := &udpSession{udpSessionKey: key}
+		p.sessions[key] = old
+		oldDone := make(chan error, 1)
+		go func() {
+			f, err := p.newUDPForwarder(old)
+			if f != nil {
+				_ = f.Close()
+				t.Error("superseded session opened a forwarder")
+			}
+			oldDone <- err
+		}()
+		if _, err := io.ReadFull(peer, make([]byte, 3)); err != nil {
+			t.Fatal(err)
+		}
+
+		key.token++
+		newDone := make(chan error, 1)
+		go func() {
+			_, err := p.getSession(key)
+			newDone <- err
+		}()
+		synctest.Wait()
+		peer.Close()
+		if err := <-oldDone; !errors.Is(err, errSessionEvicted) {
+			t.Errorf("old session returned %v, want eviction", err)
+		}
+		if err := <-newDone; err != nil {
+			t.Fatalf("replacement failed to fall back to direct UDP: %v", err)
+		}
+	})
+}
+
 func TestUDPProxyCloseCancelsPendingSessions(t *testing.T) {
 	testPendingUDPSessions(t, net.ErrClosed)
 }
@@ -281,21 +339,7 @@ func TestUDPProxySharesHandshakeFailure(t *testing.T) {
 func testPendingUDPSessions(t *testing.T, want error) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
-		p := listenTestUDPProxy(t)
-		if err := p.local.SetSelectMode("only_socks5"); err != nil {
-			t.Fatal(err)
-		}
-		if err := p.local.ConfigureSOCKS5("127.0.0.1:1080", "", ""); err != nil {
-			t.Fatal(err)
-		}
-		client, peer := net.Pipe()
-		defer peer.Close()
-		p.local.directDialer = &counterDialer{conn: client}
-		key := udpSessionKey{
-			client: netip.MustParseAddrPort("127.0.0.1:12345"),
-			token:  loopbackStartToken,
-			dest:   netip.MustParseAddrPort("198.51.100.10:9999"),
-		}
+		p, peer, key := newUDPHandshakeTest(t, "only_socks5")
 		done := make(chan struct{}, 3)
 		get := func(k udpSessionKey) {
 			session, err := p.getSession(k)

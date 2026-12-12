@@ -457,8 +457,15 @@ func (p *UDPProxy) newUDPForwarder(session *udpSession) (udpForwarder, error) {
 	default:
 		if l.socks5Addr != "" {
 			forwarder, err := p.newSocks5UDPForwarder(session)
-			if err == nil || p.ctx.Err() != nil || errors.Is(err, errSessionEvicted) {
-				return forwarder, err
+			if err == nil {
+				return forwarder, nil
+			}
+			// A replacement can take over during the shared handshake.
+			p.mu.RLock()
+			stateErr := p.checkSessionLocked(session)
+			p.mu.RUnlock()
+			if stateErr != nil {
+				return nil, stateErr
 			}
 			log.Infof("SOCKS5 UDP associate failed for %s, fallback direct: %s", session.dest.String(), err.Error())
 		}
