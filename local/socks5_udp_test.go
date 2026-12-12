@@ -65,21 +65,37 @@ func TestUDPProxyForwardsThroughSocks5UDPAssociate(t *testing.T) {
 	}
 }
 
-func TestEncodeSocks5UDPAssociateRequestUsesBindPort(t *testing.T) {
-	req, err := encodeSocks5UDPAssociateRequest(&net.UDPAddr{
-		IP:   net.IPv4zero,
-		Port: 12345,
-	})
-	if err != nil {
-		t.Fatalf("encodeSocks5UDPAssociateRequest() error = %v", err)
+func TestSocks5UDPAddressEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		dest string
+		want []byte
+	}{
+		{"192.0.2.1:12345", []byte{1, 192, 0, 2, 1, 0x30, 0x39}},
+		{"[::ffff:192.0.2.1]:12345", []byte{1, 192, 0, 2, 1, 0x30, 0x39}},
+		{"[2001:db8::1]:12345", []byte{4, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x30, 0x39}},
+	} {
+		dest := netip.MustParseAddrPort(tc.dest)
+		req, err := encodeSocks5UDPAssociateRequest(net.UDPAddrFromAddrPort(dest))
+		if err != nil || !bytes.Equal(req, append([]byte{5, 3, 0}, tc.want...)) {
+			t.Fatalf("ASSOCIATE for %s = %x, %v", dest, req, err)
+		}
+		var hdr [socks5UDPMaxHeaderLen]byte
+		n, err := encodeSocks5UDPHeader(dest, &hdr)
+		if err != nil || !bytes.Equal(hdr[:n], append([]byte{0, 0, 0}, tc.want...)) {
+			t.Fatalf("datagram header for %s = %x, %v", dest, hdr[:n], err)
+		}
 	}
-	want := []byte{
-		socks5Version, socks5CmdUDP, 0x00,
-		socks5AtypIPv4, 0, 0, 0, 0,
-		0x30, 0x39,
+	for _, addr := range []*net.UDPAddr{nil, {Port: 12345}, {IP: net.IPv4zero, Port: 12345}} {
+		want := []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}
+		if addr != nil {
+			want[8], want[9] = 0x30, 0x39
+		}
+		if req, err := encodeSocks5UDPAssociateRequest(addr); err != nil || !bytes.Equal(req, want) {
+			t.Fatalf("ASSOCIATE for %v = %x, %v, want %x", addr, req, err, want)
+		}
 	}
-	if !bytes.Equal(req, want) {
-		t.Fatalf("encodeSocks5UDPAssociateRequest() = %v, want %v", req, want)
+	if _, err := encodeSocks5UDPAssociateRequest(&net.UDPAddr{IP: net.IP{1, 2}}); err == nil {
+		t.Fatal("accepted invalid bind IP")
 	}
 }
 
@@ -294,8 +310,8 @@ func encodeSocks5UDPDatagram(dest *net.UDPAddr, payload []byte) ([]byte, error) 
 	if dest == nil {
 		return nil, fmt.Errorf("nil SOCKS5 UDP destination")
 	}
-	var header [22]byte
-	n, err := encodeSocks5UDPHeader(dest.AddrPort(), header[:])
+	var header [socks5UDPMaxHeaderLen]byte
+	n, err := encodeSocks5UDPHeader(dest.AddrPort(), &header)
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +440,7 @@ func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
 	relayAP := relay.LocalAddr().(*net.UDPAddr).AddrPort()
 	dest := netip.MustParseAddrPort("[2001:db8::1]:5353")
 	var hdr [socks5UDPMaxHeaderLen]byte
-	hdrLen, err := encodeSocks5UDPHeader(dest, hdr[:])
+	hdrLen, err := encodeSocks5UDPHeader(dest, &hdr)
 	if err != nil {
 		t.Fatal(err)
 	}

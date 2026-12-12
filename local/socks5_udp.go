@@ -53,26 +53,24 @@ type socks5UDPAssociation struct {
 	relayAddr netip.AddrPort
 }
 
-func encodeSocks5UDPHeader(dest netip.AddrPort, dst []byte) (int, error) {
+// appendSocks5Addr appends ATYP, ADDR and PORT for a valid IP endpoint.
+func appendSocks5Addr(dst []byte, endpoint netip.AddrPort) []byte {
+	ip := endpoint.Addr().Unmap()
+	if ip.Is4() {
+		dst = append(dst, socks5AtypIPv4)
+	} else {
+		dst = append(dst, socks5AtypIPv6)
+	}
+	dst = append(dst, ip.AsSlice()...)
+	return binary.BigEndian.AppendUint16(dst, endpoint.Port())
+}
+
+func encodeSocks5UDPHeader(dest netip.AddrPort, dst *[socks5UDPMaxHeaderLen]byte) (int, error) {
 	if !dest.IsValid() {
 		return 0, fmt.Errorf("invalid SOCKS5 UDP destination")
 	}
-	addr := dest.Addr()
-	dst[0] = 0x00
-	dst[1] = 0x00
-	dst[2] = 0x00
-	if addr.Is4() || addr.Is4In6() {
-		v4 := addr.As4()
-		dst[3] = socks5AtypIPv4
-		copy(dst[4:8], v4[:])
-		binary.BigEndian.PutUint16(dst[8:10], dest.Port())
-		return 10, nil
-	}
-	v6 := addr.As16()
-	dst[3] = socks5AtypIPv6
-	copy(dst[4:20], v6[:])
-	binary.BigEndian.PutUint16(dst[20:22], dest.Port())
-	return 22, nil
+	clear(dst[:3]) // RSV and FRAG
+	return len(appendSocks5Addr(dst[:3], dest)), nil
 }
 
 func (p *UDPProxy) newSocks5UDPForwarder(session *udpSession) (udpForwarder, error) {
@@ -84,7 +82,7 @@ func (p *UDPProxy) newSocks5UDPForwarder(session *udpSession) (udpForwarder, err
 		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE over %s proxy transport is unsupported", l.socks5Network)
 	}
 	var header [socks5UDPMaxHeaderLen]byte
-	headerLen, err := encodeSocks5UDPHeader(session.dest, header[:])
+	headerLen, err := encodeSocks5UDPHeader(session.dest, &header)
 	if err != nil {
 		return nil, err
 	}
@@ -444,20 +442,23 @@ func socks5UDPAssociate(ctx context.Context, conn net.Conn, proxyAddr string, bi
 	if _, err := conn.Write(req); err != nil {
 		return netip.AddrPort{}, err
 	}
-	_, host, port, err := readSocks5Reply(conn)
+	host, port, err := readSocks5Reply(conn)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	if port <= 0 || port > 65535 {
+	if port == 0 {
 		return netip.AddrPort{}, fmt.Errorf("SOCKS5 UDP associate returned invalid port %d", port)
 	}
-	if isUnspecifiedHost(host) {
+	ip, err := netip.ParseAddr(host)
+	// Relays can advertise an unspecified address to reuse the proxy host.
+	if host == "" || ip.IsUnspecified() {
 		if proxyHost, _, splitErr := net.SplitHostPort(proxyAddr); splitErr == nil {
 			host = proxyHost
+			ip, err = netip.ParseAddr(host)
 		}
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return netip.AddrPortFrom(ip.Unmap(), uint16(port)), nil
+	if err == nil {
+		return netip.AddrPortFrom(ip.Unmap(), port), nil
 	}
 	ips, err := (&net.Resolver{}).LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -466,68 +467,42 @@ func socks5UDPAssociate(ctx context.Context, conn net.Conn, proxyAddr string, bi
 	if len(ips) == 0 {
 		return netip.AddrPort{}, fmt.Errorf("no IP addresses resolved for SOCKS5 UDP relay %q", host)
 	}
-	return netip.AddrPortFrom(ips[0].Unmap(), uint16(port)), nil
-}
-
-// isUnspecifiedHost reports whether host is empty or refers to the IPv4/IPv6
-// "any" address. The SOCKS5 spec lets relays advertise such addresses to mean
-// "use the same host you connected to me on".
-func isUnspecifiedHost(host string) bool {
-	if host == "" {
-		return true
-	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
-		return true
-	}
-	return false
+	return netip.AddrPortFrom(ips[0].Unmap(), port), nil
 }
 
 func encodeSocks5UDPAssociateRequest(bindAddr *net.UDPAddr) ([]byte, error) {
-	var port uint16
-	atyp := byte(socks5AtypIPv4)
-	addr := []byte{0x00, 0x00, 0x00, 0x00}
-	if bindAddr != nil {
-		port = uint16(bindAddr.Port)
-		if ip4 := bindAddr.IP.To4(); ip4 != nil {
-			addr = ip4
-		} else if ip16 := bindAddr.IP.To16(); ip16 != nil {
-			atyp = socks5AtypIPv6
-			addr = ip16
-		} else if len(bindAddr.IP) != 0 {
+	addr := bindAddr.AddrPort()
+	if !addr.IsValid() {
+		if bindAddr != nil && len(bindAddr.IP) != 0 {
 			return nil, fmt.Errorf("invalid SOCKS5 UDP bind IP %q", bindAddr.IP.String())
 		}
+		addr = netip.AddrPortFrom(netip.IPv4Unspecified(), addr.Port())
 	}
-	buf := make([]byte, 4+len(addr)+2)
-	buf[0] = socks5Version
-	buf[1] = socks5CmdUDP
-	buf[2] = 0x00
-	buf[3] = atyp
-	copy(buf[4:], addr)
-	binary.BigEndian.PutUint16(buf[4+len(addr):], port)
-	return buf, nil
+	buf := [socks5UDPMaxHeaderLen]byte{socks5Version, socks5CmdUDP, 0}
+	return appendSocks5Addr(buf[:3], addr), nil
 }
 
-func readSocks5Reply(conn net.Conn) (byte, string, int, error) {
+func readSocks5Reply(conn net.Conn) (string, uint16, error) {
 	var header [4]byte
 	if _, err := io.ReadFull(conn, header[:]); err != nil {
-		return 0, "", 0, err
+		return "", 0, err
 	}
 	if header[0] != socks5Version {
-		return 0, "", 0, fmt.Errorf("bad SOCKS5 reply version %d", header[0])
+		return "", 0, fmt.Errorf("bad SOCKS5 reply version %d", header[0])
 	}
 	if header[1] != 0x00 {
-		return 0, "", 0, fmt.Errorf("SOCKS5 UDP associate failed with reply %d", header[1])
+		return "", 0, fmt.Errorf("SOCKS5 UDP associate failed with reply %d", header[1])
 	}
 
 	host, err := readSocks5Address(conn, header[3])
 	if err != nil {
-		return 0, "", 0, err
+		return "", 0, err
 	}
 	var portBuf [2]byte
 	if _, err := io.ReadFull(conn, portBuf[:]); err != nil {
-		return 0, "", 0, err
+		return "", 0, err
 	}
-	return header[3], host, int(binary.BigEndian.Uint16(portBuf[:])), nil
+	return host, binary.BigEndian.Uint16(portBuf[:]), nil
 }
 
 func readSocks5Address(r io.Reader, atyp byte) (string, error) {
