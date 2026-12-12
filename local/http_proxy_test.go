@@ -77,29 +77,53 @@ func TestHTTPProxyClosesLateConnection(t *testing.T) {
 	})
 }
 
+func newPipeHTTPProxy(t *testing.T, serve func(peer net.Conn, req *http.Request)) (httpDialer, net.Conn, net.Conn) {
+	t.Helper()
+	transport, peer := net.Pipe()
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = transport.Close()
+		_ = peer.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		req, err := http.ReadRequest(bufio.NewReader(peer))
+		if err != nil {
+			t.Errorf("ReadRequest() error = %v", err)
+			return
+		}
+		if serve != nil {
+			serve(peer, req)
+		}
+	}()
+	return httpDialer{
+		host: "proxy.test:8080",
+		forward: dialerFunc(func(network, addr string) (net.Conn, error) {
+			if network != "tcp" || addr != "proxy.test:8080" {
+				t.Errorf("forward Dial(%q, %q), want (tcp, proxy.test:8080)", network, addr)
+			}
+			return transport, nil
+		}),
+	}, transport, peer
+}
+
 func TestHTTPProxyHandshakeDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		transport, peer := net.Pipe()
-		defer transport.Close()
-		defer peer.Close()
-		// Bound the test even if the dialer never installs its own deadline.
-		guard := time.AfterFunc(2*tcpDialTimeout, func() { peer.Close() })
-		defer guard.Stop()
-		go func() {
-			if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
-				t.Error(err)
-				return
-			}
+		dialer, transport, peer := newPipeHTTPProxy(t, func(peer net.Conn, _ *http.Request) {
 			time.Sleep(tcpDialTimeout / 4)
 			if _, err := io.WriteString(peer, "HTTP/1.1 103 Early Hints\r\n\r\n"); err != nil {
 				t.Error(err)
 			}
 			// Keep the tunnel open without sending a final response.
-		}()
-		dialer := httpDialer{forward: dialerFunc(func(string, string) (net.Conn, error) {
+		})
+		// Bound the test even if the dialer never installs its own deadline.
+		guard := time.AfterFunc(2*tcpDialTimeout, func() { peer.Close() })
+		defer guard.Stop()
+		dialer.forward = dialerFunc(func(string, string) (net.Conn, error) {
 			time.Sleep(tcpDialTimeout / 4)
 			return transport, nil
-		})}
+		})
 		start := time.Now()
 		_, err := dialer.Dial("tcp", "target.test:443")
 		if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) != tcpDialTimeout {
@@ -110,26 +134,14 @@ func TestHTTPProxyHandshakeDeadline(t *testing.T) {
 
 func TestHTTPProxyCancelDuringHandshake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		transport, peer := net.Pipe()
-		defer transport.Close()
-		defer peer.Close()
-
+		reqRead := make(chan struct{})
+		dialer, _, peer := newPipeHTTPProxy(t, func(net.Conn, *http.Request) {
+			close(reqRead)
+			// Stall without sending a CONNECT response.
+		})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		reqRead := make(chan struct{})
-		go func() {
-			if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
-				t.Error(err)
-				return
-			}
-			close(reqRead)
-			// Stall without sending a CONNECT response.
-		}()
-
-		dialer := httpDialer{forward: dialerFunc(func(string, string) (net.Conn, error) {
-			return transport, nil
-		})}
 		start := time.Now()
 		done := make(chan error, 1)
 		go func() {
@@ -156,14 +168,7 @@ func TestHTTPProxyCancelDuringHandshake(t *testing.T) {
 
 func TestHTTPProxyClearsHandshakeDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		transport, peer := net.Pipe()
-		defer transport.Close()
-		defer peer.Close()
-		go func() {
-			if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
-				t.Error(err)
-				return
-			}
+		dialer, _, _ := newPipeHTTPProxy(t, func(peer net.Conn, _ *http.Request) {
 			if _, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
 				t.Error(err)
 				return
@@ -172,8 +177,7 @@ func TestHTTPProxyClearsHandshakeDeadline(t *testing.T) {
 			if _, err := io.WriteString(peer, "OK"); err != nil {
 				t.Error(err)
 			}
-		}()
-		dialer := httpDialer{forward: dialerFunc(func(string, string) (net.Conn, error) { return transport, nil })}
+		})
 		conn, err := dialer.Dial("tcp", "target.test:443")
 		if err != nil {
 			t.Fatal(err)
@@ -186,23 +190,9 @@ func TestHTTPProxyClearsHandshakeDeadline(t *testing.T) {
 }
 
 func TestHTTPProxyDialReturnsTransportWithoutBufferedData(t *testing.T) {
-	transport, peer := net.Pipe()
-	defer transport.Close()
-	defer peer.Close()
-	if err := transport.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		if _, err := http.ReadRequest(bufio.NewReader(peer)); err == nil {
-			io.WriteString(peer, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		}
-	}()
-	dialer := httpDialer{
-		host: "proxy.test:8080",
-		forward: dialerFunc(func(string, string) (net.Conn, error) {
-			return transport, nil
-		}),
-	}
+	dialer, transport, _ := newPipeHTTPProxy(t, func(peer net.Conn, _ *http.Request) {
+		_, _ = io.WriteString(peer, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	})
 	conn, err := dialer.Dial("tcp", "target.test:443")
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +203,7 @@ func TestHTTPProxyDialReturnsTransportWithoutBufferedData(t *testing.T) {
 }
 
 func TestHTTPProxyDialPreservesBufferedTunnelData(t *testing.T) {
+	const tunnelData = "first-rest"
 	for _, tc := range []struct{ name, headers string }{
 		{"plain", "200 OK\r\n"},
 		{"early_hints", "103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 Connection Established\r\n"},
@@ -222,74 +213,27 @@ func TestHTTPProxyDialPreservesBufferedTunnelData(t *testing.T) {
 		{"other_success", "201 Created\r\n"},
 		{"invalid_framing", "200 OK\r\nContent-Length: invalid\r\nTransfer-Encoding: unknown\r\n"},
 	} {
-		t.Run(tc.name, func(t *testing.T) { checkBufferedTunnelData(t, tc.headers) })
-	}
-}
-
-func checkBufferedTunnelData(t *testing.T, headers string) {
-	t.Helper()
-	const tunnelData = "first-rest"
-
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	if err := serverConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	serverDone := make(chan struct{})
-	go func() {
-		defer close(serverDone)
-		defer clientConn.Close()
-
-		if err := clientConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Errorf("SetDeadline() error = %v", err)
-			return
-		}
-		r := bufio.NewReader(clientConn)
-		for {
-			line, err := r.ReadString('\n')
+		t.Run(tc.name, func(t *testing.T) {
+			dialer, _, _ := newPipeHTTPProxy(t, func(peer net.Conn, _ *http.Request) {
+				defer peer.Close()
+				if _, err := io.WriteString(peer, "HTTP/1.1 "+tc.headers+"\r\n"+tunnelData); err != nil {
+					t.Errorf("write CONNECT response: %v", err)
+				}
+			})
+			conn, err := dialer.Dial("tcp", "target.test:443")
 			if err != nil {
-				t.Errorf("read CONNECT request: %v", err)
-				return
+				t.Fatalf("Dial() error = %v", err)
 			}
-			if line == "\r\n" {
-				break
+			defer conn.Close()
+			buf, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("ReadAll() error = %v", err)
 			}
-		}
-		if _, err := io.WriteString(clientConn, "HTTP/1.1 "+headers+"\r\n"+tunnelData); err != nil {
-			t.Errorf("write CONNECT response: %v", err)
-			return
-		}
-	}()
-
-	dialer := &httpDialer{
-		host: "proxy.test:8080",
-		forward: dialerFunc(func(network, addr string) (net.Conn, error) {
-			if network != "tcp" {
-				t.Fatalf("network = %q, want tcp", network)
+			if got := string(buf); got != tunnelData {
+				t.Fatalf("tunnel data = %q, want %q", got, tunnelData)
 			}
-			if addr != "proxy.test:8080" {
-				t.Fatalf("addr = %q, want proxy.test:8080", addr)
-			}
-			return serverConn, nil
-		}),
+		})
 	}
-
-	conn, err := dialer.Dial("tcp", "target.test:443")
-	if err != nil {
-		t.Fatalf("Dial() error = %v", err)
-	}
-	defer conn.Close()
-
-	buf, err := io.ReadAll(conn)
-	if err != nil {
-		t.Fatalf("ReadAll() error = %v", err)
-	}
-	if got := string(buf); got != tunnelData {
-		t.Fatalf("tunnel data = %q, want %q", got, tunnelData)
-	}
-
-	<-serverDone
 }
 
 // TestHTTPProxyDialNon200StatusReturnsErrorWithoutPanic guards against the
@@ -306,31 +250,10 @@ func TestHTTPProxyDialNon200StatusReturnsErrorWithoutPanic(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			serverConn, clientConn := net.Pipe()
-			defer serverConn.Close()
-
-			go func() {
-				defer clientConn.Close()
-				_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
-				r := bufio.NewReader(clientConn)
-				for {
-					line, err := r.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if line == "\r\n" {
-						break
-					}
-				}
-				_, _ = io.WriteString(clientConn, tc.response)
-			}()
-
-			dialer := &httpDialer{
-				host: "proxy.test:8080",
-				forward: dialerFunc(func(network, addr string) (net.Conn, error) {
-					return serverConn, nil
-				}),
-			}
+			dialer, _, _ := newPipeHTTPProxy(t, func(peer net.Conn, _ *http.Request) {
+				defer peer.Close()
+				_, _ = io.WriteString(peer, tc.response)
+			})
 			_, err := dialer.Dial("tcp", "target.test:443")
 			if err == nil {
 				t.Fatal("Dial() succeeded for non-200 response")
@@ -343,28 +266,18 @@ func TestHTTPProxyDialNon200StatusReturnsErrorWithoutPanic(t *testing.T) {
 }
 
 func TestHTTPProxyUsesProxyAuthorizationHeader(t *testing.T) {
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-
 	gotAuth := make(chan string, 1)
-	go func() {
-		defer clientConn.Close()
-		_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
-		req, err := http.ReadRequest(bufio.NewReader(clientConn))
-		if err != nil {
-			t.Errorf("ReadRequest() error = %v", err)
-			return
-		}
+	_, transport, _ := newPipeHTTPProxy(t, func(peer net.Conn, req *http.Request) {
+		defer peer.Close()
 		gotAuth <- req.Header.Get("Proxy-Authorization")
 		if req.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected Authorization header: %q", req.Header.Get("Authorization"))
 		}
-		_, _ = io.WriteString(clientConn, "HTTP/1.1 200 OK\r\n\r\n")
-	}()
+		_, _ = io.WriteString(peer, "HTTP/1.1 200 OK\r\n\r\n")
+	})
 
 	u := &url.URL{Scheme: "http", Host: "proxy.test:8080", User: url.UserPassword("alice", "secret")}
-	dialer, err := proxy.FromURL(u, &counterDialer{conn: serverConn})
+	dialer, err := proxy.FromURL(u, &counterDialer{conn: transport})
 	if err != nil {
 		t.Fatal(err)
 	}

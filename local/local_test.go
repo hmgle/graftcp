@@ -23,71 +23,6 @@ func (d *counterDialer) Dial(network, addr string) (net.Conn, error) {
 	return d.conn, nil
 }
 
-// TestDialTCPReturnsErrBadDialerWhenAllProxiesUnset exercises the BadDialer
-// branch reached from HandleConn when the user picks a mode whose dialer was
-// never configured (e.g. only_socks5 without a SOCKS5 address).
-func TestDialTCPReturnsErrBadDialerWhenAllProxiesUnset(t *testing.T) {
-	l, err := NewLocalListener(":0")
-	if err != nil {
-		t.Fatalf("NewLocalListener() error = %v", err)
-	}
-	if err := l.SetSelectMode("only_socks5"); err != nil {
-		t.Fatalf("SetSelectMode() error = %v", err)
-	}
-
-	if _, err := l.dialTCP("example.com:80"); err == nil {
-		t.Fatal("dialTCP() unexpectedly succeeded with no SOCKS5 dialer")
-	} else if err != errBadDialer {
-		t.Fatalf("dialTCP() err = %v, want errBadDialer", err)
-	}
-}
-
-// TestDialTCPAutoFallsBackToHTTPThenDirect verifies that auto-select first
-// tries the SOCKS5 dialer, then HTTP, then a direct net.Dial. The direct path
-// uses a real loopback listener.
-func TestDialTCPAutoFallsBackToHTTPThenDirect(t *testing.T) {
-	upstream, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen() error = %v", err)
-	}
-	defer upstream.Close()
-	go func() {
-		for {
-			conn, err := upstream.Accept()
-			if err != nil {
-				return
-			}
-			conn.Close()
-		}
-	}()
-
-	l, err := NewLocalListener(":0")
-	if err != nil {
-		t.Fatalf("NewLocalListener() error = %v", err)
-	}
-	if err := l.SetSelectMode("auto"); err != nil {
-		t.Fatalf("SetSelectMode() error = %v", err)
-	}
-
-	socks := &counterDialer{err: errBadDialer}
-	httpd := &counterDialer{err: errBadDialer}
-	l.socks5Dialer = socks
-	l.httpProxyDialer = httpd
-
-	conn, err := l.dialTCP(upstream.Addr().String())
-	if err != nil {
-		t.Fatalf("dialTCP() error = %v", err)
-	}
-	defer conn.Close()
-
-	if got := socks.called.Load(); got != 1 {
-		t.Fatalf("socks5 dialer called %d times, want 1", got)
-	}
-	if got := httpd.called.Load(); got != 1 {
-		t.Fatalf("http dialer called %d times, want 1", got)
-	}
-}
-
 func TestInitialDirectDialRequiresConfiguredDialer(t *testing.T) {
 	for _, mode := range []string{"direct", "auto", "random"} {
 		var l Local
@@ -113,15 +48,14 @@ func TestDialTCPSelectionOrder(t *testing.T) {
 		{"auto", "", "D"},
 		{"direct", "SH", "D"},
 		{"only_http_proxy", "SH", "H"},
+		{"only_http_proxy", "", ""},
 		{"only_socks5", "SH", "S"},
+		{"only_socks5", "", ""},
 		{"random", "H", "H"},
 		{"random", "S", "S"},
 		{"random", "", "D"},
 	} {
-		l, err := NewLocalListener(":0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		var l Local
 		if tc.mode != "" {
 			if err := l.SetSelectMode(tc.mode); err != nil {
 				t.Fatal(err)
@@ -174,15 +108,12 @@ func TestConfigureProxyReturnsAddressErrors(t *testing.T) {
 }
 
 func TestDialTCPContextSkipsFallbackOnCanceledContext(t *testing.T) {
-	l, err := NewLocalListener(":0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	var l Local
 	if err := l.SetSelectMode("auto"); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	socks := contextTestDialer{
+	l.socks5Dialer = contextTestDialer{
 		dialContext: func(c context.Context, network, addr string) (net.Conn, error) {
 			cancel()
 			return nil, c.Err()
@@ -190,7 +121,6 @@ func TestDialTCPContextSkipsFallbackOnCanceledContext(t *testing.T) {
 	}
 	httpd := &counterDialer{err: errors.New("should not be called")}
 	direct := &counterDialer{err: errors.New("should not be called")}
-	l.socks5Dialer = socks
 	l.httpProxyDialer = httpd
 	l.directDialer = direct
 
