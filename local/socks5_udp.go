@@ -101,13 +101,9 @@ func (p *UDPProxy) newSocks5UDPForwarder(session *udpSession) (udpForwarder, err
 
 func (p *UDPProxy) attachSocks5Client(session *udpSession) (*socks5UDPClient, error) {
 	p.mu.Lock()
-	if p.ctx.Err() != nil {
+	if err := p.checkSessionLocked(session); err != nil {
 		p.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	if p.sessions[session.udpSessionKey] != session {
-		p.mu.Unlock()
-		return nil, errSessionEvicted
+		return nil, err
 	}
 
 	c, exists := p.socks5Clients[session.client]

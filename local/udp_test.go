@@ -9,6 +9,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -270,49 +271,66 @@ func TestUDPProxyOldWriteFailureKeepsReplacement(t *testing.T) {
 }
 
 func TestUDPProxyCloseCancelsPendingSessions(t *testing.T) {
-	p := listenTestUDPProxy(t)
-	if err := p.local.SetSelectMode("only_socks5"); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.local.ConfigureSOCKS5("127.0.0.1:1080", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	client, peer := net.Pipe()
-	defer peer.Close()
-	p.local.directDialer = &counterDialer{conn: client}
-	key := udpSessionKey{
-		client: netip.MustParseAddrPort("127.0.0.1:12345"),
-		token:  loopbackStartToken,
-		dest:   netip.MustParseAddrPort("198.51.100.10:9999"),
-	}
-	done := make(chan error, 3)
-	get := func(k udpSessionKey) {
-		_, err := p.getSession(k)
-		done <- err
-	}
-	go get(key)
-	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := io.ReadFull(peer, make([]byte, 3)); err != nil {
-		t.Fatal(err)
-	}
-	// One worker waits for this session, another shares the stalled handshake.
-	go get(key)
-	key.token++
-	key.dest = netip.MustParseAddrPort("198.51.100.20:9999")
-	go get(key)
-	if err := p.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for range 3 {
-		select {
-		case err := <-done:
-			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, errSessionEvicted) {
-				t.Fatalf("pending session returned %v", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("Close did not interrupt UDP initialization")
+	testPendingUDPSessions(t, net.ErrClosed)
+}
+
+func TestUDPProxySharesHandshakeFailure(t *testing.T) {
+	testPendingUDPSessions(t, io.EOF)
+}
+
+func testPendingUDPSessions(t *testing.T, want error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		p := listenTestUDPProxy(t)
+		if err := p.local.SetSelectMode("only_socks5"); err != nil {
+			t.Fatal(err)
 		}
-	}
+		if err := p.local.ConfigureSOCKS5("127.0.0.1:1080", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		client, peer := net.Pipe()
+		defer peer.Close()
+		p.local.directDialer = &counterDialer{conn: client}
+		key := udpSessionKey{
+			client: netip.MustParseAddrPort("127.0.0.1:12345"),
+			token:  loopbackStartToken,
+			dest:   netip.MustParseAddrPort("198.51.100.10:9999"),
+		}
+		done := make(chan struct{}, 3)
+		get := func(k udpSessionKey) {
+			session, err := p.getSession(k)
+			if session != nil || !errors.Is(err, want) {
+				t.Errorf("getSession() = (%p, %v), want (nil, %v)", session, err, want)
+			}
+			done <- struct{}{}
+		}
+		go get(key)
+		if _, err := io.ReadFull(peer, make([]byte, 3)); err != nil {
+			t.Fatal(err)
+		}
+		// Wait for both a same-session waiter and a second destination
+		// sharing the stalled SOCKS5 handshake.
+		go get(key)
+		key.token++
+		key.dest = netip.MustParseAddrPort("198.51.100.20:9999")
+		go get(key)
+		synctest.Wait()
+
+		if want == net.ErrClosed {
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			peer.Close()
+		}
+		for range 3 {
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("pending session did not finish")
+			}
+		}
+	})
 }
 
 func TestUDPProxyRejectsSessionAfterClose(t *testing.T) {

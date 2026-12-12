@@ -337,7 +337,10 @@ func (p *UDPProxy) getSession(key udpSessionKey) (*udpSession, error) {
 		p.mu.Unlock()
 		select {
 		case <-session.ready:
-			return session, session.initErr
+			if session.initErr != nil {
+				return nil, session.initErr
+			}
+			return session, nil
 		case <-p.ctx.Done():
 			return nil, net.ErrClosed
 		}
@@ -354,12 +357,11 @@ func (p *UDPProxy) getSession(key udpSessionKey) (*udpSession, error) {
 	forwarder, err := p.newUDPForwarder(session)
 
 	p.mu.Lock()
-	switch {
-	case p.sessions[key] != session:
-		err = errSessionEvicted
-	case err != nil:
+	if stateErr := p.checkSessionLocked(session); stateErr != nil {
+		err = stateErr
+	} else if err != nil {
 		delete(p.sessions, key)
-	default:
+	} else {
 		session.forwarder = forwarder
 		forwarder.Start()
 	}
@@ -367,10 +369,24 @@ func (p *UDPProxy) getSession(key udpSessionKey) (*udpSession, error) {
 	close(session.ready)
 	p.mu.Unlock()
 
-	if err != nil && forwarder != nil {
-		_ = forwarder.Close()
+	if err != nil {
+		if forwarder != nil {
+			_ = forwarder.Close()
+		}
+		return nil, err
 	}
-	return session, err
+	return session, nil
+}
+
+// Close clears the session map, so check cancellation before eviction.
+func (p *UDPProxy) checkSessionLocked(session *udpSession) error {
+	if p.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	if p.sessions[session.udpSessionKey] != session {
+		return errSessionEvicted
+	}
+	return nil
 }
 
 func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.AddrPort) error {
