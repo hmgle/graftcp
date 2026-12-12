@@ -43,19 +43,9 @@ func putUDPBuf(p *[]byte) {
 
 type udpForwarder interface {
 	Start()
-	Write([]byte) error
+	// The payload is buf[headroom:]. The prefix is writable for encapsulation.
+	WriteWithHeadroom(buf []byte, headroom int) error
 	Close() error
-}
-
-type headroomUDPForwarder interface {
-	WriteWithHeadroom(buf []byte, headroom, payloadLen int) error
-}
-
-func writeForwarderWithHeadroom(f udpForwarder, buf []byte, headroom, payloadLen int) error {
-	if hw, ok := f.(headroomUDPForwarder); ok {
-		return hw.WriteWithHeadroom(buf, headroom, payloadLen)
-	}
-	return f.Write(buf[headroom : headroom+payloadLen])
 }
 
 type udpSessionKey struct {
@@ -289,20 +279,21 @@ func (p *UDPProxy) serve() {
 		p.mu.RUnlock()
 		if ready {
 			session.touchIfStale(time.Now())
-			p.writePacket(session, buf, socks5UDPMaxHeaderLen, n)
+			p.writePacket(session, buf[:socks5UDPMaxHeaderLen+n])
 			continue
 		}
 
 		select {
 		case p.packetSem <- struct{}{}:
 			pktBuf := getUDPBuf()
-			copy((*pktBuf)[socks5UDPMaxHeaderLen:socks5UDPMaxHeaderLen+n], buf[socks5UDPMaxHeaderLen:socks5UDPMaxHeaderLen+n])
+			packet := (*pktBuf)[:socks5UDPMaxHeaderLen+n]
+			copy(packet[socks5UDPMaxHeaderLen:], buf[socks5UDPMaxHeaderLen:])
 			go func() {
 				defer func() {
 					putUDPBuf(pktBuf)
 					<-p.packetSem
 				}()
-				p.handlePacket(key, *pktBuf, socks5UDPMaxHeaderLen, n)
+				p.handlePacket(key, packet)
 			}()
 		default:
 			if logEnabled() {
@@ -313,7 +304,7 @@ func (p *UDPProxy) serve() {
 	}
 }
 
-func (p *UDPProxy) handlePacket(key udpSessionKey, buf []byte, headroom, payloadLen int) {
+func (p *UDPProxy) handlePacket(key udpSessionKey, buf []byte) {
 	session, err := p.getSession(key)
 	if err != nil {
 		if logEnabled() && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errSessionEvicted) {
@@ -321,11 +312,11 @@ func (p *UDPProxy) handlePacket(key udpSessionKey, buf []byte, headroom, payload
 		}
 		return
 	}
-	p.writePacket(session, buf, headroom, payloadLen)
+	p.writePacket(session, buf)
 }
 
-func (p *UDPProxy) writePacket(session *udpSession, buf []byte, headroom, payloadLen int) {
-	if err := writeForwarderWithHeadroom(session.forwarder, buf, headroom, payloadLen); err != nil {
+func (p *UDPProxy) writePacket(session *udpSession, buf []byte) {
+	if err := session.forwarder.WriteWithHeadroom(buf, socks5UDPMaxHeaderLen); err != nil {
 		if logEnabled() {
 			log.Errorf("UDP proxy write for %s -> %s err: %s", session.client.String(), session.dest.String(), err.Error())
 		}
@@ -484,8 +475,8 @@ func (f *directUDPForwarder) Start() {
 	go f.readLoop()
 }
 
-func (f *directUDPForwarder) Write(payload []byte) error {
-	_, err := f.conn.Write(payload)
+func (f *directUDPForwarder) WriteWithHeadroom(buf []byte, headroom int) error {
+	_, err := f.conn.Write(buf[headroom:])
 	return err
 }
 

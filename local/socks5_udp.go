@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -175,33 +176,16 @@ func (f *socks5UDPForwarder) Start() {
 	})
 }
 
-func (f *socks5UDPForwarder) Write(payload []byte) error {
-	total := f.headerLen + len(payload)
-	if total <= udpPacketMaxSize+socks5UDPMaxHeaderLen {
-		bufPtr := getUDPBuf()
-		pkt := (*bufPtr)[:total]
-		copy(pkt, f.header[:f.headerLen])
-		copy(pkt[f.headerLen:], payload)
-		_, err := f.client.assoc.udp.WriteToUDPAddrPort(pkt, f.client.assoc.relayAddr)
-		putUDPBuf(bufPtr)
-		return err
+func (f *socks5UDPForwarder) WriteWithHeadroom(buf []byte, headroom int) error {
+	header := f.header[:f.headerLen]
+	if headroom >= len(header) {
+		buf = buf[headroom-len(header):]
+		copy(buf, header)
+	} else {
+		buf = slices.Concat(header, buf[headroom:])
 	}
-	pkt := make([]byte, total)
-	copy(pkt, f.header[:f.headerLen])
-	copy(pkt[f.headerLen:], payload)
-	_, err := f.client.assoc.udp.WriteToUDPAddrPort(pkt, f.client.assoc.relayAddr)
-	return err
-}
-
-// WriteWithHeadroom prepends the pre-encoded SOCKS5 UDP header into the
-// caller-reserved prefix of buf[:headroom] to avoid copying the payload.
-func (f *socks5UDPForwarder) WriteWithHeadroom(buf []byte, headroom, payloadLen int) error {
-	if headroom < f.headerLen {
-		return f.Write(buf[headroom : headroom+payloadLen])
-	}
-	start := headroom - f.headerLen
-	copy(buf[start:headroom], f.header[:f.headerLen])
-	_, err := f.client.assoc.udp.WriteToUDPAddrPort(buf[start:headroom+payloadLen], f.client.assoc.relayAddr)
+	assoc := f.client.assoc
+	_, err := assoc.udp.WriteToUDPAddrPort(buf, assoc.relayAddr)
 	return err
 }
 

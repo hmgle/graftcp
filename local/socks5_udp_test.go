@@ -457,7 +457,7 @@ func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
 	buf := make([]byte, socks5UDPMaxHeaderLen+len(payload))
 	copy(buf[socks5UDPMaxHeaderLen:], payload)
 
-	if err := f.WriteWithHeadroom(buf, socks5UDPMaxHeaderLen, len(payload)); err != nil {
+	if err := f.WriteWithHeadroom(buf, socks5UDPMaxHeaderLen); err != nil {
 		t.Fatalf("WriteWithHeadroom() error = %v", err)
 	}
 	_ = relay.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -473,8 +473,8 @@ func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
 		t.Fatalf("SOCKS5 payload = %q, want %q", got[hdrLen:n], payload)
 	}
 
-	// Insufficient headroom falls back to Write cleanly.
-	if err := f.WriteWithHeadroom(payload, 0, len(payload)); err != nil {
+	// Insufficient headroom requires a separate buffer.
+	if err := f.WriteWithHeadroom(payload, 0); err != nil {
 		t.Fatalf("WriteWithHeadroom(headroom=0) error = %v", err)
 	}
 	n, _, err = relay.ReadFromUDP(got)

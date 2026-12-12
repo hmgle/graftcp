@@ -209,7 +209,7 @@ type failingUDPWrite struct {
 
 func (f *failingUDPWrite) Start() {}
 
-func (f *failingUDPWrite) Write([]byte) error {
+func (f *failingUDPWrite) WriteWithHeadroom([]byte, int) error {
 	close(f.started)
 	<-f.release
 	return net.ErrClosed
@@ -241,7 +241,7 @@ func TestUDPProxyOldWriteFailureKeepsReplacement(t *testing.T) {
 	handlerDone := make(chan struct{})
 	go func() {
 		defer close(handlerDone)
-		proxy.handlePacket(key, []byte("old packet"), 0, len("old packet"))
+		proxy.handlePacket(key, make([]byte, socks5UDPMaxHeaderLen+1))
 	}()
 	select {
 	case <-oldForwarder.started:
