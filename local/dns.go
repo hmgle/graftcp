@@ -304,7 +304,7 @@ func (p *DNSProxy) serve(conn *net.UDPConn) {
 func (p *DNSProxy) handleFramed(udpConn *net.UDPConn, clientAddr netip.AddrPort, frame []byte) {
 	respPtr, response, err := p.exchangeTCPFramed(frame)
 	if err != nil {
-		if !errors.Is(err, net.ErrClosed) && logEnabled() {
+		if logEnabled() && !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
 			log.Errorf("DNS exchange for %s err: %s", clientAddr.String(), err.Error())
 		}
 		return

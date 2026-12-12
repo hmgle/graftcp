@@ -1,11 +1,14 @@
 package local
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -332,6 +335,35 @@ func TestDNSProxyForwardsIPv6QueryOverIndependentPort(t *testing.T) {
 	}
 	if string(got[:n]) != string(response) {
 		t.Fatalf("IPv6 DNS response = %x, want %x", got[:n], response)
+	}
+}
+
+func TestDNSProxyLogsTimeoutButNotShutdown(t *testing.T) {
+	var output bytes.Buffer
+	logger := &writerLogger{w: &output}
+	defer SetLogger(log.get())
+	SetLogger(logger)
+	p := newPipeDNSProxy(t)
+	p.local.directDialer = contextTestDialer{
+		dialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			_ = p.Close()
+			return nil, fmt.Errorf("dial interrupted: %w", ctx.Err())
+		},
+	}
+	client := netip.MustParseAddrPort("127.0.0.1:12345")
+	frame := []byte{0, 1, 42}
+	p.handleFramed(nil, client, frame)
+	timeout := newPipeDNSProxy(t)
+	timeout.local.directDialer = &counterDialer{err: context.DeadlineExceeded}
+	timeout.handleFramed(nil, client, frame)
+
+	logger.mu.Lock()
+	defer logger.mu.Unlock()
+	if bytes.Contains(output.Bytes(), []byte("dial interrupted")) {
+		t.Errorf("logged shutdown cancellation: %s", &output)
+	}
+	if !bytes.Contains(output.Bytes(), []byte(context.DeadlineExceeded.Error())) {
+		t.Errorf("missing timeout diagnostic: %s", &output)
 	}
 }
 
