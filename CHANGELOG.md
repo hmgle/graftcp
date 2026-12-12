@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.11.1] - 2026-12-12
+
+### Fixed
+
+- Cancel in-flight HTTP CONNECT handshakes promptly when the caller or DNS
+  proxy context is canceled instead of waiting for the handshake timeout.
+- Skip direct UDP fallback for superseded SOCKS5 UDP sessions, report
+  consistent `net.ErrClosed` vs eviction errors during shutdown, keep
+  uninitialized UDP sessions private, and allow closing partially populated
+  SOCKS5 UDP associations safely.
+- Suppress spurious DNS cancellation error logs during proxy shutdown while
+  continuing to report upstream timeouts.
+
+### Changed
+
+- Simplify proxy lifecycle management across DNS, UDP, SOCKS5 UDP, HTTP
+  CONNECT, TCP selection, and CLI startup: tie DNS upstream sockets directly
+  to the proxy context, run UDP session initialization in packet workers with
+  single-lock SOCKS5 destination tracking and a single packet write path,
+  share SOCKS5 address encoding, and unify HTTP CONNECT dialer construction.
+
 ## [v0.11.0] - 2026-12-08
 
 ### Added
@@ -191,7 +212,8 @@ graftcp --socks5 127.0.0.1:1080 curl https://example.com
 graftcp --enable-debug-log ... 2>>/var/log/graftcp.log
 ```
 
-[Unreleased]: https://github.com/hmgle/graftcp/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/hmgle/graftcp/compare/v0.11.1...HEAD
+[v0.11.1]: https://github.com/hmgle/graftcp/compare/v0.11.0...v0.11.1
 [v0.11.0]: https://github.com/hmgle/graftcp/compare/v0.10.0...v0.11.0
 [v0.10.0]: https://github.com/hmgle/graftcp/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/hmgle/graftcp/compare/v0.8.3...v0.9.0

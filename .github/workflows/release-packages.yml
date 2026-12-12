@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to package, for example v0.11.0
+        description: Tag to package, for example v0.11.1
         required: true
-        default: v0.11.0
+        default: v0.11.1
       upload_to_release:
         description: Upload built packages to the GitHub release (ignored in AUR check mode)
         type: boolean
