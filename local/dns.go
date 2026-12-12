@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 )
@@ -57,6 +58,7 @@ func putDNSBuf(p *[]byte) {
 
 type pooledDNSConn struct {
 	conn     net.Conn
+	close    func()
 	lastUsed time.Time
 }
 
@@ -70,10 +72,9 @@ type DNSProxy struct {
 	cancel    context.CancelFunc
 	startOnce sync.Once
 	mu        sync.Mutex
-	closed    bool
+	upstreams sync.WaitGroup
 	conns     []*net.UDPConn
-	pool      []pooledDNSConn
-	active    map[net.Conn]struct{}
+	pool      []*pooledDNSConn
 	packetSem chan struct{}
 }
 
@@ -107,7 +108,6 @@ func (l *Local) ListenDNSProxy(upstream string) (*DNSProxy, int, error) {
 		ctx:       ctx,
 		cancel:    cancel,
 		conns:     []*net.UDPConn{udp4},
-		active:    make(map[net.Conn]struct{}),
 		packetSem: make(chan struct{}, dnsPacketConcurrency),
 	}
 
@@ -138,7 +138,7 @@ func (p *DNSProxy) Start() {
 	}
 	p.startOnce.Do(func() {
 		p.mu.Lock()
-		conns := append([]*net.UDPConn(nil), p.conns...)
+		conns := p.conns
 		p.mu.Unlock()
 
 		for _, conn := range conns {
@@ -161,143 +161,107 @@ func (p *DNSProxy) Close() error {
 		return nil
 	}
 	p.mu.Lock()
-	p.closed = true
-	cancel := p.cancel
+	if p.cancel != nil {
+		p.cancel()
+	}
 	conns := p.conns
 	p.conns = nil
-	pool := p.pool
 	p.pool = nil
-	active := p.active
-	p.active = nil
 	p.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
 	var closeErr error
 	for _, conn := range conns {
 		if err := conn.Close(); err != nil && closeErr == nil {
 			closeErr = err
 		}
 	}
-	for _, entry := range pool {
-		_ = entry.conn.Close()
-	}
-	for conn := range active {
-		_ = conn.Close()
-	}
+	p.upstreams.Wait()
 	return closeErr
 }
 
-func (p *DNSProxy) untrackActiveConn(conn net.Conn) {
-	p.mu.Lock()
-	delete(p.active, conn)
-	p.mu.Unlock()
-}
-
-func (p *DNSProxy) acquireTCPConn(allowReuse bool) (net.Conn, bool, error) {
-	if allowReuse {
-		now := time.Now()
-		var expired []net.Conn
-
-		p.mu.Lock()
-		for len(p.pool) > 0 {
-			last := p.pool[len(p.pool)-1]
-			p.pool[len(p.pool)-1] = pooledDNSConn{}
-			p.pool = p.pool[:len(p.pool)-1]
-			if now.Sub(last.lastUsed) <= dnsPoolIdleTTL {
-				if p.active == nil {
-					p.active = make(map[net.Conn]struct{})
-				}
-				p.active[last.conn] = struct{}{}
-				p.mu.Unlock()
-				for _, c := range expired {
-					_ = c.Close()
-				}
-				return last.conn, true, nil
-			}
-			expired = append(expired, last.conn)
-		}
-		closed := p.closed
-		p.mu.Unlock()
-
-		for _, c := range expired {
-			_ = c.Close()
-		}
-		if closed {
-			return nil, false, net.ErrClosed
-		}
-	} else {
-		p.mu.Lock()
-		closed := p.closed
-		p.mu.Unlock()
-		if closed {
-			return nil, false, net.ErrClosed
-		}
+func (p *DNSProxy) dialTCPConn() (*pooledDNSConn, error) {
+	if p.ctx.Err() != nil {
+		return nil, net.ErrClosed
 	}
-
-	baseCtx := p.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(baseCtx, dnsTCPTimeout)
+	ctx, cancel := context.WithTimeout(p.ctx, dnsTCPTimeout)
 	defer cancel()
 	conn, err := p.local.dialTCPContext(ctx, p.upstream)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
+
+	// Register once per socket, across all queries and idle periods. Serialize
+	// registration with Close so it waits for every cancellation callback.
 	p.mu.Lock()
-	if p.closed {
+	if p.ctx.Err() != nil {
 		p.mu.Unlock()
 		_ = conn.Close()
-		return nil, false, net.ErrClosed
+		return nil, net.ErrClosed
 	}
-	if p.active == nil {
-		p.active = make(map[net.Conn]struct{})
-	}
-	p.active[conn] = struct{}{}
+	p.upstreams.Add(1)
 	p.mu.Unlock()
-	return conn, false, nil
+
+	closeConn := func() {
+		_ = conn.Close()
+		p.upstreams.Done()
+	}
+	stop := context.AfterFunc(p.ctx, closeConn)
+	return &pooledDNSConn{conn: conn, close: func() {
+		if stop() {
+			closeConn()
+		}
+	}}, nil
 }
 
-func (p *DNSProxy) releaseTCPConn(conn net.Conn) {
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		p.untrackActiveConn(conn)
-		_ = conn.Close()
-		return
-	}
-	now := time.Now()
-	var expired []net.Conn
-
+func (p *DNSProxy) takeIdleTCPConn() *pooledDNSConn {
 	p.mu.Lock()
-	delete(p.active, conn)
-	// Trim expired entries from the oldest (front) end of the LIFO pool so
-	// idle sockets at the bottom do not linger or consume pool capacity.
-	evict := 0
-	for evict < len(p.pool) && now.Sub(p.pool[evict].lastUsed) > dnsPoolIdleTTL {
-		expired = append(expired, p.pool[evict].conn)
-		evict++
+	if len(p.pool) == 0 {
+		p.mu.Unlock()
+		return nil
 	}
-	if evict > 0 {
-		remaining := copy(p.pool, p.pool[evict:])
-		for i := remaining; i < len(p.pool); i++ {
-			p.pool[i] = pooledDNSConn{}
-		}
-		p.pool = p.pool[:remaining]
-	}
-	if p.closed || len(p.pool) >= dnsPoolMaxIdle {
+	i := len(p.pool) - 1
+	entry := p.pool[i]
+	if time.Since(entry.lastUsed) > dnsPoolIdleTTL {
+		// Even the newest connection is stale.
+		expired := p.pool
+		p.pool = nil
 		p.mu.Unlock()
 		for _, c := range expired {
-			_ = c.Close()
+			c.close()
 		}
-		_ = conn.Close()
+		return nil
+	}
+	p.pool[i] = nil
+	p.pool = p.pool[:i]
+	p.mu.Unlock()
+	return entry
+}
+
+func (p *DNSProxy) releaseTCPConn(entry *pooledDNSConn) {
+	if err := entry.conn.SetDeadline(time.Time{}); err != nil {
+		entry.close()
 		return
 	}
-	p.pool = append(p.pool, pooledDNSConn{conn: conn, lastUsed: now})
+
+	p.mu.Lock()
+	now := time.Now()
+	// The LIFO pool is ordered by release time, oldest first.
+	n := 0
+	for n < len(p.pool) && now.Sub(p.pool[n].lastUsed) > dnsPoolIdleTTL {
+		n++
+	}
+	expired := slices.Clone(p.pool[:n])
+	p.pool = slices.Delete(p.pool, 0, n)
+	if p.ctx.Err() == nil && len(p.pool) < dnsPoolMaxIdle {
+		entry.lastUsed = now
+		p.pool = append(p.pool, entry)
+	} else {
+		expired = append(expired, entry)
+	}
 	p.mu.Unlock()
 
 	for _, c := range expired {
-		_ = c.Close()
+		c.close()
 	}
 }
 
@@ -358,25 +322,27 @@ func (p *DNSProxy) exchangeTCPFramed(frame []byte) (*[]byte, []byte, error) {
 		return nil, nil, fmt.Errorf("DNS query invalid size: %d", len(frame)-2)
 	}
 
-	var lastErr error
-	for attempt := range 2 {
-		conn, reused, err := p.acquireTCPConn(attempt == 0)
-		if err != nil {
-			return nil, nil, err
+	if idle := p.takeIdleTCPConn(); idle != nil {
+		if buf, resp, err := p.exchangeOnConn(idle, frame); err == nil {
+			return buf, resp, nil
 		}
-		respPtr, resp, err := doDNSTCPExchange(conn, frame)
-		if err == nil {
-			p.releaseTCPConn(conn)
-			return respPtr, resp, nil
-		}
-		p.untrackActiveConn(conn)
-		_ = conn.Close()
-		lastErr = err
-		if !reused {
-			break
-		}
+		// The upstream may have closed the idle connection. Retry once.
 	}
-	return nil, nil, lastErr
+	entry, err := p.dialTCPConn()
+	if err != nil {
+		return nil, nil, err
+	}
+	return p.exchangeOnConn(entry, frame)
+}
+
+func (p *DNSProxy) exchangeOnConn(entry *pooledDNSConn, frame []byte) (*[]byte, []byte, error) {
+	buf, resp, err := doDNSTCPExchange(entry.conn, frame)
+	if err != nil {
+		entry.close()
+		return nil, nil, err
+	}
+	p.releaseTCPConn(entry)
+	return buf, resp, nil
 }
 
 func doDNSTCPExchange(conn net.Conn, frame []byte) (*[]byte, []byte, error) {

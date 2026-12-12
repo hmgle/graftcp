@@ -180,25 +180,64 @@ func TestDNSProxyReusesPersistentTCPConnectionAndRetriesClosedPool(t *testing.T)
 	}
 }
 
+func newPipeDNSProxy(t *testing.T) *DNSProxy {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	p := &DNSProxy{ctx: ctx, cancel: cancel, local: &Local{selectMode: DirectMode}}
+	t.Cleanup(func() { _ = p.Close() })
+	return p
+}
+
+func dialDNSPipe(t *testing.T, p *DNSProxy) (*pooledDNSConn, net.Conn) {
+	t.Helper()
+	client, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	p.local.directDialer = &counterDialer{conn: client}
+	entry, err := p.dialTCPConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entry, peer
+}
+
+func TestDNSProxyCloseInterruptsReusedConnection(t *testing.T) {
+	p := newPipeDNSProxy(t)
+	entry, peer := dialDNSPipe(t, p)
+	p.releaseTCPConn(entry)
+	frame := []byte{0, 1, 42}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := p.exchangeTCPFramed(frame)
+		done <- err
+	}()
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(peer, make([]byte, len(frame))); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("exchange during shutdown = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not interrupt the pending DNS response")
+	}
+}
+
 func TestDNSProxyReleaseEvictsExpiredPoolEntries(t *testing.T) {
-	p := &DNSProxy{}
-	old1A, old1B := net.Pipe()
-	old2A, old2B := net.Pipe()
-	freshA, freshB := net.Pipe()
-	newA, newB := net.Pipe()
-	defer old1B.Close()
-	defer old2B.Close()
-	defer freshB.Close()
-	defer newB.Close()
+	p := newPipeDNSProxy(t)
+	old1, old1B := dialDNSPipe(t, p)
+	old2, old2B := dialDNSPipe(t, p)
+	fresh, freshB := dialDNSPipe(t, p)
+	entry, newB := dialDNSPipe(t, p)
 
 	stale := time.Now().Add(-dnsPoolIdleTTL - time.Second)
-	p.pool = []pooledDNSConn{
-		{conn: old1A, lastUsed: stale},
-		{conn: old2A, lastUsed: stale},
-		{conn: freshA, lastUsed: time.Now()},
-	}
-
-	p.releaseTCPConn(newA)
+	old1.lastUsed, old2.lastUsed, fresh.lastUsed = stale, stale, time.Now()
+	p.pool = []*pooledDNSConn{old1, old2, fresh}
+	p.releaseTCPConn(entry)
 
 	p.mu.Lock()
 	poolLen := len(p.pool)
@@ -218,8 +257,14 @@ func TestDNSProxyReleaseEvictsExpiredPoolEntries(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	if _, _, err := p.acquireTCPConn(false); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("acquireTCPConn(false) after Close() = %v, want net.ErrClosed", err)
+	for _, peer := range []net.Conn{freshB, newB} {
+		_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("idle connection after Close = %v, want EOF", err)
+		}
+	}
+	if _, err := p.dialTCPConn(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("dialTCPConn() after Close() = %v, want net.ErrClosed", err)
 	}
 }
 
@@ -314,7 +359,7 @@ func TestDNSProxyCloseCancelsInFlightDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		_, _, err := p.acquireTCPConn(false)
+		_, err := p.dialTCPConn()
 		dialErr <- err
 	}()
 
@@ -329,7 +374,7 @@ func TestDNSProxyCloseCancelsInFlightDial(t *testing.T) {
 	select {
 	case err := <-dialErr:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("acquireTCPConn() error = %v, want context.Canceled", err)
+			t.Fatalf("dialTCPConn() error = %v, want context.Canceled", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("DNSProxy.Close() did not cancel in-flight dial")
