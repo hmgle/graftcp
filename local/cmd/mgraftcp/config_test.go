@@ -6,6 +6,20 @@ import (
 	"testing"
 )
 
+func TestNewLocalValidatesSelectedMode(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.selectProxyMode = "direct"
+	cfg.socks5Addr, cfg.httpProxyAddr = "bad address", "bad address"
+	if _, err := cfg.newLocal(); err != nil {
+		t.Fatalf("direct mode tried to resolve a proxy: %v", err)
+	}
+	cfg.selectProxyMode = "only_http_proxy"
+	cfg.socks5Addr, cfg.httpProxyAddr = "127.0.0.1:1080", ""
+	if _, err := cfg.newLocal(); err == nil {
+		t.Fatal("accepted only_http_proxy with only SOCKS5 configured")
+	}
+}
+
 func TestConfigDNSOptions(t *testing.T) {
 	cfg := defaultConfig()
 

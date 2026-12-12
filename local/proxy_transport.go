@@ -20,7 +20,7 @@ func (d proxyHandshakeTransport) Dial(network, addr string) (net.Conn, error) {
 func (d proxyHandshakeTransport) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, tcpDialTimeout)
 	defer cancel()
-	conn, err := dialProxyContext(ctx, d.forward, network, addr)
+	conn, err := dialWithContext(ctx, d.forward, network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +41,11 @@ func clearProxyDeadline(conn net.Conn) error {
 	return nil
 }
 
-func dialProxyContext(ctx context.Context, forward proxy.Dialer, network, addr string) (net.Conn, error) {
+func dialWithContext(ctx context.Context, forward proxy.Dialer, network, addr string) (net.Conn, error) {
+	// In particular, SOCKS5.Dial preserves the transport's CloseWrite.
+	if ctx.Done() == nil {
+		return forward.Dial(network, addr)
+	}
 	if d, ok := forward.(proxy.ContextDialer); ok {
 		return d.DialContext(ctx, network, addr)
 	}

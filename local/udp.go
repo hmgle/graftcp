@@ -43,19 +43,9 @@ func putUDPBuf(p *[]byte) {
 
 type udpForwarder interface {
 	Start()
-	Write([]byte) error
+	// The payload is buf[headroom:]. The prefix is writable for encapsulation.
+	WriteWithHeadroom(buf []byte, headroom int) error
 	Close() error
-}
-
-type headroomUDPForwarder interface {
-	WriteWithHeadroom(buf []byte, headroom, payloadLen int) error
-}
-
-func writeForwarderWithHeadroom(f udpForwarder, buf []byte, headroom, payloadLen int) error {
-	if hw, ok := f.(headroomUDPForwarder); ok {
-		return hw.WriteWithHeadroom(buf, headroom, payloadLen)
-	}
-	return f.Write(buf[headroom : headroom+payloadLen])
 }
 
 type udpSessionKey struct {
@@ -66,14 +56,10 @@ type udpSessionKey struct {
 }
 
 type udpSession struct {
-	key       udpSessionKey
-	client    netip.AddrPort
-	token     uint32
+	udpSessionKey
 	tokenOOB  []byte
-	dest      netip.AddrPort
 	forwarder udpForwarder
 	ready     chan struct{}
-	readyFlag atomic.Bool
 	initErr   error
 	lastSeen  atomic.Int64 // monotonic nanoseconds since monotonicEpoch
 }
@@ -102,7 +88,6 @@ type UDPProxy struct {
 	mu            sync.RWMutex
 	sessions      map[udpSessionKey]*udpSession
 	socks5Clients map[netip.AddrPort]*socks5UDPClient
-	closed        chan struct{}
 	packetSem     chan struct{}
 }
 
@@ -183,7 +168,6 @@ func (l *Local) ListenUDPProxy() (*UDPProxy, int, error) {
 		cancel:        cancel,
 		sessions:      make(map[udpSessionKey]*udpSession),
 		socks5Clients: make(map[netip.AddrPort]*socks5UDPClient),
-		closed:        make(chan struct{}),
 		packetSem:     make(chan struct{}, udpPacketConcurrency),
 	}
 
@@ -222,31 +206,18 @@ func (p *UDPProxy) Close() error {
 	var closeErr error
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
-		close(p.closed)
-		cancel := p.cancel
+		p.cancel()
 		sessions := p.sessions
 		p.sessions = nil
 		socks5Clients := p.socks5Clients
 		p.socks5Clients = nil
-		var assocs []*socks5UDPAssociation
-		for _, sc := range socks5Clients {
-			sc.mu.Lock()
-			sc.closed = true
-			clear(sc.all)
-			clear(sc.byDest)
-			assoc := sc.assoc
-			sc.mu.Unlock()
-			if assoc != nil {
-				assocs = append(assocs, assoc)
-			}
+		for _, c := range socks5Clients {
+			c.byDest = nil
 		}
 		p.mu.Unlock()
 
-		if cancel != nil {
-			cancel()
-		}
-		for _, assoc := range assocs {
-			if err := assoc.Close(); err != nil && closeErr == nil {
+		for _, c := range socks5Clients {
+			if err := c.assoc.Close(); err != nil && closeErr == nil {
 				closeErr = err
 			}
 		}
@@ -289,7 +260,7 @@ func (p *UDPProxy) serve() {
 			}
 			continue
 		}
-		client := netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+		client := canonicalAddrPort(src)
 
 		// Fast path: established, ready session writes synchronously in FIFO
 		// order without copying the payload or spawning a goroutine.
@@ -304,29 +275,25 @@ func (p *UDPProxy) serve() {
 		key := udpSessionKey{client: client, token: token, dest: dest}
 		p.mu.RLock()
 		session := p.sessions[key]
+		ready := session != nil && session.forwarder != nil
 		p.mu.RUnlock()
-		if session != nil && session.readyFlag.Load() {
+		if ready {
 			session.touchIfStale(time.Now())
-			if err := writeForwarderWithHeadroom(session.forwarder, buf, socks5UDPMaxHeaderLen, n); err != nil {
-				if logEnabled() {
-					log.Errorf("UDP proxy write for %s -> %s err: %s",
-						client.String(), dest.String(), err.Error())
-				}
-				p.removeSession(session)
-			}
+			p.writePacket(session, buf[:socks5UDPMaxHeaderLen+n])
 			continue
 		}
 
 		select {
 		case p.packetSem <- struct{}{}:
 			pktBuf := getUDPBuf()
-			copy((*pktBuf)[socks5UDPMaxHeaderLen:socks5UDPMaxHeaderLen+n], buf[socks5UDPMaxHeaderLen:socks5UDPMaxHeaderLen+n])
+			packet := (*pktBuf)[:socks5UDPMaxHeaderLen+n]
+			copy(packet[socks5UDPMaxHeaderLen:], buf[socks5UDPMaxHeaderLen:])
 			go func() {
 				defer func() {
 					putUDPBuf(pktBuf)
 					<-p.packetSem
 				}()
-				p.handlePacketResolved(client, token, dest, *pktBuf, socks5UDPMaxHeaderLen, n)
+				p.handlePacket(key, packet)
 			}()
 		default:
 			if logEnabled() {
@@ -337,114 +304,89 @@ func (p *UDPProxy) serve() {
 	}
 }
 
-func (p *UDPProxy) handlePacketResolved(client netip.AddrPort, token uint32, dest netip.AddrPort, buf []byte, headroom, payloadLen int) {
-	session, err := p.getSessionAddrPort(client, token, dest)
+func (p *UDPProxy) handlePacket(key udpSessionKey, buf []byte) {
+	session, err := p.getSession(key)
 	if err != nil {
-		if !errors.Is(err, net.ErrClosed) && logEnabled() {
-			log.Errorf("UDP proxy session for %s -> %s err: %s", client.String(), dest.String(), err.Error())
+		if logEnabled() && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errSessionEvicted) {
+			log.Errorf("UDP proxy session for %s -> %s err: %s", key.client.String(), key.dest.String(), err.Error())
 		}
 		return
 	}
-	select {
-	case <-session.ready:
-	case <-p.closed:
-		return
-	}
-	if session.initErr != nil {
-		if !errors.Is(session.initErr, errSessionEvicted) && !errors.Is(session.initErr, net.ErrClosed) && logEnabled() {
-			log.Errorf("UDP proxy session for %s -> %s err: %s", client.String(), dest.String(), session.initErr.Error())
-		}
-		return
-	}
-	if err := writeForwarderWithHeadroom(session.forwarder, buf, headroom, payloadLen); err != nil {
+	p.writePacket(session, buf)
+}
+
+func (p *UDPProxy) writePacket(session *udpSession, buf []byte) {
+	if err := session.forwarder.WriteWithHeadroom(buf, socks5UDPMaxHeaderLen); err != nil {
 		if logEnabled() {
-			log.Errorf("UDP proxy write for %s -> %s err: %s", client.String(), dest.String(), err.Error())
+			log.Errorf("UDP proxy write for %s -> %s err: %s", session.client.String(), session.dest.String(), err.Error())
 		}
 		p.removeSession(session)
 	}
 }
 
-func (p *UDPProxy) getSessionAddrPort(client netip.AddrPort, token uint32, dest netip.AddrPort) (*udpSession, error) {
-	key := udpSessionKey{client: client, token: token, dest: dest}
-	now := time.Now()
-
-	p.mu.RLock()
-	select {
-	case <-p.closed:
-		p.mu.RUnlock()
-		return nil, net.ErrClosed
-	default:
-	}
-	if session, ok := p.sessions[key]; ok {
-		session.touch(now)
-		p.mu.RUnlock()
-		return session, nil
-	}
-	p.mu.RUnlock()
-
+// The first packet's worker initializes the session. Only other workers for
+// the same key wait on ready. The listener never waits for a handshake.
+func (p *UDPProxy) getSession(key udpSessionKey) (*udpSession, error) {
 	p.mu.Lock()
-	select {
-	case <-p.closed:
+	if p.ctx.Err() != nil {
 		p.mu.Unlock()
 		return nil, net.ErrClosed
-	default:
 	}
-	if session, ok := p.sessions[key]; ok {
-		session.touch(now)
+	if session := p.sessions[key]; session != nil {
+		session.touch(time.Now())
 		p.mu.Unlock()
-		return session, nil
+		select {
+		case <-session.ready:
+			if session.initErr != nil {
+				return nil, session.initErr
+			}
+			return session, nil
+		case <-p.ctx.Done():
+			return nil, net.ErrClosed
+		}
 	}
 	session := &udpSession{
-		key:      key,
-		client:   client,
-		token:    token,
-		tokenOOB: buildIPv4PktinfoOOB(token),
-		dest:     dest,
-		ready:    make(chan struct{}),
+		udpSessionKey: key,
+		tokenOOB:      buildIPv4PktinfoOOB(key.token),
+		ready:         make(chan struct{}),
 	}
-	session.touch(now)
+	session.touch(time.Now())
 	p.sessions[key] = session
 	p.mu.Unlock()
 
-	go p.initSession(session)
-	return session, nil
-}
-
-func (p *UDPProxy) initSession(session *udpSession) {
-	defer close(session.ready)
-	select {
-	case <-p.closed:
-		session.initErr = net.ErrClosed
-		return
-	default:
-	}
-	forwarder, err := p.local.newUDPForwarder(p, session)
+	forwarder, err := p.newUDPForwarder(session)
 
 	p.mu.Lock()
-	current := p.sessions[session.key] == session
-	if current {
-		session.forwarder = forwarder
-		session.initErr = err
-		if err == nil && forwarder != nil {
-			session.readyFlag.Store(true)
-		}
+	if stateErr := p.checkSessionLocked(session); stateErr != nil {
+		err = stateErr
+	} else if err != nil {
+		delete(p.sessions, key)
 	} else {
-		session.initErr = errSessionEvicted
+		session.forwarder = forwarder
+		forwarder.Start()
 	}
+	session.initErr = err
+	close(session.ready)
 	p.mu.Unlock()
 
-	if !current {
+	if err != nil {
 		if forwarder != nil {
 			_ = forwarder.Close()
 		}
-		return
+		return nil, err
 	}
+	return session, nil
+}
 
-	if err != nil {
-		p.removeSession(session)
-		return
+// Close clears the session map, so check cancellation before eviction.
+func (p *UDPProxy) checkSessionLocked(session *udpSession) error {
+	if p.ctx.Err() != nil {
+		return net.ErrClosed
 	}
-	forwarder.Start()
+	if p.sessions[session.udpSessionKey] != session {
+		return errSessionEvicted
+	}
+	return nil
 }
 
 func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.AddrPort) error {
@@ -454,11 +396,11 @@ func (p *UDPProxy) sendToClient(payload []byte, tokenOOB []byte, client netip.Ad
 
 func (p *UDPProxy) removeSession(session *udpSession) {
 	p.mu.Lock()
-	if p.sessions[session.key] != session {
+	if p.sessions[session.udpSessionKey] != session {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.sessions, session.key)
+	delete(p.sessions, session.udpSessionKey)
 	p.mu.Unlock()
 	if session.forwarder != nil {
 		_ = session.forwarder.Close()
@@ -472,7 +414,7 @@ func (p *UDPProxy) gcLoop() {
 		select {
 		case <-ticker.C:
 			p.closeIdleSessions(time.Now())
-		case <-p.closed:
+		case <-p.ctx.Done():
 			return
 		}
 	}
@@ -503,23 +445,31 @@ func (p *UDPProxy) closeIdleSessions(now time.Time) {
 	p.local.udpRoutes.SweepIdle(now, udpSessionIdle)
 }
 
-func (l *Local) newUDPForwarder(proxy *UDPProxy, session *udpSession) (udpForwarder, error) {
+func (p *UDPProxy) newUDPForwarder(session *udpSession) (udpForwarder, error) {
+	l := p.local
 	switch l.selectMode {
 	case OnlyHTTPProxyMode:
 		return nil, fmt.Errorf("HTTP proxy mode does not support UDP")
 	case DirectMode:
-		return newDirectUDPForwarder(proxy, session)
+		return newDirectUDPForwarder(p, session)
 	case OnlySocks5Mode:
-		return l.newSocks5UDPForwarder(proxy, session)
+		return p.newSocks5UDPForwarder(session)
 	default:
 		if l.socks5Addr != "" {
-			forwarder, err := l.newSocks5UDPForwarder(proxy, session)
+			forwarder, err := p.newSocks5UDPForwarder(session)
 			if err == nil {
 				return forwarder, nil
 			}
+			// A replacement can take over during the shared handshake.
+			p.mu.RLock()
+			stateErr := p.checkSessionLocked(session)
+			p.mu.RUnlock()
+			if stateErr != nil {
+				return nil, stateErr
+			}
 			log.Infof("SOCKS5 UDP associate failed for %s, fallback direct: %s", session.dest.String(), err.Error())
 		}
-		return newDirectUDPForwarder(proxy, session)
+		return newDirectUDPForwarder(p, session)
 	}
 }
 
@@ -548,8 +498,8 @@ func (f *directUDPForwarder) Start() {
 	go f.readLoop()
 }
 
-func (f *directUDPForwarder) Write(payload []byte) error {
-	_, err := f.conn.Write(payload)
+func (f *directUDPForwarder) WriteWithHeadroom(buf []byte, headroom int) error {
+	_, err := f.conn.Write(buf[headroom:])
 	return err
 }
 
