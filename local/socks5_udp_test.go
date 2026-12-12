@@ -435,9 +435,12 @@ func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer clientUDP.Close()
+	assoc := &socks5UDPAssociation{
+		udp:       clientUDP,
+		relayAddr: canonicalAddrPort(relay.LocalAddr().(*net.UDPAddr).AddrPort()),
+	}
+	defer assoc.Close()
 
-	relayAP := relay.LocalAddr().(*net.UDPAddr).AddrPort()
 	dest := netip.MustParseAddrPort("[2001:db8::1]:5353")
 	var hdr [socks5UDPMaxHeaderLen]byte
 	hdrLen, err := encodeSocks5UDPHeader(dest, &hdr)
@@ -447,10 +450,7 @@ func TestSocks5UDPWriteWithHeadroom(t *testing.T) {
 	f := &socks5UDPForwarder{
 		header:    hdr,
 		headerLen: hdrLen,
-		client: &socks5UDPClient{assoc: &socks5UDPAssociation{
-			udp:       clientUDP,
-			relayAddr: canonicalAddrPort(relayAP),
-		}},
+		client:    &socks5UDPClient{assoc: assoc},
 	}
 
 	payload := []byte("headroom-payload")

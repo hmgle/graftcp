@@ -285,8 +285,13 @@ func (a *socks5UDPAssociation) Close() error {
 	if a == nil {
 		return nil
 	}
-	udpErr := a.udp.Close()
-	tcpErr := a.tcp.Close()
+	var udpErr, tcpErr error
+	if a.udp != nil {
+		udpErr = a.udp.Close()
+	}
+	if a.tcp != nil {
+		tcpErr = a.tcp.Close()
+	}
 	if udpErr != nil {
 		return udpErr
 	}
