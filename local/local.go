@@ -56,17 +56,11 @@ type Local struct {
 	selectMode modeT
 }
 
-type timeoutDialer struct {
-	timeout time.Duration
-}
-
-func (d timeoutDialer) Dial(network, addr string) (net.Conn, error) {
-	return d.DialContext(context.Background(), network, addr)
-}
-
-func (d timeoutDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialer := net.Dialer{Timeout: d.timeout}
-	return dialer.DialContext(ctx, network, addr)
+func (l *Local) forwardDialer() proxy.Dialer {
+	if l.directDialer != nil {
+		return l.directDialer
+	}
+	return &net.Dialer{Timeout: tcpDialTimeout}
 }
 
 type socks5ProxyEndpoint struct {
@@ -80,20 +74,10 @@ type socks5ProxyEndpoint struct {
 type socks5ConnectDialer struct{ proxy.Dialer }
 
 func (d socks5ConnectDialer) Dial(network, addr string) (net.Conn, error) {
-	conn, err := d.Dialer.Dial(network, addr)
-	if err != nil {
-		return nil, err
-	}
-	if err := clearProxyDeadline(conn); err != nil {
-		return nil, err
-	}
-	return conn, nil
+	return d.DialContext(context.Background(), network, addr)
 }
 
 func (d socks5ConnectDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if ctx.Done() == nil {
-		return d.Dial(network, addr)
-	}
 	conn, err := dialWithContext(ctx, d.Dialer, network, addr)
 	if err != nil {
 		return nil, err
@@ -102,16 +86,6 @@ func (d socks5ConnectDialer) DialContext(ctx context.Context, network, addr stri
 		return nil, err
 	}
 	return conn, nil
-}
-
-func dialWithContext(ctx context.Context, dialer proxy.Dialer, network, addr string) (net.Conn, error) {
-	if cd, ok := dialer.(proxy.ContextDialer); ok {
-		return cd.DialContext(ctx, network, addr)
-	}
-	if ctx.Done() == nil {
-		return dialer.Dial(network, addr)
-	}
-	return dialProxyContext(ctx, dialer, network, addr)
 }
 
 func (e socks5ProxyEndpoint) String() string {
@@ -164,15 +138,13 @@ func NewLocalListener(listenAddr string) (*Local, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve frontend %q: %w", listenAddr, err)
 	}
-	local := &Local{
-		faddr:       listenTCPAddr,
-		faddrString: listenAddr,
-		routes:      NewRouteRegistry(),
-		udpRoutes:   NewDatagramRouteRegistry(),
-	}
-	local.directDialer = timeoutDialer{timeout: tcpDialTimeout}
-
-	return local, nil
+	return &Local{
+		directDialer: &net.Dialer{Timeout: tcpDialTimeout},
+		faddr:        listenTCPAddr,
+		faddrString:  listenAddr,
+		routes:       NewRouteRegistry(),
+		udpRoutes:    NewDatagramRouteRegistry(),
+	}, nil
 }
 
 // NewLocal ...
@@ -224,11 +196,7 @@ func (l *Local) ConfigureSOCKS5(addr, username, password string) error {
 	if username != "" {
 		auth = &proxy.Auth{User: username, Password: password}
 	}
-	forward := l.directDialer
-	if forward == nil {
-		forward = timeoutDialer{timeout: tcpDialTimeout}
-	}
-	dialer, err := proxy.SOCKS5(endpoint.network, endpoint.address, auth, proxyHandshakeTransport{forward})
+	dialer, err := proxy.SOCKS5(endpoint.network, endpoint.address, auth, proxyHandshakeTransport{l.forwardDialer()})
 	if err != nil {
 		return fmt.Errorf("create SOCKS5 proxy %q: %w", endpoint.String(), err)
 	}
@@ -273,16 +241,12 @@ func (l *Local) ConfigureHTTPProxy(addr string) error {
 	if err != nil {
 		return fmt.Errorf("resolve http proxy %q: %w", addr, err)
 	}
-	forward := l.directDialer
-	if forward == nil {
-		forward = timeoutDialer{timeout: tcpDialTimeout}
-	}
 	d := &httpDialer{
 		host:     tcpAddr.String(),
 		isAuth:   isAuth,
 		username: username,
 		password: password,
-		forward:  forward,
+		forward:  l.forwardDialer(),
 	}
 	if d.isAuth {
 		d.authHeader = d.proxyAuthHeader()
@@ -335,77 +299,56 @@ func (l *Local) ValidateProxyConfig() error {
 	return nil
 }
 
-type dialerKind uint8
-
-const (
-	dialerNone dialerKind = iota
-	dialerSocks5
-	dialerHTTP
-	dialerDirect
-)
-
-func (l *Local) selectDialer() (proxy.Dialer, dialerKind) {
-	switch l.selectMode {
-	case AutoSelectMode:
-		if l.socks5Dialer != nil {
-			return l.socks5Dialer, dialerSocks5
-		} else if l.httpProxyDialer != nil {
-			return l.httpProxyDialer, dialerHTTP
-		}
-		return l.directDialer, dialerDirect
-	case RandomSelectMode:
-		if l.socks5Dialer != nil && l.httpProxyDialer != nil {
-			if rand.Intn(2) == 0 {
-				return l.socks5Dialer, dialerSocks5
-			}
-			return l.httpProxyDialer, dialerHTTP
-		} else if l.socks5Dialer != nil {
-			return l.socks5Dialer, dialerSocks5
-		} else if l.httpProxyDialer != nil {
-			return l.httpProxyDialer, dialerHTTP
-		}
-		return l.directDialer, dialerDirect
-	case OnlySocks5Mode:
-		return l.socks5Dialer, dialerSocks5
-	case OnlyHTTPProxyMode:
-		return l.httpProxyDialer, dialerHTTP
-	case DirectMode:
-		return l.directDialer, dialerDirect
-	default:
-		return l.socks5Dialer, dialerSocks5
-	}
-}
-
-func (l *Local) proxySelector() proxy.Dialer {
-	dialer, _ := l.selectDialer()
-	return dialer
-}
-
 func (l *Local) dialTCP(destAddr string) (net.Conn, error) {
 	return l.dialTCPContext(context.Background(), destAddr)
 }
 
 func (l *Local) dialTCPContext(ctx context.Context, destAddr string) (net.Conn, error) {
-	dialer, kind := l.selectDialer()
-	if dialer == nil {
-		return nil, errBadDialer
-	}
-	destConn, err := dialWithContext(ctx, dialer, "tcp", destAddr)
-	if err != nil && ctx.Err() == nil && l.selectMode == AutoSelectMode {
-		if l.httpProxyDialer != nil && kind != dialerHTTP {
-			log.Infof("try http_proxy for %s", destAddr)
-			destConn, err = dialWithContext(ctx, l.httpProxyDialer, "tcp", destAddr)
+	dial := func(d proxy.Dialer) (net.Conn, error) {
+		if d == nil {
+			return nil, errBadDialer
 		}
-		if err != nil && ctx.Err() == nil && kind != dialerDirect {
-			log.Infof("dial %s direct", destAddr)
-			direct := l.directDialer
-			if direct == nil {
-				direct = timeoutDialer{timeout: tcpDialTimeout}
+		return dialWithContext(ctx, d, "tcp", destAddr)
+	}
+	socks, http := l.socks5Dialer, l.httpProxyDialer
+	switch l.selectMode {
+	case AutoSelectMode:
+		if socks == nil && http == nil {
+			return dial(l.directDialer)
+		}
+		if socks != nil {
+			conn, err := dial(socks)
+			if err == nil || ctx.Err() != nil {
+				return conn, err
 			}
-			destConn, err = dialWithContext(ctx, direct, "tcp", destAddr)
+			if http != nil {
+				log.Infof("try http_proxy for %s", destAddr)
+			}
 		}
+		if http != nil {
+			conn, err := dial(http)
+			if err == nil || ctx.Err() != nil {
+				return conn, err
+			}
+		}
+		log.Infof("dial %s direct", destAddr)
+		return dial(l.forwardDialer())
+	case RandomSelectMode:
+		if socks != nil && (http == nil || rand.Intn(2) == 0) {
+			return dial(socks)
+		}
+		if http != nil {
+			return dial(http)
+		}
+		return dial(l.directDialer)
+	case DirectMode:
+		return dial(l.directDialer)
+	case OnlyHTTPProxyMode:
+		return dial(http)
+	default:
+		// OnlySocks5Mode and callers that never set a selection mode.
+		return dial(socks)
 	}
-	return destConn, err
 }
 
 // StartListen start listening.

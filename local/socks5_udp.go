@@ -145,11 +145,7 @@ func (p *UDPProxy) attachSocks5Client(session *udpSession) (*socks5UDPClient, er
 func (c *socks5UDPClient) connect() {
 	p := c.proxy
 	l := p.local
-	forward := l.directDialer
-	if forward == nil {
-		forward = timeoutDialer{timeout: socks5HandshakeTime}
-	}
-	assoc, err := newSocks5UDPAssociation(p.ctx, forward, l.socks5Addr, l.socks5Username, l.socks5Password)
+	assoc, err := newSocks5UDPAssociation(p.ctx, l.forwardDialer(), l.socks5Addr, l.socks5Username, l.socks5Password)
 
 	p.mu.Lock()
 	switch {
