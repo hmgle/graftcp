@@ -108,6 +108,52 @@ func TestHTTPProxyHandshakeDeadline(t *testing.T) {
 	})
 }
 
+func TestHTTPProxyCancelDuringHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport, peer := net.Pipe()
+		defer transport.Close()
+		defer peer.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		reqRead := make(chan struct{})
+		go func() {
+			if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
+				t.Error(err)
+				return
+			}
+			close(reqRead)
+			// Stall without sending a CONNECT response.
+		}()
+
+		dialer := httpDialer{forward: dialerFunc(func(string, string) (net.Conn, error) {
+			return transport, nil
+		})}
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			conn, err := dialer.DialContext(ctx, "tcp", "target.test:443")
+			if conn != nil {
+				_ = conn.Close()
+				t.Error("canceled DialContext returned a connection")
+			}
+			done <- err
+		}()
+
+		<-reqRead
+		synctest.Wait()
+		cancel()
+
+		if err := <-done; !errors.Is(err, context.Canceled) || time.Since(start) != 0 {
+			t.Fatalf("DialContext returned %v after %v, want immediate context.Canceled", err, time.Since(start))
+		}
+		if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("peer Read() after cancel = %v, want EOF", err)
+		}
+	})
+}
+
 func TestHTTPProxyClearsHandshakeDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		transport, peer := net.Pipe()

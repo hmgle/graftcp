@@ -90,6 +90,20 @@ func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net
 	if err != nil {
 		return nil, err
 	}
+	stopCancel := func() bool { return true }
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
+	}
+	fail := func(err error) (net.Conn, error) {
+		canceled := !stopCancel()
+		_ = conn.Close()
+		if canceled {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
 
 	var stackBuf [256]byte
 	req := stackBuf[:0]
@@ -102,8 +116,7 @@ func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net
 	req = append(req, "\r\n"...)
 
 	if _, err := conn.Write(req); err != nil {
-		conn.Close()
-		return nil, err
+		return fail(err)
 	}
 
 	r := httpReaderPool.Get().(*bufio.Reader)
@@ -113,8 +126,11 @@ func (h *httpDialer) DialContext(ctx context.Context, network, addr string) (net
 		httpReaderPool.Put(r)
 	}()
 	if err := readConnectResponse(r); err != nil {
-		conn.Close()
-		return nil, err
+		return fail(err)
+	}
+	if !stopCancel() {
+		_ = conn.Close()
+		return nil, ctx.Err()
 	}
 
 	var buffered []byte

@@ -1,6 +1,7 @@
 package local
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -8,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -411,6 +414,51 @@ func TestDNSProxyCloseCancelsInFlightDial(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("DNSProxy.Close() did not cancel in-flight dial")
 	}
+}
+
+func TestDNSProxyCloseCancelsHTTPConnectHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport, peer := net.Pipe()
+		defer transport.Close()
+		defer peer.Close()
+
+		p := newPipeDNSProxy(t)
+		p.upstream = "1.1.1.1:53"
+		p.local.selectMode = OnlyHTTPProxyMode
+		p.local.directDialer = &counterDialer{conn: transport}
+		if err := p.local.ConfigureHTTPProxy("127.0.0.1:8080"); err != nil {
+			t.Fatal(err)
+		}
+
+		reqRead := make(chan struct{})
+		go func() {
+			if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
+				t.Error(err)
+				return
+			}
+			close(reqRead)
+		}()
+
+		start := time.Now()
+		dialErr := make(chan error, 1)
+		go func() {
+			_, err := p.dialTCPConn()
+			dialErr <- err
+		}()
+
+		<-reqRead
+		synctest.Wait()
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+
+		if err := <-dialErr; !errors.Is(err, context.Canceled) || time.Since(start) != 0 {
+			t.Fatalf("dialTCPConn() returned %v after %v, want immediate context.Canceled", err, time.Since(start))
+		}
+		if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("peer Read() after Close() = %v, want EOF", err)
+		}
+	})
 }
 
 func TestDNSProxyTieredBuffersLargeQueryAndResponse(t *testing.T) {
