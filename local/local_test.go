@@ -88,6 +88,18 @@ func TestDialTCPAutoFallsBackToHTTPThenDirect(t *testing.T) {
 	}
 }
 
+func TestInitialDirectDialRequiresConfiguredDialer(t *testing.T) {
+	for _, mode := range []string{"direct", "auto", "random"} {
+		var l Local
+		if err := l.SetSelectMode(mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.dialTCP("127.0.0.1:0"); !errors.Is(err, errBadDialer) {
+			t.Errorf("%s without a dialer returned %v, want errBadDialer", mode, err)
+		}
+	}
+}
+
 // S, H and D record SOCKS5, HTTP and direct attempts. Function dialers
 // also exercise selection with non-comparable interface values.
 func TestDialTCPSelectionOrder(t *testing.T) {

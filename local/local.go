@@ -56,6 +56,8 @@ type Local struct {
 	selectMode modeT
 }
 
+// Proxy transports and auto fallback have a default even on a zero-value
+// Local. An initial direct attempt still requires the configured dialer.
 func (l *Local) forwardDialer() proxy.Dialer {
 	if l.directDialer != nil {
 		return l.directDialer
