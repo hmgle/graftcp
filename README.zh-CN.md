@@ -116,7 +116,7 @@ dns_server = 1.1.1.1:53
 - **Linux 与 `ptrace` 权限**：需要 Linux 3.8+（`PTRACE_O_EXITKILL`）以及对目标进程执行 `ptrace(2)` 的权限。运行 `sudo` / `yay` 或遇到 `ptrace_scope` 报错时，请参阅 [常见问题](./doc/faq.zh-CN.md#权限与进程跟踪)。
 - **回环与局域网流量**：默认忽略回环与未指定本地目标地址（`127.0.0.0/8`、`0.0.0.0`、`::1`、`::/128`）；私有局域网网段（`10.0.0.0/8`、`192.168.0.0/16` 等）默认**不会**忽略，如需直连请写入 `--blackip-file`。
 - **纯 IP 转发与规则分流代理**：由于 `graftcp` 在域名解析完成后才拦截 socket syscall，发给上游代理的目标始终是 `IP:port` 而不是域名。开启 `--enable-dns` 后，UDP/53 查询会经 DNS-over-TCP 发往 `--dns-server`，在常见 TUN Fake-IP 配置下通常可以绕过本地 UDP DNS 劫持；关于上游域名分流与嗅探配置，请参见 [常见问题](./doc/faq.zh-CN.md#与规则分流代理或-tun-fake-ip-同时使用)。
-- **DNS 与 UDP 默认关闭**：`--enable-dns` 与 `--enable-udp` 均需按需显式启用。
+- **DNS 与 UDP 默认关闭**：DNS 代理与通用 UDP 代理均需按需显式启用，可通过命令行参数（`--enable-dns` / `--enable-udp`）或在配置文件中设置（`dns_proxy = true` / `udp_proxy = true`）。
 
 ## 更多文档
 

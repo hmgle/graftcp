@@ -116,7 +116,7 @@ Without `--config`, `graftcp` searches these standard locations in order (CLI fl
 - **Linux & `ptrace` requirements**: Requires Linux 3.8+ (`PTRACE_O_EXITKILL`) and permission to `ptrace(2)` the target process. For `sudo` / `yay` or Yama `ptrace_scope` errors, see the [FAQ](./doc/faq.md#permissions-and-process-tracing).
 - **Local vs. LAN traffic**: Loopback and unspecified local addresses (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::/128`) are ignored by default. Private LAN ranges (`10.0.0.0/8`, `192.168.0.0/16`, etc.) are **not** ignored unless listed in `--blackip-file`.
 - **IP-based forwarding & rule-based proxies**: Because `graftcp` intercepts socket syscalls after name resolution, it always forwards `IP:port`—not hostnames—to the upstream proxy. With `--enable-dns`, UDP/53 queries are sent to `--dns-server` over DNS-over-TCP, which under common TUN Fake-IP setups usually bypasses local UDP DNS hijacking; see the [FAQ](./doc/faq.md#using-graftcp-with-rule-based-proxies-and-tun-fake-ip) for upstream domain routing and sniffing guidance.
-- **DNS and UDP are opt-in**: Both `--enable-dns` and `--enable-udp` are disabled by default.
+- **DNS and UDP are opt-in**: Both DNS proxying and generic UDP proxying are disabled by default; enable them via CLI flags (`--enable-dns` / `--enable-udp`) or the config file (`dns_proxy = true` / `udp_proxy = true`).
 
 ## Documentation
 
