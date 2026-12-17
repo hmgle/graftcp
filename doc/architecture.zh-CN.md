@@ -89,13 +89,12 @@ UDP 注意事项：
 ## 内核要求、跟踪机制与边界行为
 
 - **最低内核版本**：需要 Linux 3.8+（依赖 `PTRACE_O_EXITKILL`；如果 tracer 异常退出，内核会终止被跟踪进程）。
-- **seccomp-BPF 加速**：在支持的内核上自动安装 seccomp-BPF 过滤器，仅让必要的网络、描述符管理（`close`、`close_range`、`dup*`、`fcntl`、`ioctl`）以及进程创建（`clone`、`clone3`、`fork`、`vfork`、`unshare`）相关 syscall 陷入 tracer；不支持时自动回退为全 syscall 停点，无需手动配置。
+- **seccomp-BPF 加速**：在支持的内核上自动安装 seccomp-BPF 过滤器，仅让必要的网络、描述符管理（`close`、`close_range`、`dup*`、`fcntl`、`ioctl`）以及进程创建（`clone`、`clone3`、`fork`、`vfork`、`unshare`）相关 syscall 陷入 tracer，同时在 BPF 中直接放行不带目标地址的已连接 `send()`/`sendto()` 以及无需处理的 `i386` `SYS_socketcall` 子调用；不支持时自动回退为全 syscall 停点，无需手动配置。
 - **权限限制**：受标准 `ptrace(2)` 权限约束（Yama `ptrace_scope`、setuid 程序、Linux capabilities）。
 - **IPv6 双栈要求**：TCP 与通用 UDP 的 token 路由使用 `::ffff:127.x.y.z`，要求双栈 socket；强依赖 `IPV6_V6ONLY=1` 的 socket 不在 token 路由支持范围内（原生 IPv6 UDP/53 DNS 在 `[::1]` 可用时走独立 listener）。
-- **文件描述符跟踪**：跟踪 `dup*`、`fcntl(F_DUPFD*)`、`unshare(CLONE_FILES)`，以及编译头文件支持时的 `close_range()`（含 `CLOSE_RANGE_UNSHARE` 和 `CLOSE_RANGE_CLOEXEC`）。通过 `SCM_RIGHTS` 接收的描述符可能漏跟踪。
-- **`CLONE_FILES` 与 fork 竞态**：使用 `CLONE_FILES` 时内核共享描述符表，但 `graftcp` 按任务分别跟踪，可能导致某任务漏掉另一任务新建的 socket，或描述符复用后仍按旧 socket 类型处理。若子进程创建事件丢失，或并发 fork 复用 PID 导致无法确定创建者，`graftcp` 会告警并恢复子进程，继承的 socket 可能绕过重定向。
-
-- **32 位兼容进程支持**：在 `x86_64` 与 `arm64` 上，`graftcp` 同时跟踪 32 位兼容进程（`i386` 含 `SYS_socketcall` 以及 32 位 ARM EABI）并解析 32 位 `msghdr`/`mmsghdr` 布局；不支持的 ABI（如 `x32`）安全放行，不与原生 syscall 编号冲突。
+- **文件描述符跟踪与 `CLONE_FILES`**：跟踪 `dup*`、`fcntl`（`F_DUPFD*`、`F_SETFD`）、`ioctl`（`FIOCLEX`、`FIONCLEX`）、`close`，以及编译头文件支持时的 `close_range()`（含 `CLOSE_RANGE_UNSHARE` 和 `CLOSE_RANGE_CLOEXEC`）。通过 `CLONE_FILES` 创建的任务（`clone`/`clone3`）共享同一份带引用计数的描述符表，并在 `unshare(CLONE_FILES)`、`close_range(..., CLOSE_RANGE_UNSHARE)` 或 `execve()` 时拆分为独立副本；`fork`/`vfork` 以及不带 `CLONE_FILES` 的 `clone` 则复制父任务的描述符表。通过 `SCM_RIGHTS` 接收的描述符以及经 `io_uring` 提交的 socket 操作会绕过 syscall 级拦截。
+- **fork 与创建事件竞态**：若子进程在父进程创建事件到达前先停下，`graftcp` 会暂缓恢复子进程以等待父进程同步描述符表；若创建事件丢失，或并发 fork 复用 PID 导致无法确定创建者，`graftcp` 会告警并恢复子进程，继承的 socket 可能绕过重定向。
+- **32 位兼容支持**：原生 `i386` 构建同时支持直接 syscall 与 `SYS_socketcall` 多路复用；在 `x86_64` 与 `arm64` 上，`graftcp` 还支持跟踪 32 位兼容进程（`i386` 含 `SYS_socketcall`，以及 32 位 ARM EABI）并解析 32 位 `msghdr`/`mmsghdr` 布局；不支持的 ABI（如 `x32`）安全放行，不与原生 syscall 编号冲突。
 
 ## 后续计划
 

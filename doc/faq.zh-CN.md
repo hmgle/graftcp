@@ -36,7 +36,7 @@
 
 - **回环与未指定本地地址**（`127.0.0.0/8`、`0.0.0.0`、`::1`、`::/128`）默认忽略。传入 `--not-ignore-local`（`-n`）可将目标进程自身发起的回环连接也一并转发至上游代理（`graftcp` 内嵌代理自身的出站连接不在跟踪范围内）。
 - **私有局域网网段**（如 RFC 1918 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）默认**不会**忽略，如需直连请写入 `--blackip-file`（`-b`）。
-- 如果只想代理特定 IP/CIDR，可使用 `--whiteip-file`（`-w`）。两类文件均支持 `#` 注释和前后空白。
+- 如果只想代理特定 IP/CIDR，可使用 `--whiteip-file`（`-w`）。两类文件均支持 `#` 注释和前后空白；同时指定两类文件时 `--blackip-file` 优先（空的 `--whiteip-file` 会使所有目标直连）。
 
 ## 权限与进程跟踪
 
@@ -60,7 +60,7 @@ sudo setcap 'cap_sys_ptrace,cap_sys_admin+ep' ./graftcp-cap
 ### 跟踪报权限错误，或者进程使用了 `CLONE_UNTRACED` 怎么办？
 
 - Linux 可能通过 [`/proc/sys/kernel/yama/ptrace_scope`](https://www.kernel.org/doc/Documentation/security/Yama.txt) 限制 `ptrace(2)`，遇到权限拒绝时请先检查该值。
-- 在 `x86-64` 上，`graftcp` 会尝试清除传统 `clone(2)` 系统调用标志寄存器中的 `CLONE_UNTRACED`，该处理仅针对该架构与该系统调用。
+- 在 `x86-64` 上，`graftcp` 会尝试清除传统 `clone(2)` 系统调用标志寄存器中的 `CLONE_UNTRACED`（涵盖原生 64 位与 `i386` 兼容进程），该处理仅针对该架构与该系统调用。
 
 ## 平台与兼容性
 

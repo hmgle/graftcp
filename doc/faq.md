@@ -36,7 +36,7 @@ It can help mitigate common UDP DNS spoofing or hijacking. Pass `--enable-dns` t
 
 - **Loopback and unspecified local addresses** (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::/128`) are ignored by default. Pass `--not-ignore-local` (`-n`) to forward loopback connections initiated by the traced process through the upstream proxy as well (`graftcp`'s own embedded proxy outbound connections are not traced).
 - **Private LAN ranges** (such as RFC 1918 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are **not** ignored by default. Put them in `--blackip-file` (`-b`) to connect directly.
-- To proxy **only** specific IP/CIDR ranges, use `--whiteip-file` (`-w`). Both files support `#` comments and surrounding whitespace.
+- To proxy **only** specific IP/CIDR ranges, use `--whiteip-file` (`-w`). Both files support `#` comments and surrounding whitespace. If both files are set, `--blackip-file` takes precedence (and an empty `--whiteip-file` connects all destinations directly).
 
 ## Permissions and Process Tracing
 
@@ -60,7 +60,7 @@ sudo setcap 'cap_sys_ptrace,cap_sys_admin+ep' ./graftcp-cap
 ### Tracing fails with permission errors or `CLONE_UNTRACED`. What should I check?
 
 - Linux can restrict `ptrace(2)` via [`/proc/sys/kernel/yama/ptrace_scope`](https://www.kernel.org/doc/Documentation/security/Yama.txt). Check its value if tracing is denied.
-- On `x86-64`, `graftcp` attempts to clear `CLONE_UNTRACED` in the flags register for legacy `clone(2)` syscalls. This rewrite is specific to that syscall and architecture.
+- On `x86-64`, `graftcp` attempts to clear `CLONE_UNTRACED` in the flags register for legacy `clone(2)` syscalls (both native 64-bit and compat `i386` tracees). This rewrite is specific to that syscall and architecture.
 
 ## Platform and Compatibility
 
