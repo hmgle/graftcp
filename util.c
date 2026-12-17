@@ -424,12 +424,15 @@ static void add_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 	if (ctx == NULL || p == NULL)
 		return;
 	HASH_ADD(hh, ctx->procs, pid, sizeof(p->pid), p);
+	ctx->last_proc = p;
 }
 
 static void del_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 {
 	if (ctx == NULL || p == NULL)
 		return;
+	if (ctx->last_proc == p)
+		ctx->last_proc = NULL;
 	HASH_DEL(ctx->procs, p);
 }
 
@@ -439,7 +442,11 @@ struct proc_info *find_proc_info(struct tracer_ctx *ctx, pid_t pid)
 
 	if (ctx == NULL)
 		return NULL;
+	if (ctx->last_proc != NULL && ctx->last_proc->pid == pid)
+		return ctx->last_proc;
 	HASH_FIND(hh, ctx->procs, &pid, sizeof(pid), p);
+	if (p != NULL)
+		ctx->last_proc = p;
 	return p;
 }
 

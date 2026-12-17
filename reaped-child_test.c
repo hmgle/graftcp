@@ -491,6 +491,25 @@ static int test_seccomp_filter(void)
 #endif
 #undef EXPECT6
 #undef EXPECT
+	/* Ensure O(1) switch dispatch stays in sync with static BPF rule tables. */
+	for (size_t i = 0; i < sizeof(native_syscall_rules) / sizeof(native_syscall_rules[0]); i++) {
+		if (resolve_syscall(TRACEE_ABI_NATIVE, (int)native_syscall_rules[i].nr) !=
+		    native_syscall_rules[i].id) {
+			fprintf(stderr, "native resolve_syscall mismatch for nr=%u\n",
+				native_syscall_rules[i].nr);
+			return 1;
+		}
+	}
+#ifdef GRAFTCP_COMPAT_ABI
+	for (size_t i = 0; i < sizeof(compat_syscall_rules) / sizeof(compat_syscall_rules[0]); i++) {
+		if (resolve_syscall(GRAFTCP_COMPAT_ABI, (int)compat_syscall_rules[i].nr) !=
+		    compat_syscall_rules[i].id) {
+			fprintf(stderr, "compat resolve_syscall mismatch for nr=%u\n",
+				compat_syscall_rules[i].nr);
+			return 1;
+		}
+	}
+#endif
 	return 0;
 }
 #endif

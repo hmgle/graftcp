@@ -167,12 +167,33 @@ static void test_pending_dup_snapshot_survives_close(void)
 	free_all_proc_info(&ctx);
 }
 
+static void test_proc_info_last_cache(void)
+{
+	struct tracer_ctx ctx = {0};
+	struct proc_info *p1 = alloc_proc_info(&ctx, 501);
+	struct proc_info *p2 = alloc_proc_info(&ctx, 502);
+
+	CHECK(p1 && p2, "alloc_proc_info failed");
+	CHECK(ctx.last_proc == p2, "last_proc should track most recent alloc");
+	CHECK(find_proc_info(&ctx, 502) == p2, "cache hit for 502");
+	CHECK(find_proc_info(&ctx, 501) == p1 && ctx.last_proc == p1,
+	      "cache miss updates last_proc to 501");
+	free_proc_info(&ctx, p1);
+	CHECK(ctx.last_proc == NULL, "free_proc_info must invalidate last_proc");
+	CHECK(find_proc_info(&ctx, 501) == NULL, "freed 501 must not be found");
+	CHECK(find_proc_info(&ctx, 502) == p2 && ctx.last_proc == p2,
+	      "remaining 502 still found");
+	free_all_proc_info(&ctx);
+	CHECK(ctx.last_proc == NULL, "free_all_proc_info clears last_proc");
+}
+
 int main(void)
 {
 	test_basic_and_swap_remove();
 	test_high_fds_and_ranges();
 	test_share_clone_and_cork();
 	test_pending_dup_snapshot_survives_close();
+	test_proc_info_last_cache();
 
 	if (failures != 0) {
 		fprintf(stderr, "%d socket-table test(s) failed\n", failures);

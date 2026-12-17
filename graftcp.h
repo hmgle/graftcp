@@ -212,6 +212,7 @@ struct tracer_ctx {
 	int startup_fd;
 
 	struct proc_info *procs;	/* uthash keyed by TID (proc_info.pid) */
+	struct proc_info *last_proc;	/* single-entry hot-TID lookup cache */
 	struct tracee_queue creators;
 	struct tracee_queue waiting_children;
 	uint64_t creation_seq;

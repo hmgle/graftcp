@@ -201,23 +201,30 @@ int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
 		errno = 0;
 		if (ptrace(PTRACE_GET_SYSCALL_INFO, pid,
 			   (void *)sizeof(si), &si) >= 0) {
-			ops->syscall_info_support = 1;
+			if (ops->syscall_info_support == 0)
+				ops->syscall_info_support = 1;
 			if (si.op == PTRACE_SYSCALL_INFO_SECCOMP) {
 				info->nr = (int)si.seccomp.nr;
 				info->abi = abi_from_audit_arch(si.arch, info->nr);
-				for (int i = 0; i < 6; i++)
-					info->args[i] = is_compat32_tracee_abi(info->abi) ?
-						(unsigned long)(uint32_t)si.seccomp.args[i] :
-						(unsigned long)si.seccomp.args[i];
+				if (!is_compat32_tracee_abi(info->abi)) {
+					for (int i = 0; i < 6; i++)
+						info->args[i] = (unsigned long)si.seccomp.args[i];
+				} else {
+					for (int i = 0; i < 6; i++)
+						info->args[i] = (unsigned long)(uint32_t)si.seccomp.args[i];
+				}
 				return 0;
 			}
 			if (si.op == PTRACE_SYSCALL_INFO_ENTRY) {
 				info->nr = (int)si.entry.nr;
 				info->abi = abi_from_audit_arch(si.arch, info->nr);
-				for (int i = 0; i < 6; i++)
-					info->args[i] = is_compat32_tracee_abi(info->abi) ?
-						(unsigned long)(uint32_t)si.entry.args[i] :
-						(unsigned long)si.entry.args[i];
+				if (!is_compat32_tracee_abi(info->abi)) {
+					for (int i = 0; i < 6; i++)
+						info->args[i] = (unsigned long)si.entry.args[i];
+				} else {
+					for (int i = 0; i < 6; i++)
+						info->args[i] = (unsigned long)(uint32_t)si.entry.args[i];
+				}
 				return 0;
 			}
 		} else if (errno == ESRCH) {
@@ -298,7 +305,8 @@ long get_retval(struct ptrace_ops_state *ops, pid_t pid, enum tracee_abi abi)
 		errno = 0;
 		if (ptrace(PTRACE_GET_SYSCALL_INFO, pid,
 			   (void *)sizeof(si), &si) >= 0) {
-			ops->syscall_info_support = 1;
+			if (ops->syscall_info_support == 0)
+				ops->syscall_info_support = 1;
 			if (si.op == PTRACE_SYSCALL_INFO_EXIT) {
 				long rval = (long)si.exit.rval;
 

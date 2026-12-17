@@ -544,15 +544,6 @@ struct syscall_rule_spec {
 
 #define SYSCALL_RULE(nr_val, id_val, lbl_val, mode_val) \
 	{(uint32_t)(nr_val), (id_val), (uint8_t)(lbl_val), (uint8_t)(mode_val)}
-#else
-struct syscall_rule_spec {
-	uint32_t nr;
-	enum tracer_syscall id;
-};
-
-#define SYSCALL_RULE(nr_val, id_val, lbl_val, mode_val) \
-	{(uint32_t)(nr_val), (id_val)}
-#endif
 
 static const struct syscall_rule_spec native_syscall_rules[] = {
 	SYSCALL_RULE(SYS_close, TRACER_SYS_CLOSE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
@@ -639,39 +630,149 @@ static const struct syscall_rule_spec compat_syscall_rules[] = {
 	SYSCALL_RULE(436, TRACER_SYS_CLOSE_RANGE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
 };
 #endif
+#endif /* ENABLE_SECCOMP_BPF */
 
 static bool is_compat32_abi(enum tracee_abi abi)
 {
 	return abi == TRACEE_ABI_I386 || abi == TRACEE_ABI_ARM32;
 }
 
-static enum tracer_syscall lookup_syscall_rule(const struct syscall_rule_spec *table,
-					       size_t count, int nr)
+static enum tracer_syscall resolve_native_syscall(int nr)
 {
-	if (nr < 0)
+	switch (nr) {
+	case SYS_close:
+		return TRACER_SYS_CLOSE;
+	case SYS_socket:
+		return TRACER_SYS_SOCKET;
+	case SYS_connect:
+		return TRACER_SYS_CONNECT;
+	case SYS_sendto:
+		return TRACER_SYS_SENDTO;
+	case SYS_sendmsg:
+		return TRACER_SYS_SENDMSG;
+	case SYS_sendmmsg:
+		return TRACER_SYS_SENDMMSG;
+	case SYS_setsockopt:
+		return TRACER_SYS_SETSOCKOPT;
+	case SYS_clone:
+		return TRACER_SYS_CLONE;
+	case SYS_unshare:
+		return TRACER_SYS_UNSHARE;
+#ifdef SYS_clone3
+	case SYS_clone3:
+		return TRACER_SYS_CLONE3;
+#endif
+#ifdef SYS_fork
+	case SYS_fork:
+		return TRACER_SYS_FORK;
+#endif
+#ifdef SYS_vfork
+	case SYS_vfork:
+		return TRACER_SYS_VFORK;
+#endif
+#ifdef SYS_close_range
+	case SYS_close_range:
+		return TRACER_SYS_CLOSE_RANGE;
+#endif
+	case SYS_ioctl:
+		return TRACER_SYS_IOCTL;
+	case SYS_dup:
+		return TRACER_SYS_DUP;
+#ifdef SYS_dup2
+	case SYS_dup2:
+		return TRACER_SYS_DUP2;
+#endif
+	case SYS_dup3:
+		return TRACER_SYS_DUP3;
+	case SYS_fcntl:
+#ifdef SYS_fcntl64
+	case SYS_fcntl64:
+#endif
+		return TRACER_SYS_FCNTL;
+#ifdef SYS_socketcall
+	case SYS_socketcall:
+		return TRACER_SYS_SOCKETCALL;
+#endif
+	default:
 		return TRACER_SYS_NONE;
-	for (size_t i = 0; i < count; i++) {
-		if (table[i].nr == (uint32_t)nr)
-			return table[i].id;
 	}
-	return TRACER_SYS_NONE;
 }
+
+#ifdef GRAFTCP_COMPAT_ABI
+static enum tracer_syscall resolve_compat_syscall(int nr)
+{
+	switch (nr) {
+	case 2:
+		return TRACER_SYS_FORK;
+	case 6:
+		return TRACER_SYS_CLOSE;
+	case 41:
+		return TRACER_SYS_DUP;
+	case 54:
+		return TRACER_SYS_IOCTL;
+	case 55:
+	case 221:
+		return TRACER_SYS_FCNTL;
+	case 63:
+		return TRACER_SYS_DUP2;
+	case 120:
+		return TRACER_SYS_CLONE;
+	case 190:
+		return TRACER_SYS_VFORK;
+	case 435:
+		return TRACER_SYS_CLONE3;
+	case 436:
+		return TRACER_SYS_CLOSE_RANGE;
+#if defined(__x86_64__) && !defined(__ILP32__)
+	case 102:
+		return TRACER_SYS_SOCKETCALL;
+	case 310:
+		return TRACER_SYS_UNSHARE;
+	case 330:
+		return TRACER_SYS_DUP3;
+	case 345:
+		return TRACER_SYS_SENDMMSG;
+	case 359:
+		return TRACER_SYS_SOCKET;
+	case 362:
+		return TRACER_SYS_CONNECT;
+	case 366:
+		return TRACER_SYS_SETSOCKOPT;
+	case 369:
+		return TRACER_SYS_SENDTO;
+	case 370:
+		return TRACER_SYS_SENDMSG;
+#elif (defined(__aarch64__) || defined(__arm64__)) && !defined(__AARCH64EB__)
+	case 281:
+		return TRACER_SYS_SOCKET;
+	case 283:
+		return TRACER_SYS_CONNECT;
+	case 290:
+		return TRACER_SYS_SENDTO;
+	case 294:
+		return TRACER_SYS_SETSOCKOPT;
+	case 296:
+		return TRACER_SYS_SENDMSG;
+	case 337:
+		return TRACER_SYS_UNSHARE;
+	case 358:
+		return TRACER_SYS_DUP3;
+	case 374:
+		return TRACER_SYS_SENDMMSG;
+#endif
+	default:
+		return TRACER_SYS_NONE;
+	}
+}
+#endif
 
 static enum tracer_syscall resolve_syscall(enum tracee_abi abi, int nr)
 {
-	if (abi == TRACEE_ABI_NATIVE) {
-		return lookup_syscall_rule(
-			native_syscall_rules,
-			sizeof(native_syscall_rules) / sizeof(native_syscall_rules[0]),
-			nr);
-	}
+	if (abi == TRACEE_ABI_NATIVE)
+		return resolve_native_syscall(nr);
 #ifdef GRAFTCP_COMPAT_ABI
-	if (abi == GRAFTCP_COMPAT_ABI) {
-		return lookup_syscall_rule(
-			compat_syscall_rules,
-			sizeof(compat_syscall_rules) / sizeof(compat_syscall_rules[0]),
-			nr);
-	}
+	if (abi == GRAFTCP_COMPAT_ABI)
+		return resolve_compat_syscall(nr);
 #endif
 	return TRACER_SYS_NONE;
 }
@@ -786,9 +887,7 @@ static void bpf_emit_bst(struct bpf_builder *b, const struct seccomp_rule *rules
 	else
 		b->insns[branch_pc].jt = (uint8_t)right_delta;
 
-	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, rules[mid].nr,
-		   rules[mid].target_label, -1);
-	bpf_emit_bst(b, rules, mid + 1, hi);
+	bpf_emit_bst(b, rules, mid, hi);
 }
 
 static bool bpf_resolve(struct bpf_builder *b)
@@ -821,7 +920,7 @@ static bool bpf_resolve(struct bpf_builder *b)
 
 static unsigned int collect_seccomp_rules(const struct syscall_rule_spec *specs,
 					  size_t nspecs, bool trace_dgram,
-					  bool trace_udp,
+					  bool trace_udp, bool omit_sendto,
 					  struct seccomp_rule *out,
 					  size_t out_cap)
 {
@@ -833,6 +932,8 @@ static unsigned int collect_seccomp_rules(const struct syscall_rule_spec *specs,
 		if ((mode & SECCOMP_MODE_DGRAM) && !trace_dgram)
 			continue;
 		if ((mode & SECCOMP_MODE_UDP) && !trace_udp)
+			continue;
+		if (omit_sendto && specs[i].id == TRACER_SYS_SENDTO)
 			continue;
 		if (nrules >= out_cap)
 			return 0;
@@ -863,7 +964,7 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 	unsigned int nrules = collect_seccomp_rules(
 		native_syscall_rules,
 		sizeof(native_syscall_rules) / sizeof(native_syscall_rules[0]),
-		trace_dgram, trace_udp,
+		trace_dgram, trace_udp, trace_dgram,
 		rules, sizeof(rules) / sizeof(rules[0]));
 
 	if (nrules == 0)
@@ -876,9 +977,8 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 						 offsetof(struct seccomp_data, arch)));
 #ifdef GRAFTCP_COMPAT_AUDIT_ARCH
-	bpf_emit(b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-						 GRAFTCP_AUDIT_ARCH, 1, 0));
-	bpf_ja_to(b, BPF_LBL_COMPAT_ARCH);
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, GRAFTCP_AUDIT_ARCH,
+		   -1, BPF_LBL_COMPAT_ARCH);
 #else
 	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, GRAFTCP_AUDIT_ARCH,
 		   -1, BPF_LBL_ALLOW);
@@ -886,6 +986,14 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 #endif
 	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 						 offsetof(struct seccomp_data, nr)));
+	if (trace_dgram) {
+		/* Connected send()/sendto(NULL, 0) cannot use the kernel's
+		 * always-allow bitmap cache because sendto inspects args[5].
+		 * Fast-path it ahead of the BST so TCP/UDP send() pays a single
+		 * syscall-number compare before the addrlen check. */
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_sendto,
+			   BPF_LBL_SENDTO, -1);
+	}
 	bpf_emit_bst(b, rules, 0, nrules);
 
 #ifdef GRAFTCP_COMPAT_AUDIT_ARCH
@@ -894,7 +1002,7 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 		unsigned int ncompat = collect_seccomp_rules(
 			compat_syscall_rules,
 			sizeof(compat_syscall_rules) / sizeof(compat_syscall_rules[0]),
-			trace_dgram, trace_udp,
+			trace_dgram, trace_udp, false,
 			compat_rules, sizeof(compat_rules) / sizeof(compat_rules[0]));
 
 		if (ncompat == 0)
@@ -2792,14 +2900,15 @@ static int do_trace(struct tracer_ctx *ctx)
 
 		sig = 0;
 		if (event != 0) {
-			if (event == PTRACE_EVENT_EXEC)
-				handle_exec(ctx, pinfp);
 #ifdef ENABLE_SECCOMP_BPF
-			if (event == PTRACE_EVENT_SECCOMP &&
-			    trace_syscall_entering(ctx, pinfp) < 0 && errno != ESRCH)
-				perror("trace_syscall_entering");
+			if (event == PTRACE_EVENT_SECCOMP) {
+				if (trace_syscall_entering(ctx, pinfp) < 0 && errno != ESRCH)
+					perror("trace_syscall_entering");
+			} else
 #endif
-			if (inherit_child_proc_info(ctx, pinfp, event) < 0) {
+			if (event == PTRACE_EVENT_EXEC) {
+				handle_exec(ctx, pinfp);
+			} else if (inherit_child_proc_info(ctx, pinfp, event) < 0) {
 				perror("initialize new tracee");
 				return -1;
 			}
