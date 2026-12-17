@@ -149,7 +149,9 @@ int main(int argc, char **argv)
 		return 14;
 	close(s);
 
-	/* 2) Non-blocking TCP connect (EINPROGRESS). */
+	/* 2) Non-blocking TCP connect (EINPROGRESS), including repeat connect()
+	 * returning 0 / EISCONN, repeat connect() with a direct target, and
+	 * TCP AF_UNSPEC disconnect + reconnect. */
 	s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
 	if (s < 0)
 		return 20;
@@ -160,21 +162,85 @@ int main(int argc, char **argv)
 	}
 	if (rc < 0 && wait_nonblock_connect(s) < 0)
 		return 22;
-	if (check_peer_v4(s, &proxied_tcp, "nonblock tcp") < 0)
+	/* Repeat connect() after EINPROGRESS completes: Linux returns 0 while
+	 * keeping the first connection; getpeername must still return proxied_tcp. */
+	rc = connect(s, (struct sockaddr *)&proxied_tcp, sizeof(proxied_tcp));
+	if (rc < 0 && errno != EISCONN) {
+		perror("repeat nonblock connect");
 		return 23;
+	}
+	if (check_peer_v4(s, &proxied_tcp, "nonblock tcp after repeat connect") < 0)
+		return 24;
+	/* Third connect() returns EISCONN and must keep peer intact. */
+	if (connect(s, (struct sockaddr *)&direct_tcp, sizeof(direct_tcp)) == 0 ||
+	    errno != EISCONN) {
+		fprintf(stderr, "third tcp connect did not fail with EISCONN (errno=%d)\n", errno);
+		return 25;
+	}
+	if (check_peer_v4(s, &proxied_tcp, "nonblock tcp after EISCONN") < 0)
+		return 26;
+	/* TCP AF_UNSPEC disconnect (even 2-byte addrlen) clears peer and allows reconnect. */
+	{
+		sa_family_t unspec_fam = AF_UNSPEC;
+		struct sockaddr_in tmp;
+		socklen_t len = sizeof(tmp);
+
+		if (connect(s, (struct sockaddr *)&unspec_fam, sizeof(unspec_fam)) < 0) {
+			perror("tcp AF_UNSPEC disconnect");
+			return 27;
+		}
+		if (getpeername(s, (struct sockaddr *)&tmp, &len) == 0 || errno != ENOTCONN) {
+			fprintf(stderr, "disconnected tcp getpeername did not fail with ENOTCONN\n");
+			return 28;
+		}
+		rc = connect(s, (struct sockaddr *)&direct_tcp, sizeof(direct_tcp));
+		if (rc < 0 && errno != EINPROGRESS) {
+			perror("tcp reconnect direct after AF_UNSPEC");
+			return 29;
+		}
+		if (rc < 0 && wait_nonblock_connect(s) < 0)
+			return 29;
+		if (check_peer_v4(s, &direct_tcp, "tcp direct after AF_UNSPEC") < 0)
+			return 29;
+	}
 	close(s);
 
-	/* 3) dup BEFORE connect: fd2 connects, fd1 and fd2 both see original peer. */
-	int fd1 = socket(AF_INET, SOCK_STREAM, 0);
+	/* 2b) Non-blocking TCP EINPROGRESS -> wait -> repeat connect() with a
+	 * different (direct) address: Linux returns 0 keeping the first proxied
+	 * connection, so getpeername must still return proxied_tcp. */
+	s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	if (s < 0)
+		return 90;
+	rc = connect(s, (struct sockaddr *)&proxied_tcp, sizeof(proxied_tcp));
+	if (rc < 0 && errno != EINPROGRESS)
+		return 91;
+	if (rc < 0 && wait_nonblock_connect(s) < 0)
+		return 92;
+	rc = connect(s, (struct sockaddr *)&direct_tcp, sizeof(direct_tcp));
+	if (rc < 0 && errno != EISCONN)
+		return 93;
+	if (check_peer_v4(s, &proxied_tcp, "nonblock tcp repeat with direct addr") < 0)
+		return 94;
+	close(s);
+
+	/* 3) dup BEFORE connect (non-blocking): fd2 connects, fd1 repeats connect,
+	 * both see original peer. */
+	int fd1 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
 	if (fd1 < 0)
 		return 30;
 	int fd2 = dup(fd1);
 	if (fd2 < 0)
 		return 31;
-	if (connect(fd2, (struct sockaddr *)&proxied_tcp, sizeof(proxied_tcp)) < 0) {
+	rc = connect(fd2, (struct sockaddr *)&proxied_tcp, sizeof(proxied_tcp));
+	if (rc < 0 && errno != EINPROGRESS) {
 		perror("dup-before-connect");
 		return 32;
 	}
+	if (rc < 0 && wait_nonblock_connect(fd2) < 0)
+		return 32;
+	rc = connect(fd1, (struct sockaddr *)&proxied_tcp, sizeof(proxied_tcp));
+	if (rc < 0 && errno != EISCONN)
+		return 32;
 	if (check_peer_v4(fd1, &proxied_tcp, "dup-before-connect fd1") < 0 ||
 	    check_peer_v4(fd2, &proxied_tcp, "dup-before-connect fd2") < 0)
 		return 33;

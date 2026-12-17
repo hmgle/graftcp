@@ -1102,13 +1102,24 @@ static void socket_pre_handle(const struct tracer_ctx *ctx,
 }
 
 struct peer_rewrite_info {
-	bool update;
-	bool clear;
+	enum peer_exit_action action;
 	size_t orig_len;
 	union inet_sockaddr orig_sa;
 	size_t proxy_len;
 	union inet_sockaddr proxy_sa;
 };
+
+static bool is_unspec_sockaddr(struct tracer_ctx *ctx, struct proc_info *pinfp,
+			       unsigned long addr, int addrlen)
+{
+	sa_family_t family;
+
+	if (addr == 0 || addrlen < (int)sizeof(family))
+		return false;
+	if (getdata(&ctx->ops, pinfp, addr, &family, sizeof(family)) < 0)
+		return false;
+	return family == AF_UNSPEC;
+}
 
 static void save_pending_sockaddr(struct proc_info *pinfp, unsigned long addr,
 				  const void *sockaddr, size_t len,
@@ -1138,9 +1149,10 @@ static void attach_pending_connect_peer(struct proc_info *pinfp,
 {
 	struct socket_state *st;
 
-	if (sock == NULL || peer == NULL || (!peer->update && !peer->clear))
+	if (sock == NULL || peer == NULL || peer->action == PEER_ACTION_NONE)
 		return;
-	if (peer->clear) {
+	if (peer->action == PEER_ACTION_CLEAR ||
+	    peer->action == PEER_ACTION_CLEAR_ON_FAIL) {
 		if (sock->state == NULL || !sock->state->peer.valid)
 			return;
 		st = sock->state;
@@ -1160,9 +1172,8 @@ static void attach_pending_connect_peer(struct proc_info *pinfp,
 	}
 	retain_socket_state(st);
 	pinfp->pending.sockaddr.peer_sock = st;
-	pinfp->pending.sockaddr.peer_update = peer->update;
-	pinfp->pending.sockaddr.peer_clear = peer->clear;
-	if (peer->update) {
+	pinfp->pending.sockaddr.peer_action = peer->action;
+	if (peer->action == PEER_ACTION_UPDATE) {
 		pinfp->pending.sockaddr.peer_orig_len = peer->orig_len;
 		memcpy(pinfp->pending.sockaddr.peer_orig_sa, &peer->orig_sa,
 		       peer->orig_len);
@@ -1284,7 +1295,7 @@ static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
 		return false;
 	if (dest_is_internal_proxy(ctx, &dest, false)) {
 		if (peer_out != NULL)
-			peer_out->clear = true;
+			peer_out->action = PEER_ACTION_CLEAR;
 		if (!may_retain_dest)
 			return false;
 		loopback_token = dest_internal_udp_token(ctx, &dest);
@@ -1306,7 +1317,7 @@ static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
 		}
 		/* Leave DNS rewrite in place; only record peer info on connect(). */
 		if (peer_out != NULL) {
-			peer_out->update = true;
+			peer_out->action = PEER_ACTION_UPDATE;
 			peer_out->orig_len = (size_t)dest.len;
 			peer_out->orig_sa = dest.sa;
 			peer_out->proxy_len = dns_len;
@@ -1361,7 +1372,7 @@ static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
 	memcpy(saved_out->data, &dest.sa, saved_out->len);
 	saved_out->index = 0;
 	if (peer_out != NULL) {
-		peer_out->update = true;
+		peer_out->action = PEER_ACTION_UPDATE;
 		peer_out->orig_len = (size_t)dest.len;
 		peer_out->orig_sa = dest.sa;
 		peer_out->proxy_len = (size_t)dest.len;
@@ -1382,13 +1393,21 @@ static void tcp_connect_pre_handle(struct tracer_ctx *ctx,
 	struct peer_rewrite_info peer = {0};
 	uint32_t loopback_token;
 
-	if (!read_dest_endpoint(ctx, pinfp, addr, addrlen, &dest) ||
-	    dest_is_internal_proxy(ctx, &dest, true) ||
-	    dest_is_in_ignore_list(ctx, &dest)) {
-		peer.clear = true;
+	if (sock->state != NULL && sock->state->peer.valid) {
+		/* A TCP socket with an active or in-progress proxied connection
+		 * only disconnects on AF_UNSPEC. Any other repeat connect()
+		 * either finishes/reports the existing connection (0, EISCONN,
+		 * EALREADY) or surfaces an async failure without dialing addr. */
+		peer.action = is_unspec_sockaddr(ctx, pinfp, addr, addrlen) ?
+			      PEER_ACTION_CLEAR : PEER_ACTION_CLEAR_ON_FAIL;
 		attach_pending_connect_peer(pinfp, sock, &peer);
 		return;
 	}
+
+	if (!read_dest_endpoint(ctx, pinfp, addr, addrlen, &dest) ||
+	    dest_is_internal_proxy(ctx, &dest, true) ||
+	    dest_is_in_ignore_list(ctx, &dest))
+		return;
 
 	loopback_token = mgraftcp_register_connect(dest.family, dest_raw_ip(&dest),
 						   dest.port);
@@ -1407,7 +1426,7 @@ static void tcp_connect_pre_handle(struct tracer_ctx *ctx,
 		return;
 	}
 	save_pending_sockaddr(pinfp, addr, &dest.sa, (size_t)dest.len, 0);
-	peer.update = true;
+	peer.action = PEER_ACTION_UPDATE;
 	peer.orig_len = (size_t)dest.len;
 	peer.orig_sa = dest.sa;
 	peer.proxy_len = (size_t)dest.len;
@@ -1439,8 +1458,8 @@ static void connect_pre_handle(struct tracer_ctx *ctx,
 				 true, &saved, &peer))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
-	if (!peer.update && !peer.clear)
-		peer.clear = true;
+	if (peer.action == PEER_ACTION_NONE)
+		peer.action = PEER_ACTION_CLEAR;
 	attach_pending_connect_peer(pinfp, sock, &peer);
 }
 
@@ -2803,26 +2822,46 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 				restore = false;
 		}
 		if (pinfp->pending.sockaddr.peer_sock != NULL) {
-			if (have_ret && ret_err == 0 &&
-			    (ret_val == 0 || ret_val == -EINPROGRESS ||
-			     ret_val == -EINTR)) {
+			if (have_ret && ret_err == 0) {
 				struct socket_state *st =
 					pinfp->pending.sockaddr.peer_sock;
 
-				if (pinfp->pending.sockaddr.peer_clear) {
-					st->peer.valid = false;
-				} else if (pinfp->pending.sockaddr.peer_update) {
-					st->peer.orig_len =
-						pinfp->pending.sockaddr.peer_orig_len;
-					memcpy(st->peer.orig_sa,
-					       pinfp->pending.sockaddr.peer_orig_sa,
-					       st->peer.orig_len);
-					st->peer.proxy_len =
-						pinfp->pending.sockaddr.peer_proxy_len;
-					memcpy(st->peer.proxy_sa,
-					       pinfp->pending.sockaddr.peer_proxy_sa,
-					       st->peer.proxy_len);
-					st->peer.valid = true;
+				switch (pinfp->pending.sockaddr.peer_action) {
+				case PEER_ACTION_NONE:
+					break;
+				case PEER_ACTION_CLEAR:
+					if (ret_val == 0 ||
+					    ret_val == -EINPROGRESS ||
+					    ret_val == -EINTR)
+						st->peer.valid = false;
+					break;
+				case PEER_ACTION_CLEAR_ON_FAIL:
+					if (ret_val < 0 &&
+					    ret_val != -EINPROGRESS &&
+					    ret_val != -EINTR &&
+					    ret_val != -EALREADY &&
+					    ret_val != -EISCONN &&
+					    ret_val != -EINVAL &&
+					    ret_val != -EFAULT)
+						st->peer.valid = false;
+					break;
+				case PEER_ACTION_UPDATE:
+					if (ret_val == 0 ||
+					    ret_val == -EINPROGRESS ||
+					    ret_val == -EINTR) {
+						st->peer.orig_len =
+							pinfp->pending.sockaddr.peer_orig_len;
+						memcpy(st->peer.orig_sa,
+						       pinfp->pending.sockaddr.peer_orig_sa,
+						       st->peer.orig_len);
+						st->peer.proxy_len =
+							pinfp->pending.sockaddr.peer_proxy_len;
+						memcpy(st->peer.proxy_sa,
+						       pinfp->pending.sockaddr.peer_proxy_sa,
+						       st->peer.proxy_len);
+						st->peer.valid = true;
+					}
+					break;
 				}
 			}
 			if (ret_err == ESRCH)

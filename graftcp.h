@@ -123,6 +123,13 @@ enum syscall_exit_op {
 	EXIT_GETPEERNAME,
 };
 
+enum peer_exit_action {
+	PEER_ACTION_NONE = 0,
+	PEER_ACTION_UPDATE,
+	PEER_ACTION_CLEAR,
+	PEER_ACTION_CLEAR_ON_FAIL,
+};
+
 struct proc_info {
 	pid_t pid;
 	unsigned int flags;
@@ -143,8 +150,7 @@ struct proc_info {
 			uint32_t udp_token;
 			unsigned char data[sizeof(struct sockaddr_in6)];
 			struct socket_state *peer_sock;
-			bool peer_update;
-			bool peer_clear;
+			enum peer_exit_action peer_action;
 			size_t peer_orig_len;
 			unsigned char peer_orig_sa[sizeof(struct sockaddr_in6)];
 			size_t peer_proxy_len;

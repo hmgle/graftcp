@@ -225,8 +225,7 @@ void clear_pending_sockaddr_peer(struct proc_info *pinfp)
 		return;
 	release_socket_state(pinfp->pending.sockaddr.peer_sock);
 	pinfp->pending.sockaddr.peer_sock = NULL;
-	pinfp->pending.sockaddr.peer_update = false;
-	pinfp->pending.sockaddr.peer_clear = false;
+	pinfp->pending.sockaddr.peer_action = PEER_ACTION_NONE;
 }
 
 void clear_pending_getpeername(struct proc_info *pinfp)
