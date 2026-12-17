@@ -25,6 +25,7 @@
 #include <sys/prctl.h>
 #include <sys/uio.h>
 #include <netinet/udp.h>
+#include <linux/net.h>
 #include <linux/version.h>
 #if !defined(DISABLE_SECCOMP_BPF) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
 #define ENABLE_SECCOMP_BPF
@@ -47,6 +48,10 @@
 #ifndef PTRACE_O_EXITKILL
 /* glibc declares this option as an enum, so use its Linux ABI value. */
 #define PTRACE_O_EXITKILL (1U << 20)
+#endif
+
+#ifndef SYS_SENDMMSG
+#define SYS_SENDMMSG 20
 #endif
 
 extern char **environ;
@@ -470,6 +475,7 @@ enum tracer_syscall {
 	TRACER_SYS_DUP2,
 	TRACER_SYS_DUP3,
 	TRACER_SYS_FCNTL,
+	TRACER_SYS_SOCKETCALL,
 };
 
 #ifdef ENABLE_SECCOMP_BPF
@@ -506,6 +512,7 @@ enum seccomp_label {
 	BPF_LBL_SETSOCKOPT,
 	BPF_LBL_SOCKET,
 	BPF_LBL_SENDTO,
+	BPF_LBL_SOCKETCALL,
 	BPF_LBL_COUNT,
 };
 
@@ -566,6 +573,9 @@ static const struct syscall_rule_spec native_syscall_rules[] = {
 	SYSCALL_RULE(SYS_sendmsg, TRACER_SYS_SENDMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
 	SYSCALL_RULE(SYS_sendmmsg, TRACER_SYS_SENDMMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
 	SYSCALL_RULE(SYS_setsockopt, TRACER_SYS_SETSOCKOPT, BPF_LBL_SETSOCKOPT, SECCOMP_MODE_UDP),
+#ifdef SYS_socketcall
+	SYSCALL_RULE(SYS_socketcall, TRACER_SYS_SOCKETCALL, BPF_LBL_SOCKETCALL, SECCOMP_MODE_ALWAYS),
+#endif
 };
 
 static enum tracer_syscall lookup_syscall_rule(const struct syscall_rule_spec *table,
@@ -863,6 +873,34 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 			   BPF_LBL_ALLOW, BPF_LBL_TRACE);
 	}
 
+#ifdef SYS_socketcall
+	/* socketcall(call, args): only trace multiplexed socket calls we handle. */
+	bpf_bind(b, BPF_LBL_SOCKETCALL);
+	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+						 SECCOMP_ARG_LO32_OFFSET(0)));
+	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SOCKET, BPF_LBL_TRACE, -1);
+	if (!trace_dgram) {
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT,
+			   BPF_LBL_TRACE, BPF_LBL_ALLOW);
+	} else {
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT,
+			   BPF_LBL_TRACE, -1);
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDTO,
+			   BPF_LBL_TRACE, -1);
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMSG,
+			   BPF_LBL_TRACE, -1);
+		if (trace_udp) {
+			bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMMSG,
+				   BPF_LBL_TRACE, -1);
+			bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SETSOCKOPT,
+				   BPF_LBL_TRACE, BPF_LBL_ALLOW);
+		} else {
+			bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMMSG,
+				   BPF_LBL_TRACE, BPF_LBL_ALLOW);
+		}
+	}
+#endif
+
 	bpf_bind(b, BPF_LBL_TRACE);
 	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE));
 	bpf_bind(b, BPF_LBL_ALLOW);
@@ -910,18 +948,14 @@ static void socket_pre_handle(const struct tracer_ctx *ctx,
 			      struct proc_info *pinfp,
 			      const struct syscall_entry_info *info)
 {
-#ifndef ENABLE_SECCOMP_BPF
 	int domain = (int)info->args[0];
-#endif
 	int type = (int)info->args[1];
 	int socket_type = type & SOCK_TYPE_MASK;
 
-#ifndef ENABLE_SECCOMP_BPF
 	if (domain != AF_INET && domain != AF_INET6)
 		return;
 	if (socket_type != SOCK_STREAM && socket_type != SOCK_DGRAM)
 		return;
-#endif
 	if (socket_type == SOCK_DGRAM) {
 		int protocol;
 
@@ -1700,6 +1734,75 @@ static void setsockopt_pre_handle(struct tracer_ctx *ctx,
 		mark_socket_may_cork(pinfp, fd);
 }
 
+static void socketcall_pre_handle(struct tracer_ctx *ctx,
+				  struct proc_info *pinfp,
+				  const struct syscall_entry_info *info)
+{
+	int call = (int)info->args[0];
+	unsigned long args_addr = info->args[1];
+	uint32_t raw_args[6];
+	size_t nargs;
+	struct syscall_entry_info sub = {0};
+
+	if (args_addr == 0)
+		return;
+	switch (call) {
+	case SYS_SOCKET:
+	case SYS_CONNECT:
+		nargs = 3;
+		break;
+	case SYS_SENDTO:
+		if (ctx->dns_port == 0 && ctx->udp_port == 0)
+			return;
+		nargs = 6;
+		break;
+	case SYS_SENDMSG:
+		if (ctx->dns_port == 0 && ctx->udp_port == 0)
+			return;
+		nargs = 3;
+		break;
+	case SYS_SENDMMSG:
+		if (ctx->dns_port == 0 && ctx->udp_port == 0)
+			return;
+		nargs = 4;
+		break;
+	case SYS_SETSOCKOPT:
+		if (ctx->udp_port == 0)
+			return;
+		nargs = 5;
+		break;
+	default:
+		return;
+	}
+	if (getdata(&ctx->ops, pinfp, args_addr, raw_args,
+		    nargs * sizeof(raw_args[0])) < 0)
+		return;
+	sub.nr = info->nr;
+	for (size_t i = 0; i < nargs; i++)
+		sub.args[i] = (unsigned long)raw_args[i];
+
+	switch (call) {
+	case SYS_SOCKET:
+		socket_pre_handle(ctx, pinfp, &sub);
+		break;
+	case SYS_CONNECT:
+		connect_pre_handle(ctx, pinfp, &sub);
+		break;
+	case SYS_SENDTO:
+		sendto_pre_handle(ctx, pinfp, &sub);
+		break;
+	case SYS_SENDMSG:
+		sendmsg_pre_handle(ctx, pinfp, &sub);
+		break;
+	case SYS_SENDMMSG:
+		sendmmsg_pre_handle(ctx, pinfp, &sub);
+		break;
+	case SYS_SETSOCKOPT:
+		setsockopt_pre_handle(ctx, pinfp, &sub);
+		break;
+	}
+}
+
 static void close_pre_handle(struct proc_info *pinfp,
 			     const struct syscall_entry_info *info)
 {
@@ -2220,6 +2323,9 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 		break;
 	case TRACER_SYS_FCNTL:
 		fcntl_pre_handle(pinfp, &info);
+		break;
+	case TRACER_SYS_SOCKETCALL:
+		socketcall_pre_handle(ctx, pinfp, &info);
 		break;
 	}
 #ifdef ENABLE_SECCOMP_BPF
