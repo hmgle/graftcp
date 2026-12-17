@@ -231,6 +231,14 @@ test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) $(PTRACE_OPS_TEST_BIN) $(
 	./reaped-child_test overlap
 	./reaped-child_test untraced-vfork
 	./reaped-child_test prepare-validation
+	@for bad in "" "unexpected-mode" "death-first extra"; do \
+		status=0; \
+		./reaped-child_test $$bad 2>/dev/null || status=$$?; \
+		if [ "$$status" -ne 2 ]; then \
+			echo "expected exit 2 for invalid reaped-child_test args ($$bad), got $$status" >&2; \
+			exit 1; \
+		fi; \
+	done
 
 clean:
 	$(RM) $(LIB_OBJS) $(LIB_DEPS) libgraftcp.a $(TARGET) $(ALIAS_TARGET) \

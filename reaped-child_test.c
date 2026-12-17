@@ -276,9 +276,14 @@ static int test_client_prepare_validation(void)
 int main(int argc, char **argv)
 {
 	alarm(10);
-	if (argc == 2 && strcmp(argv[1], "prepare-validation") == 0)
+	if (argc != 2) {
+		fprintf(stderr, "usage: %s <stop-first|death-first|unqueued|overlap|untraced-vfork|prepare-validation>\n",
+			argc > 0 && argv[0] != NULL ? argv[0] : "reaped-child_test");
+		return 2;
+	}
+	if (strcmp(argv[1], "prepare-validation") == 0)
 		return test_client_prepare_validation();
-	if (argc == 2 && strcmp(argv[1], "untraced-vfork") == 0) {
+	if (strcmp(argv[1], "untraced-vfork") == 0) {
 #if defined(SYS_clone3) && defined(CLONE_ARGS_SIZE_VER0)
 		return test_untraced_vfork();
 #else
@@ -286,9 +291,9 @@ int main(int argc, char **argv)
 		return 0;
 #endif
 	}
-	if (argc == 2 && strcmp(argv[1], "overlap") == 0)
+	if (strcmp(argv[1], "overlap") == 0)
 		return test_overlapping_creators();
-	if (argc == 2 && strcmp(argv[1], "tracee") == 0) {
+	if (strcmp(argv[1], "tracee") == 0) {
 		int status;
 		pid_t pid = fork();
 		if (pid == 0)
@@ -296,11 +301,17 @@ int main(int argc, char **argv)
 		return pid > 0 && waitpid(pid, &status, 0) == pid &&
 		       WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL ? 0 : 1;
 	}
+	if (strcmp(argv[1], "stop-first") == 0) {
+		report_stop = true;
+	} else if (strcmp(argv[1], "unqueued") == 0) {
+		unqueued = true;
+	} else if (strcmp(argv[1], "death-first") != 0) {
+		fprintf(stderr, "unknown reaped-child_test mode: %s\n", argv[1]);
+		return 2;
+	}
 
 	struct graftcp_config cfg = {.ignore_local = true};
 	char *command[] = {argv[0], "tracee"};
-	report_stop = argc == 2 && strcmp(argv[1], "stop-first") == 0;
-	unqueued = argc == 2 && strcmp(argv[1], "unqueued") == 0;
 	if (client_prepare(&cfg, 2, command) != 0)
 		return 1;
 	if (do_trace(&g_tracer) != 0 || g_tracer.exit_code != 0 || child <= 0) {
