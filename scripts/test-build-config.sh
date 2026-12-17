@@ -23,7 +23,7 @@ _Static_assert(SYS_clone3 == native_clone3, "incorrect clone3 fallback");
 #endif
 EOF
 
-artifacts=(graftcp.o util.o ptrace-ops.o cidr-trie.o cidr-trie_test.o
+artifacts=(graftcp.o syscall-policy.o util.o ptrace-ops.o cidr-trie.o cidr-trie_test.o
            libgraftcp.a cidr-trie_test)
 
 build() {

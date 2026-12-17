@@ -39,8 +39,11 @@ jobs:
             printf '%s\n' "$unformatted" >&2
             exit 1
           fi
-          for f in graftcp.c util.c ptrace-ops.c cidr-trie.c cidr-trie_test.c socket-table_test.c ptrace-ops_test.c reaped-child_test.c; do
+          for f in graftcp.c syscall-policy.c util.c ptrace-ops.c cidr-trie.c cidr-trie_test.c socket-table_test.c ptrace-ops_test.c syscall-policy_test.c reaped-child_test.c; do
             gcc -Wall -Wextra -Wshadow -Wstrict-aliasing=2 -O2 -fsyntax-only "$f"
+          done
+          for f in graftcp.c syscall-policy.c syscall-policy_test.c reaped-child_test.c; do
+            gcc -Wall -Wextra -Wshadow -Wstrict-aliasing=2 -O2 -DDISABLE_SECCOMP_BPF -fsyntax-only "$f"
           done
           make libgraftcp.a
           go -C local vet ./...

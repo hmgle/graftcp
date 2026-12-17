@@ -110,6 +110,29 @@ static inline bool is_compat32_abi(enum tracee_abi abi)
 	return abi == TRACEE_ABI_I386 || abi == TRACEE_ABI_ARM32;
 }
 
+enum tracer_syscall {
+	TRACER_SYS_NONE = 0,
+	TRACER_SYS_SOCKET,
+	TRACER_SYS_CONNECT,
+	TRACER_SYS_SENDTO,
+	TRACER_SYS_SENDMSG,
+	TRACER_SYS_SENDMMSG,
+	TRACER_SYS_SETSOCKOPT,
+	TRACER_SYS_CLOSE,
+	TRACER_SYS_CLONE,
+	TRACER_SYS_CLONE3,
+	TRACER_SYS_FORK,
+	TRACER_SYS_VFORK,
+	TRACER_SYS_UNSHARE,
+	TRACER_SYS_IOCTL,
+	TRACER_SYS_CLOSE_RANGE,
+	TRACER_SYS_DUP,
+	TRACER_SYS_DUP2,
+	TRACER_SYS_DUP3,
+	TRACER_SYS_FCNTL,
+	TRACER_SYS_SOCKETCALL,
+};
+
 enum syscall_exit_op {
 	EXIT_NONE = 0,
 	EXIT_SOCKET,
@@ -280,5 +303,10 @@ int putdata(struct ptrace_ops_state *ops, struct proc_info *pinfp,
 int putdata_iov(struct ptrace_ops_state *ops, struct proc_info *pinfp,
 		const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len);
+
+enum tracer_syscall resolve_syscall(enum tracee_abi abi, int nr);
+#ifdef ENABLE_SECCOMP_BPF
+int install_seccomp(bool trace_dns, bool trace_udp, const char **failed_op);
+#endif
 
 #endif
