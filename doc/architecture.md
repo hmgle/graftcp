@@ -96,8 +96,7 @@ Additional endpoint rules:
 - **Shared descriptor tables (`CLONE_FILES`) and fork races**: With `CLONE_FILES`, the kernel shares a single descriptor table while `graftcp` tracks tasks separately, so a task can miss a socket opened by another or see stale socket-type metadata after descriptor reuse. If a child creation event is lost or concurrent forks reuse a PID ambiguously, `graftcp` warns and resumes the child, and inherited sockets may bypass redirection.
 
 - **32-bit compatibility**: On `x86_64` and `arm64`, `graftcp` also tracks 32-bit compat tracees (`i386` including `SYS_socketcall`, and 32-bit ARM EABI) with 32-bit `msghdr`/`mmsghdr` decoding; unsupported ABIs (such as `x32`) are safely allowed without mismatching syscall numbers.
-- **`getpeername(2)` restoration**: For proxied `connect(2)` sockets (TCP, connected UDP, and connected DNS), `graftcp` records the original remote endpoint in shared socket state (preserved across `dup*`, `fork`, and non-blocking `EINPROGRESS` connects) and restores it on `getpeername(2)` after verifying the kernel returned the rewritten internal proxy endpoint, leaving direct sockets untouched. Unconnected `recvfrom`/`recvmsg` source addresses and `getsockname(2)` are not virtualized.
 
 ## Planned Improvements
 
-- Virtualize `getsockname()` (and unconnected datagram peer addresses where applicable) if needed by traced applications.
+- Virtualize `getpeername()` / `getsockname()` so traced programs observe the original remote address instead of the loopback token endpoint.

@@ -341,33 +341,21 @@ static bool dest_is_in_ignore_list(const struct tracer_ctx *ctx,
 	return ip6_is_ignore(ctx, dest->sa.v6.sin6_addr.s6_addr);
 }
 
-static void build_loopback_token_sockaddr(const struct dest_endpoint *dest,
-					  uint32_t token, uint16_t loopback_port,
-					  union inet_sockaddr *out)
-{
-	if (dest->family == AF_INET)
-		build_loopback_sockaddr4(&out->v4, token, loopback_port);
-	else
-		build_loopback_sockaddr6(&out->v6, token, loopback_port);
-}
-
 /* write_loopback_token rewrites the tracee's destination sockaddr at addr to
  * point at the loopback token.
  */
 static bool write_loopback_token(struct tracer_ctx *ctx, struct proc_info *pinfp,
 				 unsigned long addr,
 				 const struct dest_endpoint *dest,
-				 uint32_t token, uint16_t loopback_port,
-				 union inet_sockaddr *proxy_sa_out)
+				 uint32_t token, uint16_t loopback_port)
 {
 	union inet_sockaddr proxy_sa;
 
-	build_loopback_token_sockaddr(dest, token, loopback_port, &proxy_sa);
-	if (putdata(&ctx->ops, pinfp, addr, &proxy_sa, (size_t)dest->len) != 0)
-		return false;
-	if (proxy_sa_out != NULL)
-		*proxy_sa_out = proxy_sa;
-	return true;
+	if (dest->family == AF_INET)
+		build_loopback_sockaddr4(&proxy_sa.v4, token, loopback_port);
+	else
+		build_loopback_sockaddr6(&proxy_sa.v6, token, loopback_port);
+	return putdata(&ctx->ops, pinfp, addr, &proxy_sa, (size_t)dest->len) == 0;
 }
 
 static int load_ip_file(const char *path, cidr_trie_t **trie)
@@ -469,7 +457,6 @@ enum tracer_syscall {
 	TRACER_SYS_NONE = 0,
 	TRACER_SYS_SOCKET,
 	TRACER_SYS_CONNECT,
-	TRACER_SYS_GETPEERNAME,
 	TRACER_SYS_SENDTO,
 	TRACER_SYS_SENDMSG,
 	TRACER_SYS_SENDMMSG,
@@ -571,9 +558,6 @@ static const struct syscall_rule_spec native_syscall_rules[] = {
 	SYSCALL_RULE(SYS_close, TRACER_SYS_CLOSE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(SYS_socket, TRACER_SYS_SOCKET, BPF_LBL_SOCKET, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(SYS_connect, TRACER_SYS_CONNECT, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
-#ifdef SYS_getpeername
-	SYSCALL_RULE(SYS_getpeername, TRACER_SYS_GETPEERNAME, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
-#endif
 	SYSCALL_RULE(SYS_clone, TRACER_SYS_CLONE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(SYS_unshare, TRACER_SYS_UNSHARE, BPF_LBL_UNSHARE, SECCOMP_MODE_ALWAYS),
 #ifdef SYS_clone3
@@ -626,7 +610,6 @@ static const struct syscall_rule_spec compat_syscall_rules[] = {
 	SYSCALL_RULE(359, TRACER_SYS_SOCKET, BPF_LBL_SOCKET, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(362, TRACER_SYS_CONNECT, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(366, TRACER_SYS_SETSOCKOPT, BPF_LBL_SETSOCKOPT, SECCOMP_MODE_UDP),
-	SYSCALL_RULE(368, TRACER_SYS_GETPEERNAME, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(369, TRACER_SYS_SENDTO, BPF_LBL_SENDTO, SECCOMP_MODE_DGRAM),
 	SYSCALL_RULE(370, TRACER_SYS_SENDMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
 	SYSCALL_RULE(435, TRACER_SYS_CLONE3, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
@@ -646,7 +629,6 @@ static const struct syscall_rule_spec compat_syscall_rules[] = {
 	SYSCALL_RULE(221, TRACER_SYS_FCNTL, BPF_LBL_FCNTL, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(281, TRACER_SYS_SOCKET, BPF_LBL_SOCKET, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(283, TRACER_SYS_CONNECT, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
-	SYSCALL_RULE(287, TRACER_SYS_GETPEERNAME, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
 	SYSCALL_RULE(290, TRACER_SYS_SENDTO, BPF_LBL_SENDTO, SECCOMP_MODE_DGRAM),
 	SYSCALL_RULE(294, TRACER_SYS_SETSOCKOPT, BPF_LBL_SETSOCKOPT, SECCOMP_MODE_UDP),
 	SYSCALL_RULE(296, TRACER_SYS_SENDMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
@@ -1009,12 +991,11 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 						 SECCOMP_ARG_LO32_OFFSET(0)));
 	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SOCKET, BPF_LBL_TRACE, -1);
-	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT, BPF_LBL_TRACE, -1);
 	if (!trace_dgram) {
-		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_GETPEERNAME,
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT,
 			   BPF_LBL_TRACE, BPF_LBL_ALLOW);
 	} else {
-		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_GETPEERNAME,
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT,
 			   BPF_LBL_TRACE, -1);
 		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDTO,
 			   BPF_LBL_TRACE, -1);
@@ -1101,26 +1082,6 @@ static void socket_pre_handle(const struct tracer_ctx *ctx,
 	pinfp->pending.socket.type = type;
 }
 
-struct peer_rewrite_info {
-	enum peer_exit_action action;
-	size_t orig_len;
-	union inet_sockaddr orig_sa;
-	size_t proxy_len;
-	union inet_sockaddr proxy_sa;
-};
-
-static bool is_unspec_sockaddr(struct tracer_ctx *ctx, struct proc_info *pinfp,
-			       unsigned long addr, int addrlen)
-{
-	sa_family_t family;
-
-	if (addr == 0 || addrlen < (int)sizeof(family))
-		return false;
-	if (getdata(&ctx->ops, pinfp, addr, &family, sizeof(family)) < 0)
-		return false;
-	return family == AF_UNSPEC;
-}
-
 static void save_pending_sockaddr(struct proc_info *pinfp, unsigned long addr,
 				  const void *sockaddr, size_t len,
 				  uint32_t udp_token)
@@ -1134,53 +1095,12 @@ static void save_pending_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	} else if (addr == 0 || sockaddr == NULL) {
 		return;
 	}
-	memset(&pinfp->pending.sockaddr, 0, sizeof(pinfp->pending.sockaddr));
 	pinfp->exit_op = EXIT_SOCKADDR_RESTORE;
 	pinfp->pending.sockaddr.addr = addr;
 	pinfp->pending.sockaddr.len = len;
 	pinfp->pending.sockaddr.udp_token = udp_token;
 	if (len > 0)
 		memcpy(pinfp->pending.sockaddr.data, sockaddr, len);
-}
-
-static void attach_pending_connect_peer(struct proc_info *pinfp,
-					struct tracked_socket *sock,
-					const struct peer_rewrite_info *peer)
-{
-	struct socket_state *st;
-
-	if (sock == NULL || peer == NULL || peer->action == PEER_ACTION_NONE)
-		return;
-	if (peer->action == PEER_ACTION_CLEAR ||
-	    peer->action == PEER_ACTION_CLEAR_ON_FAIL) {
-		if (sock->state == NULL || !sock->state->peer.valid)
-			return;
-		st = sock->state;
-	} else {
-		if (peer->orig_len == 0 ||
-		    peer->orig_len > sizeof(pinfp->pending.sockaddr.peer_orig_sa) ||
-		    peer->proxy_len == 0 ||
-		    peer->proxy_len > sizeof(pinfp->pending.sockaddr.peer_proxy_sa))
-			return;
-		st = ensure_socket_state(sock);
-		if (st == NULL)
-			return;
-	}
-	if (pinfp->exit_op != EXIT_SOCKADDR_RESTORE) {
-		memset(&pinfp->pending.sockaddr, 0, sizeof(pinfp->pending.sockaddr));
-		pinfp->exit_op = EXIT_SOCKADDR_RESTORE;
-	}
-	retain_socket_state(st);
-	pinfp->pending.sockaddr.peer_sock = st;
-	pinfp->pending.sockaddr.peer_action = peer->action;
-	if (peer->action == PEER_ACTION_UPDATE) {
-		pinfp->pending.sockaddr.peer_orig_len = peer->orig_len;
-		memcpy(pinfp->pending.sockaddr.peer_orig_sa, &peer->orig_sa,
-		       peer->orig_len);
-		pinfp->pending.sockaddr.peer_proxy_len = peer->proxy_len;
-		memcpy(pinfp->pending.sockaddr.peer_proxy_sa, &peer->proxy_sa,
-		       peer->proxy_len);
-	}
 }
 
 static unsigned int pinned_udp_slot(sa_family_t family, const void *ip,
@@ -1274,28 +1194,22 @@ static bool dest_endpoint_equal(const struct dest_endpoint *a,
 static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
 				 struct proc_info *pinfp, unsigned long addr,
 				 int addrlen, bool may_retain_dest,
-				 struct saved_sockaddr *saved_out,
-				 struct peer_rewrite_info *peer_out)
+				 struct saved_sockaddr *saved_out)
 {
 	struct dest_endpoint dest;
 	union inet_sockaddr dns_sa;
-	union inet_sockaddr proxy_sa;
 	size_t dns_len;
 	uint64_t reserved;
 	uint32_t loopback_token;
 	bool no_finish;
 	bool rewritten;
 
-	if (peer_out != NULL)
-		memset(peer_out, 0, sizeof(*peer_out));
 	if (pinfp == NULL || (ctx->dns_port == 0 && ctx->udp_port == 0) ||
 	    addr == 0)
 		return false;
 	if (!read_dest_endpoint(ctx, pinfp, addr, addrlen, &dest))
 		return false;
 	if (dest_is_internal_proxy(ctx, &dest, false)) {
-		if (peer_out != NULL)
-			peer_out->action = PEER_ACTION_CLEAR;
 		if (!may_retain_dest)
 			return false;
 		loopback_token = dest_internal_udp_token(ctx, &dest);
@@ -1311,18 +1225,8 @@ static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
 
 	dns_len = build_dns_rewrite_sockaddr(ctx, &dest, &dns_sa);
 	if (dns_len != 0) {
-		if (putdata(&ctx->ops, pinfp, addr, &dns_sa, dns_len) < 0) {
+		if (putdata(&ctx->ops, pinfp, addr, &dns_sa, dns_len) < 0)
 			fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
-			return false;
-		}
-		/* Leave DNS rewrite in place; only record peer info on connect(). */
-		if (peer_out != NULL) {
-			peer_out->action = PEER_ACTION_UPDATE;
-			peer_out->orig_len = (size_t)dest.len;
-			peer_out->orig_sa = dest.sa;
-			peer_out->proxy_len = dns_len;
-			peer_out->proxy_sa = dns_sa;
-		}
 		return false;
 	}
 
@@ -1347,8 +1251,7 @@ static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
 		no_finish = (reserved & UDP_RESERVE_NO_FINISH) != 0;
 	}
 	rewritten = write_loopback_token(ctx, pinfp, addr, &dest,
-					 loopback_token, ctx->udp_port,
-					 &proxy_sa);
+					 loopback_token, ctx->udp_port);
 	if (!rewritten) {
 		char ipbuf[INET6_ADDRSTRLEN];
 		fprintf(stderr, "graftcp rewrite UDP failed for %s:%d\n",
@@ -1371,42 +1274,23 @@ static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
 	saved_out->len = (size_t)dest.len;
 	memcpy(saved_out->data, &dest.sa, saved_out->len);
 	saved_out->index = 0;
-	if (peer_out != NULL) {
-		peer_out->action = PEER_ACTION_UPDATE;
-		peer_out->orig_len = (size_t)dest.len;
-		peer_out->orig_sa = dest.sa;
-		peer_out->proxy_len = (size_t)dest.len;
-		peer_out->proxy_sa = proxy_sa;
-	}
 	return true;
 }
 
 static void tcp_connect_pre_handle(struct tracer_ctx *ctx,
 				   struct proc_info *pinfp,
-				   struct tracked_socket *sock,
 				   const struct syscall_entry_info *info)
 {
 	unsigned long addr = info->args[1];
 	int addrlen = (int)info->args[2];
 	struct dest_endpoint dest;
-	union inet_sockaddr proxy_sa;
-	struct peer_rewrite_info peer = {0};
 	uint32_t loopback_token;
 
-	if (sock->state != NULL && sock->state->peer.valid) {
-		/* A TCP socket with an active or in-progress proxied connection
-		 * only disconnects on AF_UNSPEC. Any other repeat connect()
-		 * either finishes/reports the existing connection (0, EISCONN,
-		 * EALREADY) or surfaces an async failure without dialing addr. */
-		peer.action = is_unspec_sockaddr(ctx, pinfp, addr, addrlen) ?
-			      PEER_ACTION_CLEAR : PEER_ACTION_CLEAR_ON_FAIL;
-		attach_pending_connect_peer(pinfp, sock, &peer);
+	if (!read_dest_endpoint(ctx, pinfp, addr, addrlen, &dest))
 		return;
-	}
-
-	if (!read_dest_endpoint(ctx, pinfp, addr, addrlen, &dest) ||
-	    dest_is_internal_proxy(ctx, &dest, true) ||
-	    dest_is_in_ignore_list(ctx, &dest))
+	if (dest_is_internal_proxy(ctx, &dest, true))
+		return;
+	if (dest_is_in_ignore_list(ctx, &dest))
 		return;
 
 	loopback_token = mgraftcp_register_connect(dest.family, dest_raw_ip(&dest),
@@ -1418,7 +1302,7 @@ static void tcp_connect_pre_handle(struct tracer_ctx *ctx,
 		return;
 	}
 	if (!write_loopback_token(ctx, pinfp, addr, &dest, loopback_token,
-				  ctx->local_port, &proxy_sa)) {
+				  ctx->local_port)) {
 		char ipbuf[INET6_ADDRSTRLEN];
 		fprintf(stderr, "graftcp rewrite connect failed for %s:%d\n",
 			format_dest_ip(&dest, ipbuf), dest.port);
@@ -1426,12 +1310,6 @@ static void tcp_connect_pre_handle(struct tracer_ctx *ctx,
 		return;
 	}
 	save_pending_sockaddr(pinfp, addr, &dest.sa, (size_t)dest.len, 0);
-	peer.action = PEER_ACTION_UPDATE;
-	peer.orig_len = (size_t)dest.len;
-	peer.orig_sa = dest.sa;
-	peer.proxy_len = (size_t)dest.len;
-	peer.proxy_sa = proxy_sa;
-	attach_pending_connect_peer(pinfp, sock, &peer);
 }
 
 static void connect_pre_handle(struct tracer_ctx *ctx,
@@ -1442,106 +1320,21 @@ static void connect_pre_handle(struct tracer_ctx *ctx,
 	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
 	int sock_type;
 	struct saved_sockaddr saved;
-	struct peer_rewrite_info peer = {0};
 
 	if (sock == NULL)
 		return;
 	sock_type = sock->type & SOCK_TYPE_MASK;
 	if (sock_type == SOCK_STREAM) {
-		tcp_connect_pre_handle(ctx, pinfp, sock, info);
+		tcp_connect_pre_handle(ctx, pinfp, info);
 		return;
 	}
 	if (sock_type != SOCK_DGRAM)
 		return;
 
 	if (rewrite_udp_sockaddr(ctx, pinfp, info->args[1], (int)info->args[2],
-				 true, &saved, &peer))
+				 true, &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
-	if (peer.action == PEER_ACTION_NONE)
-		peer.action = PEER_ACTION_CLEAR;
-	attach_pending_connect_peer(pinfp, sock, &peer);
-}
-
-static void getpeername_pre_handle(struct tracer_ctx *ctx,
-				   struct proc_info *pinfp,
-				   const struct syscall_entry_info *info)
-{
-	int fd = (int)info->args[0];
-	unsigned long addr = info->args[1];
-	unsigned long addrlen_ptr = info->args[2];
-	struct tracked_socket *sock = find_tracked_socket(pinfp, fd);
-	int32_t caller_len = 0;
-
-	if (sock == NULL || sock->state == NULL || !sock->state->peer.valid ||
-	    addr == 0 || addrlen_ptr == 0)
-		return;
-	if (getdata(&ctx->ops, pinfp, addrlen_ptr, &caller_len,
-		    sizeof(caller_len)) < 0 || caller_len < 0)
-		return;
-
-	retain_socket_state(sock->state);
-	pinfp->exit_op = EXIT_GETPEERNAME;
-	pinfp->pending.getpeername.sock_state = sock->state;
-	pinfp->pending.getpeername.addr = addr;
-	pinfp->pending.getpeername.addrlen_ptr = addrlen_ptr;
-	pinfp->pending.getpeername.caller_len = (uint32_t)caller_len;
-}
-
-static void getpeername_exiting_handle(struct tracer_ctx *ctx,
-				       struct proc_info *pinfp)
-{
-	struct socket_state *st = pinfp->pending.getpeername.sock_state;
-	unsigned long addr = pinfp->pending.getpeername.addr;
-	unsigned long addrlen_ptr = pinfp->pending.getpeername.addrlen_ptr;
-	uint32_t caller_len = pinfp->pending.getpeername.caller_len;
-	long child_ret;
-	uint32_t kernel_len = 0;
-	unsigned char actual_sa[sizeof(struct sockaddr_in6)];
-	size_t cmp_len;
-	size_t write_len;
-	uint32_t out_len;
-
-	if (st == NULL)
-		return;
-	child_ret = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
-	if (errno != 0 || child_ret < 0)
-		goto out;
-	if (!st->peer.valid)
-		goto out;
-
-	/* Verify the kernel actually returned our rewritten proxy endpoint so
-	 * direct connections or untracked/replaced sockets are never modified. */
-	if (getdata(&ctx->ops, pinfp, addrlen_ptr, &kernel_len,
-		    sizeof(kernel_len)) < 0)
-		goto out;
-	if (kernel_len != st->peer.proxy_len)
-		goto out;
-	cmp_len = caller_len < kernel_len ? caller_len : kernel_len;
-	if (cmp_len > sizeof(actual_sa))
-		cmp_len = sizeof(actual_sa);
-	if (cmp_len > 0) {
-		if (getdata(&ctx->ops, pinfp, addr, actual_sa, cmp_len) < 0)
-			goto out;
-		if (memcmp(actual_sa, st->peer.proxy_sa, cmp_len) != 0)
-			goto out;
-	}
-
-	write_len = caller_len < st->peer.orig_len ?
-		    caller_len : st->peer.orig_len;
-	if (write_len > 0 &&
-	    putdata(&ctx->ops, pinfp, addr, st->peer.orig_sa, write_len) < 0) {
-		if (errno != ESRCH)
-			fprintf(stderr, "graftcp restore getpeername addr failed\n");
-		goto out;
-	}
-	out_len = (uint32_t)st->peer.orig_len;
-	if (putdata(&ctx->ops, pinfp, addrlen_ptr, &out_len,
-		    sizeof(out_len)) < 0 && errno != ESRCH)
-		fprintf(stderr, "graftcp restore getpeername len failed\n");
-
-out:
-	clear_pending_getpeername(pinfp);
 }
 
 static bool udp_send_may_retain_dest(const struct tracked_socket *sock,
@@ -1562,7 +1355,7 @@ static void sendto_pre_handle(struct tracer_ctx *ctx,
 		return;
 	if (rewrite_udp_sockaddr(ctx, pinfp, info->args[4], (int)info->args[5],
 				 udp_send_may_retain_dest(sock, info->args[3]),
-				 &saved, NULL))
+				 &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
 }
@@ -1632,7 +1425,7 @@ static void sendmsg_pre_handle(struct tracer_ctx *ctx,
 		return;
 	if (rewrite_udp_sockaddr(ctx, pinfp, ref.addr, ref.len,
 				 udp_send_may_retain_dest(sock, info->args[2]),
-				 &saved, NULL))
+				 &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
 }
@@ -2037,7 +1830,7 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 					if (!rewrite_udp_sockaddr(ctx, pinfp,
 								  refs[k].addr,
 								  refs[k].len,
-								  may_retain, &saved, NULL))
+								  may_retain, &saved))
 						continue;
 					saved.index = i;
 					append_batch_restore(pinfp, &saved, count);
@@ -2052,7 +1845,7 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 				    read_msghdr_dest(ctx, pinfp, addr, compat32, &tail) &&
 				    tail.addr != 0 &&
 				    rewrite_udp_sockaddr(ctx, pinfp, tail.addr, tail.len,
-							 may_retain, &saved, NULL)) {
+							 may_retain, &saved)) {
 					saved.index = i;
 					append_batch_restore(pinfp, &saved, count);
 				}
@@ -2070,7 +1863,7 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 				if (ref.addr == 0)
 					continue;
 				if (!rewrite_udp_sockaddr(ctx, pinfp, ref.addr, ref.len,
-							  may_retain, &saved, NULL))
+							  may_retain, &saved))
 					continue;
 				saved.index = i;
 				append_batch_restore(pinfp, &saved, count);
@@ -2119,7 +1912,6 @@ static void socketcall_pre_handle(struct tracer_ctx *ctx,
 	switch (call) {
 	case SYS_SOCKET:
 	case SYS_CONNECT:
-	case SYS_GETPEERNAME:
 		nargs = 3;
 		break;
 	case SYS_SENDTO:
@@ -2159,9 +1951,6 @@ static void socketcall_pre_handle(struct tracer_ctx *ctx,
 		break;
 	case SYS_CONNECT:
 		connect_pre_handle(ctx, pinfp, &sub);
-		break;
-	case SYS_GETPEERNAME:
-		getpeername_pre_handle(ctx, pinfp, &sub);
 		break;
 	case SYS_SENDTO:
 		sendto_pre_handle(ctx, pinfp, &sub);
@@ -2611,9 +2400,6 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 	case TRACER_SYS_CONNECT:
 		connect_pre_handle(ctx, pinfp, &info);
 		break;
-	case TRACER_SYS_GETPEERNAME:
-		getpeername_pre_handle(ctx, pinfp, &info);
-		break;
 	case TRACER_SYS_SENDTO:
 		sendto_pre_handle(ctx, pinfp, &info);
 		break;
@@ -2733,8 +2519,6 @@ static void retire_tracee(struct tracer_ctx *ctx, struct proc_info *pinfp)
 	finish_pending_udp_use(pinfp, true);
 	finish_udp_batch(ctx, pinfp, UINT_MAX, false);
 	clear_pending_dup_snapshot(pinfp);
-	clear_pending_sockaddr_peer(pinfp);
-	clear_pending_getpeername(pinfp);
 	pinfp->exit_op = EXIT_NONE;
 	finish_child_creation(ctx, pinfp, 0);
 	remove_waiting_child(ctx, pinfp);
@@ -2768,8 +2552,6 @@ static void handle_exec(struct tracer_ctx *ctx, struct proc_info *pinfp)
 	finish_pending_udp_use(pinfp, true);
 	finish_udp_batch(ctx, pinfp, UINT_MAX, false);
 	clear_pending_dup_snapshot(pinfp);
-	clear_pending_sockaddr_peer(pinfp);
-	clear_pending_getpeername(pinfp);
 	pinfp->exit_op = EXIT_NONE;
 	/* Kernel resets dumpable/creds on exec; retry process_vm_readv/writev. */
 	pinfp->flags &= ~FLAG_VM_RW_EPERM;
@@ -2805,68 +2587,16 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 		break;
 	case EXIT_SOCKADDR_RESTORE: {
 		bool restore = pinfp->pending.sockaddr.len > 0;
-		bool have_ret = false;
-		long ret_val = 0;
-		int ret_err = 0;
 
-		if (pinfp->pending.sockaddr.udp_token != 0 ||
-		    pinfp->pending.sockaddr.peer_sock != NULL) {
-			ret_val = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
-			ret_err = errno;
-			have_ret = true;
-		}
 		if (pinfp->pending.sockaddr.udp_token != 0) {
-			/* An unreadable result may have installed the destination. */
-			finish_pending_udp_use(pinfp, ret_val >= 0 || ret_err != 0);
-			if (ret_err == ESRCH)
-				restore = false;
-		}
-		if (pinfp->pending.sockaddr.peer_sock != NULL) {
-			if (have_ret && ret_err == 0) {
-				struct socket_state *st =
-					pinfp->pending.sockaddr.peer_sock;
+			int ret_err;
 
-				switch (pinfp->pending.sockaddr.peer_action) {
-				case PEER_ACTION_NONE:
-					break;
-				case PEER_ACTION_CLEAR:
-					if (ret_val == 0 ||
-					    ret_val == -EINPROGRESS ||
-					    ret_val == -EINTR)
-						st->peer.valid = false;
-					break;
-				case PEER_ACTION_CLEAR_ON_FAIL:
-					if (ret_val < 0 &&
-					    ret_val != -EINPROGRESS &&
-					    ret_val != -EINTR &&
-					    ret_val != -EALREADY &&
-					    ret_val != -EISCONN &&
-					    ret_val != -EINVAL &&
-					    ret_val != -EFAULT)
-						st->peer.valid = false;
-					break;
-				case PEER_ACTION_UPDATE:
-					if (ret_val == 0 ||
-					    ret_val == -EINPROGRESS ||
-					    ret_val == -EINTR) {
-						st->peer.orig_len =
-							pinfp->pending.sockaddr.peer_orig_len;
-						memcpy(st->peer.orig_sa,
-						       pinfp->pending.sockaddr.peer_orig_sa,
-						       st->peer.orig_len);
-						st->peer.proxy_len =
-							pinfp->pending.sockaddr.peer_proxy_len;
-						memcpy(st->peer.proxy_sa,
-						       pinfp->pending.sockaddr.peer_proxy_sa,
-						       st->peer.proxy_len);
-						st->peer.valid = true;
-					}
-					break;
-				}
-			}
+			child_ret = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
+			ret_err = errno;
+			/* An unreadable result may have installed the destination. */
+			finish_pending_udp_use(pinfp, child_ret >= 0 || ret_err != 0);
 			if (ret_err == ESRCH)
 				restore = false;
-			clear_pending_sockaddr_peer(pinfp);
 		}
 		if (restore &&
 		    putdata(&ctx->ops, pinfp, pinfp->pending.sockaddr.addr,
@@ -2876,9 +2606,6 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 			fprintf(stderr, "graftcp restore sockaddr failed\n");
 		break;
 	}
-	case EXIT_GETPEERNAME:
-		getpeername_exiting_handle(ctx, pinfp);
-		break;
 	case EXIT_UDP_BATCH:
 		if (!pinfp->batch_needs_retval) {
 			finish_udp_batch(ctx, pinfp, UINT_MAX, true);

@@ -167,54 +167,12 @@ static void test_pending_dup_snapshot_survives_close(void)
 	free_all_proc_info(&ctx);
 }
 
-static void test_stream_shared_state_before_connect(void)
-{
-	struct tracer_ctx ctx = {0};
-	struct proc_info *parent = alloc_proc_info(&ctx, 400);
-	struct proc_info *child = alloc_proc_info(&ctx, 401);
-	struct tracked_socket *s_orig, *s_dup, *s_child;
-
-	CHECK(parent && child, "alloc_proc_info failed");
-	CHECK(track_socket_fd(parent, 5, SOCK_STREAM) == 0, "track stream fd 5");
-	s_orig = find_tracked_socket(parent, 5);
-	CHECK(s_orig != NULL && s_orig->state == NULL,
-	      "unshared stream socket should defer state allocation");
-
-	/* dup before connect materializes and shares socket_state. */
-	CHECK(copy_tracked_socket_fd(parent, parent, 5, 6) == 0, "dup 5->6");
-	s_orig = find_tracked_socket(parent, 5);
-	s_dup = find_tracked_socket(parent, 6);
-	CHECK(s_orig != NULL && s_dup != NULL &&
-	      s_orig->state != NULL && s_orig->state == s_dup->state,
-	      "dup before connect must share socket_state");
-
-	/* fork before connect materializes and shares socket_state. */
-	CHECK(track_socket_fd(parent, 7, SOCK_STREAM) == 0, "track stream fd 7");
-	CHECK(find_tracked_socket(parent, 7)->state == NULL,
-	      "fresh stream fd 7 should start without heap state");
-	CHECK(copy_tracked_sockets(child, parent) == 0, "fork copy table");
-	s_orig = find_tracked_socket(parent, 7);
-	s_child = find_tracked_socket(child, 7);
-	CHECK(s_orig != NULL && s_child != NULL &&
-	      s_orig->state != NULL && s_orig->state == s_child->state,
-	      "fork before connect must share socket_state");
-
-	s_child->state->peer.valid = true;
-	s_child->state->peer.orig_len = sizeof(struct sockaddr_in);
-	CHECK(s_orig->state->peer.valid &&
-	      s_orig->state->peer.orig_len == sizeof(struct sockaddr_in),
-	      "parent did not observe peer recorded by child");
-
-	free_all_proc_info(&ctx);
-}
-
 int main(void)
 {
 	test_basic_and_swap_remove();
 	test_high_fds_and_ranges();
 	test_share_clone_and_cork();
 	test_pending_dup_snapshot_survives_close();
-	test_stream_shared_state_before_connect();
 
 	if (failures != 0) {
 		fprintf(stderr, "%d socket-table test(s) failed\n", failures);

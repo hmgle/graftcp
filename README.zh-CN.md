@@ -117,7 +117,7 @@ dns_server = 1.1.1.1:53
 - **回环与局域网流量**：默认忽略回环与未指定本地目标地址（`127.0.0.0/8`、`0.0.0.0`、`::1`、`::/128`）；私有局域网网段（`10.0.0.0/8`、`192.168.0.0/16` 等）默认**不会**忽略，如需直连请写入 `--blackip-file`。
 - **纯 IP 转发与规则分流代理**：由于 `graftcp` 在域名解析完成后才拦截 socket syscall，发给上游代理的目标始终是 `IP:port` 而不是域名。开启 `--enable-dns` 后，UDP/53 查询会经 DNS-over-TCP 发往 `--dns-server`，在常见 TUN Fake-IP 配置下通常可以绕过本地 UDP DNS 劫持；关于上游域名分流与嗅探配置，请参见 [常见问题](./doc/faq.zh-CN.md#与规则分流代理或-tun-fake-ip-同时使用)。
 - **DNS 与 UDP 默认关闭**：DNS 代理与通用 UDP 代理均需按需显式启用，可通过命令行参数（`--enable-dns` / `--enable-udp`）或在配置文件中设置（`dns_proxy = true` / `udp_proxy = true`）。
-- **`getpeername(2)` 还原与 32 位兼容**：对经代理重定向的 `connect(2)` 连接（TCP、已连接 UDP 及已连接 DNS），`getpeername(2)` 会还原原始远端地址而非内部回环端点（兼容 `dup*`/`fork`、非阻塞连接与缓冲截断，且不改写直连 socket）。64 位 `graftcp` 同时支持跟踪 32 位兼容进程（`x86_64` 上的 `i386` 含 `socketcall`，以及 `arm64` 上的 32 位 ARM EABI）。
+- **32 位兼容**：64 位 `graftcp` 同时支持跟踪 32 位兼容进程（`x86_64` 上的 `i386` 含 `socketcall`，以及 `arm64` 上的 32 位 ARM EABI）。
 
 ## 更多文档
 

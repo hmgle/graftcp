@@ -92,13 +92,14 @@ int main(int argc, char **argv)
 {
 	if (argc == 2 && strcmp(argv[1], "--check") == 0)
 		return 0;
-	if (argc != 4) {
-		fprintf(stderr, "usage: %s <direct|socketcall> <tcp-port> <udp-port>\n", argv[0]);
+	if (argc != 5) {
+		fprintf(stderr, "usage: %s <direct|socketcall> <tcp-port> <udp-port> <tcp-proxy-port>\n", argv[0]);
 		return 2;
 	}
 	int use_sc = strcmp(argv[1], "socketcall") == 0;
 	int tcp_port = atoi(argv[2]);
 	int udp_port = atoi(argv[3]);
+	int tcp_proxy_port = atoi(argv[4]);
 
 	struct sockaddr_in tcp_sa, tcp_orig;
 	memset(&tcp_sa, 0, sizeof(tcp_sa));
@@ -132,10 +133,11 @@ int main(int argc, char **argv)
 		memset(&peer, 0, sizeof(peer));
 		if (do_getpeername(use_sc, dup_fd, (struct sockaddr *)&peer, &peer_len) < 0 ||
 		    peer_len != sizeof(peer) ||
-		    peer.sin_family != tcp_orig.sin_family ||
-		    peer.sin_port != tcp_orig.sin_port ||
-		    peer.sin_addr.s_addr != tcp_orig.sin_addr.s_addr) {
-			fprintf(stderr, "compat32 getpeername mismatch\n");
+		    peer.sin_family != AF_INET ||
+		    peer.sin_port != htons((uint16_t)tcp_proxy_port) ||
+		    (ntohl(peer.sin_addr.s_addr) & 0xff000000U) != 0x7f000000U) {
+			fprintf(stderr, "compat32 getpeername did not report proxy endpoint (port=%u want=%d)\n",
+				ntohs(peer.sin_port), tcp_proxy_port);
 			return 16;
 		}
 	}

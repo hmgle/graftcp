@@ -65,9 +65,9 @@ int main(int argc, char **argv)
 	}
 	if (getpeername(fd, (struct sockaddr *)&peer, &len) < 0)
 		goto fail;
-	if (ntohs(peer.sin_port) != atoi(argv[2])) {
-		fprintf(stderr, "TCP peer port = %u, want original upstream port %s\n",
-			ntohs(peer.sin_port), argv[2]);
+	if (ntohs(peer.sin_port) != atoi(argv[3])) {
+		fprintf(stderr, "TCP peer port = %u, want proxy port %s\n",
+			ntohs(peer.sin_port), argv[3]);
 		return 1;
 	}
 	return 0;

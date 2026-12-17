@@ -31,7 +31,7 @@ static int connect_inherited_socket(const char *port)
 	if (child == 0) {
 		if (connect(fd, (struct sockaddr *)&dest, sizeof(dest)) < 0 ||
 		    getpeername(fd, (struct sockaddr *)&peer, &peer_len) < 0 ||
-		    peer.sin_port != original_port ||
+		    peer.sin_port == original_port ||
 		    read(fd, &reply, 1) != 1 || reply != 'R')
 			_exit(125);
 		_exit(37);

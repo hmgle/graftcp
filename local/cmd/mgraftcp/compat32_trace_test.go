@@ -131,7 +131,7 @@ func TestCompatI386DirectAndSocketcall(t *testing.T) {
 			}
 			tcpPort := tcpLn.Addr().(*net.TCPAddr).Port
 			echoUDPPort := udpConn.LocalAddr().(*net.UDPAddr).Port
-			args := []string{probe, mode, strconv.Itoa(tcpPort), strconv.Itoa(echoUDPPort)}
+			args := []string{probe, mode, strconv.Itoa(tcpPort), strconv.Itoa(echoUDPPort), strconv.Itoa(faddr.Port)}
 			if code := clientPrepare(tc, args); code != 0 {
 				t.Fatalf("clientPrepare() = %d", code)
 			}

@@ -65,28 +65,14 @@
 
 #define TRACKED_SOCKET_INITIAL_CAP 8U
 
-struct socket_peer {
-	bool valid;
-	size_t orig_len;
-	unsigned char orig_sa[sizeof(struct sockaddr_in6)];
-	size_t proxy_len;
-	unsigned char proxy_sa[sizeof(struct sockaddr_in6)];
-};
-
-/* Shared by tracked descriptors referring to one kernel socket object. */
-struct socket_state {
-	unsigned int refs;
-	bool may_cork;
-	struct socket_peer peer;
-};
-
+struct udp_socket_state;
 struct socket_table;
 struct iovec;
 
 struct tracked_socket {
 	int fd;
 	int type;
-	struct socket_state *state;
+	struct udp_socket_state *udp;
 };
 
 struct saved_sockaddr {
@@ -120,14 +106,6 @@ enum syscall_exit_op {
 	EXIT_UNSHARE_FILES,
 	EXIT_CLOSE_RANGE,
 	EXIT_CHILD_CREATE,
-	EXIT_GETPEERNAME,
-};
-
-enum peer_exit_action {
-	PEER_ACTION_NONE = 0,
-	PEER_ACTION_UPDATE,
-	PEER_ACTION_CLEAR,
-	PEER_ACTION_CLEAR_ON_FAIL,
 };
 
 struct proc_info {
@@ -149,19 +127,7 @@ struct proc_info {
 			size_t len;
 			uint32_t udp_token;
 			unsigned char data[sizeof(struct sockaddr_in6)];
-			struct socket_state *peer_sock;
-			enum peer_exit_action peer_action;
-			size_t peer_orig_len;
-			unsigned char peer_orig_sa[sizeof(struct sockaddr_in6)];
-			size_t peer_proxy_len;
-			unsigned char peer_proxy_sa[sizeof(struct sockaddr_in6)];
 		} sockaddr;
-		struct {
-			struct socket_state *sock_state;
-			unsigned long addr;
-			unsigned long addrlen_ptr;
-			uint32_t caller_len;
-		} getpeername;
 		struct {
 			int oldfd;
 			int newfd;
@@ -169,7 +135,7 @@ struct proc_info {
 			bool cloexec;
 			bool has_snapshot;
 			int type;
-			struct socket_state *state;
+			struct udp_socket_state *udp;
 		} dup;
 		struct {
 			int fd;
@@ -276,17 +242,12 @@ void free_proc_info(struct tracer_ctx *ctx, struct proc_info *p);
 void free_all_proc_info(struct tracer_ctx *ctx);
 
 int track_socket_fd(struct proc_info *pinfp, int fd, int type);
-struct socket_state *ensure_socket_state(struct tracked_socket *sock);
-void retain_socket_state(struct socket_state *state);
-void release_socket_state(struct socket_state *state);
-void clear_pending_sockaddr_peer(struct proc_info *pinfp);
-void clear_pending_getpeername(struct proc_info *pinfp);
-int copy_tracked_socket_fd(struct proc_info *dst, struct proc_info *src,
+int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 			   int oldfd, int newfd);
 void snapshot_pending_dup_socket(struct proc_info *pinfp, int oldfd);
 int apply_pending_dup_snapshot(struct proc_info *pinfp, int newfd);
 void clear_pending_dup_snapshot(struct proc_info *pinfp);
-int copy_tracked_sockets(struct proc_info *dst, struct proc_info *src);
+int copy_tracked_sockets(struct proc_info *dst, const struct proc_info *src);
 void share_tracked_sockets(struct proc_info *dst, const struct proc_info *src);
 int unshare_tracked_sockets(struct proc_info *pinfp);
 void set_socket_cloexec(struct proc_info *pinfp, int fd, bool enabled);
