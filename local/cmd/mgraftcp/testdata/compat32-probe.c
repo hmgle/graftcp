@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
-#include <linux/net.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <linux/net.h>
 
 #ifndef SYS_SENDMMSG
 #define SYS_SENDMMSG 20
@@ -77,6 +78,27 @@ static int do_sendmmsg(int use_sc, int fd, struct mmsghdr *vec,
 	return (int)syscall(SYS_socketcall, SYS_SENDMMSG, args);
 }
 
+static int wait_readable(int fd, int timeout_ms)
+{
+	struct pollfd pfd = {.fd = fd, .events = POLLIN};
+	int rc;
+
+	do {
+		rc = poll(&pfd, 1, timeout_ms);
+	} while (rc < 0 && errno == EINTR);
+	if (rc <= 0)
+		return -1;
+	return 0;
+}
+
+static void init_loopback_sa(struct sockaddr_in *sa, int port)
+{
+	memset(sa, 0, sizeof(*sa));
+	sa->sin_family = AF_INET;
+	sa->sin_port = htons((uint16_t)port);
+	sa->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+}
+
 static int check_sockaddr_unchanged(const struct sockaddr_in *got,
 				    const struct sockaddr_in *want,
 				    const char *label)
@@ -92,20 +114,29 @@ int main(int argc, char **argv)
 {
 	if (argc == 2 && strcmp(argv[1], "--check") == 0)
 		return 0;
-	if (argc != 5) {
-		fprintf(stderr, "usage: %s <direct|socketcall> <tcp-port> <udp-port> <tcp-proxy-port>\n", argv[0]);
+	if (argc != 9) {
+		fprintf(stderr,
+			"usage: %s <direct|socketcall> <tcp-port> <tcp-proxy-port> "
+			"<udp-sendto-port> <udp-sendmsg-port> <udp-mmsg0-port> "
+			"<udp-mmsg1-port> <udp-mmsg2-port>\n",
+			argv[0]);
 		return 2;
 	}
+	alarm(10);
+
 	int use_sc = strcmp(argv[1], "socketcall") == 0;
 	int tcp_port = atoi(argv[2]);
-	int udp_port = atoi(argv[3]);
-	int tcp_proxy_port = atoi(argv[4]);
+	int tcp_proxy_port = atoi(argv[3]);
+	int udp_ports[5] = {
+		atoi(argv[4]),
+		atoi(argv[5]),
+		atoi(argv[6]),
+		atoi(argv[7]),
+		atoi(argv[8]),
+	};
 
 	struct sockaddr_in tcp_sa, tcp_orig;
-	memset(&tcp_sa, 0, sizeof(tcp_sa));
-	tcp_sa.sin_family = AF_INET;
-	tcp_sa.sin_port = htons((uint16_t)tcp_port);
-	tcp_sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	init_loopback_sa(&tcp_sa, tcp_port);
 	tcp_orig = tcp_sa;
 
 	int s = do_socket(use_sc, AF_INET, SOCK_STREAM, 0);
@@ -147,6 +178,10 @@ int main(int argc, char **argv)
 		return 14;
 	}
 	char reply[64] = {0};
+	if (wait_readable(dup_fd, 5000) < 0) {
+		fprintf(stderr, "tcp read timeout\n");
+		return 17;
+	}
 	ssize_t n = read(dup_fd, reply, sizeof(reply) - 1);
 	if (n <= 0 || strcmp(reply, req) != 0) {
 		fprintf(stderr, "tcp reply mismatch: got %zd (%s)\n", n, reply);
@@ -154,53 +189,73 @@ int main(int argc, char **argv)
 	}
 	close(dup_fd);
 
-	struct sockaddr_in udp_sa, udp_orig;
-	memset(&udp_sa, 0, sizeof(udp_sa));
-	udp_sa.sin_family = AF_INET;
-	udp_sa.sin_port = htons((uint16_t)udp_port);
-	udp_sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	udp_orig = udp_sa;
-
 	int u = do_socket(use_sc, AF_INET, SOCK_DGRAM, 0);
 	if (u < 0) {
 		perror("socket udp");
 		return 20;
 	}
 
+	/* Bind explicitly so we can include our own source port in every UDP
+	 * payload and let the upstream servers verify traffic arrived from the
+	 * proxy's socket rather than directly from this client socket. */
+	struct sockaddr_in local_udp;
+	init_loopback_sa(&local_udp, 0);
+	if (bind(u, (struct sockaddr *)&local_udp, sizeof(local_udp)) < 0) {
+		perror("bind udp");
+		return 29;
+	}
+	socklen_t local_len = sizeof(local_udp);
+	if (getsockname(u, (struct sockaddr *)&local_udp, &local_len) < 0) {
+		perror("getsockname udp");
+		return 30;
+	}
+	unsigned int client_port = ntohs(local_udp.sin_port);
+
+	const char *tags[5] = {"u1", "u2", "b0", "b1", "b2"};
+	char msgs[5][32];
+	size_t msg_lens[5];
+	struct sockaddr_in udp_sa[5], udp_orig[5];
+	for (int i = 0; i < 5; i++) {
+		int len = snprintf(msgs[i], sizeof(msgs[i]), "%s:%u", tags[i], client_port);
+		if (len <= 0 || (size_t)len >= sizeof(msgs[i]))
+			return 31;
+		msg_lens[i] = (size_t)len;
+		init_loopback_sa(&udp_sa[i], udp_ports[i]);
+		udp_orig[i] = udp_sa[i];
+	}
+
 	/* 1) sendto */
-	if (do_sendto(use_sc, u, "u1", 2, 0, (struct sockaddr *)&udp_sa, sizeof(udp_sa)) != 2) {
+	if (do_sendto(use_sc, u, msgs[0], msg_lens[0], 0,
+		      (struct sockaddr *)&udp_sa[0], sizeof(udp_sa[0])) != (ssize_t)msg_lens[0]) {
 		perror("sendto");
 		return 21;
 	}
-	if (check_sockaddr_unchanged(&udp_sa, &udp_orig, "sendto") < 0)
+	if (check_sockaddr_unchanged(&udp_sa[0], &udp_orig[0], "sendto") < 0)
 		return 22;
 
 	/* 2) sendmsg */
-	char m2[] = "u2";
-	struct iovec iov2 = {.iov_base = m2, .iov_len = 2};
+	struct iovec iov2 = {.iov_base = msgs[1], .iov_len = msg_lens[1]};
 	struct msghdr hdr = {0};
-	hdr.msg_name = &udp_sa;
-	hdr.msg_namelen = sizeof(udp_sa);
+	hdr.msg_name = &udp_sa[1];
+	hdr.msg_namelen = sizeof(udp_sa[1]);
 	hdr.msg_iov = &iov2;
 	hdr.msg_iovlen = 1;
-	if (do_sendmsg(use_sc, u, &hdr, 0) != 2) {
+	if (do_sendmsg(use_sc, u, &hdr, 0) != (ssize_t)msg_lens[1]) {
 		perror("sendmsg");
 		return 23;
 	}
-	if (check_sockaddr_unchanged(&udp_sa, &udp_orig, "sendmsg") < 0)
+	if (check_sockaddr_unchanged(&udp_sa[1], &udp_orig[1], "sendmsg") < 0)
 		return 24;
 
-	/* 3) sendmmsg batch (3 distinct sockaddr buffers to exercise compat_mmsghdr batching) */
-	struct sockaddr_in batch_sa[3] = {udp_orig, udp_orig, udp_orig};
-	char payloads[3][3] = {"b0", "b1", "b2"};
+	/* 3) sendmmsg batch (3 distinct destinations to exercise compat_mmsghdr batching) */
 	struct iovec iovs[3];
 	struct mmsghdr vec[3];
 	memset(vec, 0, sizeof(vec));
 	for (int i = 0; i < 3; i++) {
-		iovs[i].iov_base = payloads[i];
-		iovs[i].iov_len = 2;
-		vec[i].msg_hdr.msg_name = &batch_sa[i];
-		vec[i].msg_hdr.msg_namelen = sizeof(batch_sa[i]);
+		iovs[i].iov_base = msgs[i + 2];
+		iovs[i].iov_len = msg_lens[i + 2];
+		vec[i].msg_hdr.msg_name = &udp_sa[i + 2];
+		vec[i].msg_hdr.msg_namelen = sizeof(udp_sa[i + 2]);
 		vec[i].msg_hdr.msg_iov = &iovs[i];
 		vec[i].msg_hdr.msg_iovlen = 1;
 	}
@@ -209,18 +264,36 @@ int main(int argc, char **argv)
 		return 25;
 	}
 	for (int i = 0; i < 3; i++) {
-		if (check_sockaddr_unchanged(&batch_sa[i], &udp_orig, "sendmmsg") < 0)
+		if (check_sockaddr_unchanged(&udp_sa[i + 2], &udp_orig[i + 2], "sendmmsg") < 0)
 			return 26;
 	}
 
-	/* Receive all 5 echoed UDP datagrams. */
+	/* Receive all 5 distinct echoed UDP datagrams. */
+	unsigned int seen_mask = 0;
 	for (int i = 0; i < 5; i++) {
-		char buf[16];
-		ssize_t r = recv(u, buf, sizeof(buf), 0);
-		if (r != 2) {
+		char buf[64];
+		if (wait_readable(u, 5000) < 0) {
+			fprintf(stderr, "udp recv %d timeout\n", i);
+			return 28;
+		}
+		ssize_t r = recv(u, buf, sizeof(buf) - 1, 0);
+		if (r <= 0) {
 			fprintf(stderr, "udp recv %d got %zd (errno=%d)\n", i, r, errno);
 			return 27;
 		}
+		buf[r] = '\0';
+		int matched = -1;
+		for (int j = 0; j < 5; j++) {
+			if (strcmp(buf, msgs[j]) == 0) {
+				matched = j;
+				break;
+			}
+		}
+		if (matched < 0 || (seen_mask & (1U << matched)) != 0) {
+			fprintf(stderr, "udp recv %d unexpected payload '%s'\n", i, buf);
+			return 32;
+		}
+		seen_mask |= 1U << matched;
 	}
 	close(u);
 	return 0;
