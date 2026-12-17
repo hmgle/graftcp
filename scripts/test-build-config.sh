@@ -18,12 +18,12 @@ gcc -I. -x c -fsyntax-only - <<'EOF'
 enum { native_clone3 = SYS_clone3 };
 #undef SYS_clone3
 #undef __NR_clone3
-#include "graftcp.h"
+#include "tracer.h"
 _Static_assert(SYS_clone3 == native_clone3, "incorrect clone3 fallback");
 #endif
 EOF
 
-artifacts=(graftcp.o util.o ptrace-ops.o cidr-trie.o cidr-trie_test.o
+artifacts=(graftcp.o syscall-policy.o endpoint.o rewrite.o util.o ptrace-ops.o cidr-trie.o cidr-trie_test.o
            libgraftcp.a cidr-trie_test)
 
 build() {

@@ -13,7 +13,7 @@
  * GNU General Public License for more details.
  */
 #define _GNU_SOURCE
-#include "graftcp.h"
+#include "tracer.h"
 #include <sys/uio.h>
 #include <linux/audit.h>
 #include <linux/ptrace.h>
@@ -82,11 +82,6 @@ static enum tracee_abi abi_from_audit_arch(uint32_t arch, int nr)
 #endif
 }
 #endif
-
-static bool is_compat32_tracee_abi(enum tracee_abi abi)
-{
-	return abi == TRACEE_ABI_I386 || abi == TRACEE_ABI_ARM32;
-}
 
 static int get_syscall_entry_info_regs(pid_t pid,
 				       struct syscall_entry_info *info)
@@ -206,7 +201,7 @@ int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
 			if (si.op == PTRACE_SYSCALL_INFO_SECCOMP) {
 				info->nr = (int)si.seccomp.nr;
 				info->abi = abi_from_audit_arch(si.arch, info->nr);
-				if (!is_compat32_tracee_abi(info->abi)) {
+				if (!is_compat32_abi(info->abi)) {
 					for (int i = 0; i < 6; i++)
 						info->args[i] = (unsigned long)si.seccomp.args[i];
 				} else {
@@ -218,7 +213,7 @@ int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
 			if (si.op == PTRACE_SYSCALL_INFO_ENTRY) {
 				info->nr = (int)si.entry.nr;
 				info->abi = abi_from_audit_arch(si.arch, info->nr);
-				if (!is_compat32_tracee_abi(info->abi)) {
+				if (!is_compat32_abi(info->abi)) {
 					for (int i = 0; i < 6; i++)
 						info->args[i] = (unsigned long)si.entry.args[i];
 				} else {
@@ -310,7 +305,7 @@ long get_retval(struct ptrace_ops_state *ops, pid_t pid, enum tracee_abi abi)
 			if (si.op == PTRACE_SYSCALL_INFO_EXIT) {
 				long rval = (long)si.exit.rval;
 
-				if (is_compat32_tracee_abi(abi))
+				if (is_compat32_abi(abi))
 					rval = (long)(int32_t)rval;
 				return rval;
 			}

@@ -76,7 +76,7 @@ LOCAL_DIR := local
 TARGET := $(LOCAL_DIR)/graftcp
 ALIAS_TARGET := $(LOCAL_DIR)/mgraftcp
 
-LIB_SRCS := graftcp.c util.c ptrace-ops.c cidr-trie.c
+LIB_SRCS := graftcp.c syscall-policy.c endpoint.c rewrite.c util.c ptrace-ops.c cidr-trie.c
 LIB_OBJS := $(LIB_SRCS:.c=.o)
 LIB_DEPS := $(LIB_OBJS:.o=.d)
 
@@ -194,8 +194,12 @@ SOCKET_TABLE_TEST_BIN := socket-table_test
 SOCKET_TABLE_TEST_OBJS := socket-table_test.o util.o
 PTRACE_OPS_TEST_BIN := ptrace-ops_test
 PTRACE_OPS_TEST_OBJS := ptrace-ops_test.o
+SYSCALL_POLICY_TEST_BIN := syscall-policy_test
+SYSCALL_POLICY_TEST_OBJS := syscall-policy_test.o
+ENDPOINT_TEST_BIN := endpoint_test
+ENDPOINT_TEST_OBJS := endpoint_test.o endpoint.o cidr-trie.o
 
-$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) $(SOCKET_TABLE_TEST_OBJS) $(PTRACE_OPS_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
+$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) $(SOCKET_TABLE_TEST_OBJS) $(PTRACE_OPS_TEST_OBJS) $(SYSCALL_POLICY_TEST_OBJS) $(ENDPOINT_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
 
 $(CIDR_TRIE_TEST_BIN): $(CIDR_TRIE_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
@@ -206,27 +210,44 @@ $(SOCKET_TABLE_TEST_BIN): $(SOCKET_TABLE_TEST_OBJS)
 $(PTRACE_OPS_TEST_BIN): $(PTRACE_OPS_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
+$(SYSCALL_POLICY_TEST_BIN): $(SYSCALL_POLICY_TEST_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^
+
+$(ENDPOINT_TEST_BIN): $(ENDPOINT_TEST_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^
+
 reaped-child_test: reaped-child_test.o $(filter-out graftcp.o,$(LIB_OBJS))
 	$(CC) $(CFLAGS) -o $@ $^
 
-test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) $(PTRACE_OPS_TEST_BIN) reaped-child_test
+test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) $(PTRACE_OPS_TEST_BIN) $(SYSCALL_POLICY_TEST_BIN) $(ENDPOINT_TEST_BIN) reaped-child_test
 	./$(CIDR_TRIE_TEST_BIN)
 	./$(SOCKET_TABLE_TEST_BIN)
 	./$(PTRACE_OPS_TEST_BIN)
+	./$(SYSCALL_POLICY_TEST_BIN)
+	./$(ENDPOINT_TEST_BIN)
 	./reaped-child_test stop-first
 	./reaped-child_test death-first
 	./reaped-child_test unqueued
 	./reaped-child_test overlap
 	./reaped-child_test untraced-vfork
-	./reaped-child_test seccomp-filter
-	./reaped-child_test dns-rewrite
+	./reaped-child_test prepare-validation
+	@for bad in "" "unexpected-mode" "death-first extra"; do \
+		status=0; \
+		./reaped-child_test $$bad 2>/dev/null || status=$$?; \
+		if [ "$$status" -ne 2 ]; then \
+			echo "expected exit 2 for invalid reaped-child_test args ($$bad), got $$status" >&2; \
+			exit 1; \
+		fi; \
+	done
 
 clean:
 	$(RM) $(LIB_OBJS) $(LIB_DEPS) libgraftcp.a $(TARGET) $(ALIAS_TARGET) \
 		$(CIDR_TRIE_TEST_BIN) $(CIDR_TRIE_TEST_OBJS) cidr-trie_test.d \
 		$(SOCKET_TABLE_TEST_BIN) $(SOCKET_TABLE_TEST_OBJS) socket-table_test.d \
 		$(PTRACE_OPS_TEST_BIN) $(PTRACE_OPS_TEST_OBJS) ptrace-ops_test.d \
+		$(SYSCALL_POLICY_TEST_BIN) $(SYSCALL_POLICY_TEST_OBJS) syscall-policy_test.d \
+		$(ENDPOINT_TEST_BIN) $(ENDPOINT_TEST_OBJS) endpoint_test.d \
 		reaped-child_test reaped-child_test.o reaped-child_test.d \
 		$(C_CONFIG_STAMP) $(AR_CONFIG_STAMP) $(GO_CONFIG_STAMP)
 
--include $(LIB_DEPS) cidr-trie_test.d socket-table_test.d ptrace-ops_test.d reaped-child_test.d
+-include $(LIB_DEPS) cidr-trie_test.d socket-table_test.d ptrace-ops_test.d syscall-policy_test.d endpoint_test.d reaped-child_test.d
