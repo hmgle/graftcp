@@ -32,7 +32,8 @@ static bool fd_may_cork(const struct proc_info *pinfp, int fd)
 
 static void test_basic_and_swap_remove(void)
 {
-	struct proc_info *p = alloc_proc_info(100);
+	struct tracer_ctx ctx = {0};
+	struct proc_info *p = alloc_proc_info(&ctx, 100);
 	CHECK(p != NULL, "alloc_proc_info failed");
 
 	for (int fd = 3; fd < 200; fd++) {
@@ -64,12 +65,13 @@ static void test_basic_and_swap_remove(void)
 	untrack_socket_fd(p, 999999);
 	CHECK(find_tracked_socket(p, -1) == NULL, "negative fd found");
 
-	free_proc_info(p);
+	free_proc_info(&ctx, p);
 }
 
 static void test_high_fds_and_ranges(void)
 {
-	struct proc_info *p = alloc_proc_info(101);
+	struct tracer_ctx ctx = {0};
+	struct proc_info *p = alloc_proc_info(&ctx, 101);
 	CHECK(p != NULL, "alloc_proc_info failed");
 
 	CHECK(track_socket_fd(p, 5, SOCK_STREAM) == 0, "track low 5");
@@ -95,14 +97,15 @@ static void test_high_fds_and_ranges(void)
 	CHECK(!is_tracked_socket_fd(p, 5) && !is_tracked_socket_fd(p, 1000000),
 	      "fds remained after close_tracked_range");
 
-	free_proc_info(p);
+	free_proc_info(&ctx, p);
 }
 
 static void test_share_clone_and_cork(void)
 {
-	struct proc_info *parent = alloc_proc_info(200);
-	struct proc_info *thread = alloc_proc_info(201);
-	struct proc_info *child = alloc_proc_info(202);
+	struct tracer_ctx ctx = {0};
+	struct proc_info *parent = alloc_proc_info(&ctx, 200);
+	struct proc_info *thread = alloc_proc_info(&ctx, 201);
+	struct proc_info *child = alloc_proc_info(&ctx, 202);
 	CHECK(parent && thread && child, "alloc_proc_info failed");
 
 	CHECK(track_socket_fd(parent, 10, SOCK_DGRAM) == 0, "track 10");
@@ -131,15 +134,16 @@ static void test_share_clone_and_cork(void)
 	CHECK(!is_tracked_socket_fd(child, 10), "child fd 10 survived cloexec");
 	CHECK(is_tracked_dgram_socket_fd(child, 80000), "child fd 80000 wrongly closed");
 
-	free_all_proc_info();
-	CHECK(find_proc_info(200) == NULL && find_proc_info(201) == NULL &&
-	      find_proc_info(202) == NULL, "free_all_proc_info left entries");
+	free_all_proc_info(&ctx);
+	CHECK(find_proc_info(&ctx, 200) == NULL && find_proc_info(&ctx, 201) == NULL &&
+	      find_proc_info(&ctx, 202) == NULL, "free_all_proc_info left entries");
 }
 
 static void test_pending_dup_snapshot_survives_close(void)
 {
-	struct proc_info *p = alloc_proc_info(300);
-	struct proc_info *sibling = alloc_proc_info(301);
+	struct tracer_ctx ctx = {0};
+	struct proc_info *p = alloc_proc_info(&ctx, 300);
+	struct proc_info *sibling = alloc_proc_info(&ctx, 301);
 	CHECK(p && sibling, "alloc_proc_info failed");
 
 	share_tracked_sockets(sibling, p);
@@ -160,7 +164,7 @@ static void test_pending_dup_snapshot_survives_close(void)
 	/* Snapshot cleared cleanly if tracee retires before EXIT_DUP finishes. */
 	p->exit_op = EXIT_DUP;
 	snapshot_pending_dup_socket(p, 15);
-	free_all_proc_info();
+	free_all_proc_info(&ctx);
 }
 
 int main(void)

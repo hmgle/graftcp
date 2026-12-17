@@ -41,6 +41,7 @@
 #include <fcntl.h>
 
 #include "uthash.h"
+#include "cidr-trie.h"
 
 #ifndef SOCK_TYPE_MASK
 #define SOCK_TYPE_MASK 0xf
@@ -56,8 +57,9 @@
 #endif
 #endif
 
-#define FLAG_STARTUP   (1U << 0)
-#define FLAG_INSYSCALL (1U << 1)
+#define FLAG_STARTUP     (1U << 0)
+#define FLAG_INSYSCALL   (1U << 1)
+#define FLAG_VM_RW_EPERM (1U << 2)
 
 #define exiting(pinfp) (((pinfp)->flags & FLAG_INSYSCALL) != 0)
 
@@ -153,6 +155,63 @@ struct syscall_entry_info {
 	unsigned long args[6];
 };
 
+struct ptrace_ops_state {
+	/* 0 = unprobed, 1 = supported, -1 = unsupported (kernel < 5.3). */
+	int syscall_info_support;
+	/* Global disable after ENOSYS; per-TID EPERM lives in proc_info.flags. */
+	bool process_vm_enosys;
+};
+
+struct tracee_queue {
+	struct proc_info *head;
+	struct proc_info *tail;
+};
+
+/* Only used when a child dies before its creator reports its PID. */
+struct reaped_child {
+	pid_t pid;
+	uint64_t creation_seq;
+	struct reaped_child *next;
+};
+
+/* Direct-mapped cache of permanently pinned UDP routes (valid until tracer exit). */
+#define PINNED_UDP_CACHE_SIZE 64U
+struct pinned_udp_entry {
+	uint32_t token;
+	sa_family_t family;
+	uint16_t port;
+	uint8_t ip[16];
+};
+
+struct tracer_ctx {
+	uint16_t local_port;
+	uint16_t dns_port;
+	uint16_t dns6_port;
+	uint16_t udp_port;
+
+	bool ignore_local;
+	cidr_trie_t *blacklist_ip;
+	cidr_trie_t *whitelist_ip;
+
+	uid_t run_uid;
+	gid_t run_gid;
+	gid_t *run_groups;
+	int run_group_count;
+
+	int exit_code;
+	pid_t root_pid;
+	int startup_fd;
+
+	struct proc_info *procs;	/* uthash keyed by TID (proc_info.pid) */
+	struct tracee_queue creators;
+	struct tracee_queue waiting_children;
+	uint64_t creation_seq;
+	struct reaped_child *reaped_children;
+
+	struct ptrace_ops_state ops;
+	struct pinned_udp_entry pinned_udp_cache[PINNED_UDP_CACHE_SIZE];
+};
+
 struct graftcp_config {
 	uint16_t local_port;
 	uint16_t dns_port;
@@ -167,11 +226,11 @@ struct graftcp_config {
 int client_prepare(const struct graftcp_config *cfg, int argc, char **argv);
 int client_trace(void);
 
-struct proc_info *find_proc_info(pid_t pid);
-struct proc_info *alloc_proc_info(pid_t pid);
-struct proc_info *first_proc_info(void);
-void free_proc_info(struct proc_info *p);
-void free_all_proc_info(void);
+struct proc_info *find_proc_info(struct tracer_ctx *ctx, pid_t pid);
+struct proc_info *alloc_proc_info(struct tracer_ctx *ctx, pid_t pid);
+struct proc_info *first_proc_info(struct tracer_ctx *ctx);
+void free_proc_info(struct tracer_ctx *ctx, struct proc_info *p);
+void free_all_proc_info(struct tracer_ctx *ctx);
 
 int track_socket_fd(struct proc_info *pinfp, int fd, int type);
 int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
@@ -195,15 +254,21 @@ bool tracked_socket_may_cork(const struct tracked_socket *sock);
 unsigned int tracked_socket_count(const struct proc_info *pinfp);
 bool tracked_socket_table_shared(const struct proc_info *pinfp);
 
-int get_syscall_entry_info(pid_t pid, struct syscall_entry_info *info);
-long get_retval(pid_t pid);
+int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
+			   struct syscall_entry_info *info);
+long get_retval(struct ptrace_ops_state *ops, pid_t pid);
 
-int getdata(pid_t child, unsigned long addr, void *dst, size_t len);
-ssize_t getdata_partial(pid_t child, unsigned long addr, void *dst, size_t len);
-int getdata_iov(pid_t child, const struct iovec *local_iov,
+int getdata(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+	    unsigned long addr, void *dst, size_t len);
+ssize_t getdata_partial(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+			unsigned long addr, void *dst, size_t len);
+int getdata_iov(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+		const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len);
-int putdata(pid_t child, unsigned long addr, const void *src, size_t len);
-int putdata_iov(pid_t child, const struct iovec *local_iov,
+int putdata(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+	    unsigned long addr, const void *src, size_t len);
+int putdata_iov(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+		const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len);
 
 #endif

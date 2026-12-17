@@ -36,17 +36,11 @@ struct arm_pt_regs {
 #endif
 
 #ifdef PTRACE_GET_SYSCALL_INFO
-/* 0 = unprobed, 1 = supported, -1 = unsupported (kernel < 5.3). */
-static int syscall_info_support;
-
 static bool is_unsupported_ptrace_errno(int err)
 {
 	return err == EIO || err == EINVAL || err == EOPNOTSUPP || err == ENOSYS;
 }
 #endif
-
-/* 1 = use process_vm_readv/writev, 0 = disabled after ENOSYS/EPERM. */
-static int process_vm_rw_enabled = 1;
 
 static int get_syscall_entry_info_regs(pid_t pid,
 				       struct syscall_entry_info *info)
@@ -130,20 +124,21 @@ static int get_syscall_entry_info_regs(pid_t pid,
 #endif
 }
 
-int get_syscall_entry_info(pid_t pid, struct syscall_entry_info *info)
+int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
+			   struct syscall_entry_info *info)
 {
-	if (info == NULL) {
+	if (ops == NULL || info == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
 #ifdef PTRACE_GET_SYSCALL_INFO
-	if (syscall_info_support >= 0) {
+	if (ops->syscall_info_support >= 0) {
 		struct ptrace_syscall_info si;
 
 		errno = 0;
 		if (ptrace(PTRACE_GET_SYSCALL_INFO, pid,
 			   (void *)sizeof(si), &si) >= 0) {
-			syscall_info_support = 1;
+			ops->syscall_info_support = 1;
 			if (si.op == PTRACE_SYSCALL_INFO_SECCOMP) {
 				info->nr = (int)si.seccomp.nr;
 				for (int i = 0; i < 6; i++)
@@ -159,7 +154,7 @@ int get_syscall_entry_info(pid_t pid, struct syscall_entry_info *info)
 		} else if (errno == ESRCH) {
 			return -1;
 		} else if (is_unsupported_ptrace_errno(errno)) {
-			syscall_info_support = -1;
+			ops->syscall_info_support = -1;
 		}
 	}
 #endif
@@ -216,22 +211,26 @@ static long get_retval_regs(pid_t pid)
 #endif
 }
 
-long get_retval(pid_t pid)
+long get_retval(struct ptrace_ops_state *ops, pid_t pid)
 {
+	if (ops == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
 #ifdef PTRACE_GET_SYSCALL_INFO
-	if (syscall_info_support >= 0) {
+	if (ops->syscall_info_support >= 0) {
 		struct ptrace_syscall_info si;
 
 		errno = 0;
 		if (ptrace(PTRACE_GET_SYSCALL_INFO, pid,
 			   (void *)sizeof(si), &si) >= 0) {
-			syscall_info_support = 1;
+			ops->syscall_info_support = 1;
 			if (si.op == PTRACE_SYSCALL_INFO_EXIT)
 				return (long)si.exit.rval;
 		} else if (errno == ESRCH) {
 			return -1;
 		} else if (is_unsupported_ptrace_errno(errno)) {
-			syscall_info_support = -1;
+			ops->syscall_info_support = -1;
 		}
 	}
 #endif
@@ -328,19 +327,30 @@ static int putdata_ptrace(pid_t child, unsigned long addr, const void *src,
 	return 0;
 }
 
-int getdata(pid_t child, unsigned long addr, void *dst, size_t len)
+static void record_process_vm_errno(struct ptrace_ops_state *ops,
+				    struct proc_info *pinfp, int err)
 {
-	if (addr == 0 || dst == NULL) {
+	if (err == ENOSYS)
+		ops->process_vm_enosys = true;
+	else if (err == EPERM)
+		pinfp->flags |= FLAG_VM_RW_EPERM;
+}
+
+int getdata(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+	    unsigned long addr, void *dst, size_t len)
+{
+	if (ops == NULL || pinfp == NULL || addr == 0 || dst == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
 	if (len == 0)
 		return 0;
 
-	if (process_vm_rw_enabled) {
+	if (!ops->process_vm_enosys && !(pinfp->flags & FLAG_VM_RW_EPERM)) {
 		struct iovec local_iov = {.iov_base = dst, .iov_len = len};
 		struct iovec remote_iov = {.iov_base = (void *)addr, .iov_len = len};
-		ssize_t n = process_vm_readv(child, &local_iov, 1, &remote_iov, 1, 0);
+		ssize_t n = process_vm_readv(pinfp->pid, &local_iov, 1,
+					     &remote_iov, 1, 0);
 
 		if (n == (ssize_t)len)
 			return 0;
@@ -350,43 +360,54 @@ int getdata(pid_t child, unsigned long addr, void *dst, size_t len)
 		}
 		if (errno == ESRCH || errno == EFAULT)
 			return -1;
-		if (errno == ENOSYS || errno == EPERM)
-			process_vm_rw_enabled = 0;
+		record_process_vm_errno(ops, pinfp, errno);
 	}
-	return getdata_ptrace(child, addr, dst, len);
+	return getdata_ptrace(pinfp->pid, addr, dst, len);
 }
 
-ssize_t getdata_partial(pid_t child, unsigned long addr, void *dst, size_t len)
+ssize_t getdata_partial(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+			unsigned long addr, void *dst, size_t len)
 {
-	if (addr == 0 || dst == NULL || len == 0) {
+	if (ops == NULL || pinfp == NULL || addr == 0 || dst == NULL || len == 0) {
 		errno = EINVAL;
 		return -1;
 	}
-	if (!process_vm_rw_enabled) {
+	if (ops->process_vm_enosys) {
 		errno = ENOSYS;
+		return -1;
+	}
+	if (pinfp->flags & FLAG_VM_RW_EPERM) {
+		errno = EPERM;
 		return -1;
 	}
 	struct iovec local_iov = {.iov_base = dst, .iov_len = len};
 	struct iovec remote_iov = {.iov_base = (void *)addr, .iov_len = len};
-	ssize_t n = process_vm_readv(child, &local_iov, 1, &remote_iov, 1, 0);
+	ssize_t n = process_vm_readv(pinfp->pid, &local_iov, 1, &remote_iov, 1, 0);
 
-	if (n < 0 && (errno == ENOSYS || errno == EPERM))
-		process_vm_rw_enabled = 0;
+	if (n < 0)
+		record_process_vm_errno(ops, pinfp, errno);
 	return n;
 }
 
-int getdata_iov(pid_t child, const struct iovec *local_iov,
+int getdata_iov(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+		const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len)
 {
-	if (!process_vm_rw_enabled) {
-		errno = ENOSYS;
-		return -1;
-	}
-	if (local_iov == NULL || remote_iov == NULL || iovcnt == 0 || total_len == 0) {
+	if (ops == NULL || pinfp == NULL ||
+	    local_iov == NULL || remote_iov == NULL ||
+	    iovcnt == 0 || total_len == 0) {
 		errno = EINVAL;
 		return -1;
 	}
-	ssize_t n = process_vm_readv(child, local_iov, (unsigned long)iovcnt,
+	if (ops->process_vm_enosys) {
+		errno = ENOSYS;
+		return -1;
+	}
+	if (pinfp->flags & FLAG_VM_RW_EPERM) {
+		errno = EPERM;
+		return -1;
+	}
+	ssize_t n = process_vm_readv(pinfp->pid, local_iov, (unsigned long)iovcnt,
 				     remote_iov, (unsigned long)iovcnt, 0);
 	if (n == (ssize_t)total_len)
 		return 0;
@@ -394,51 +415,58 @@ int getdata_iov(pid_t child, const struct iovec *local_iov,
 		errno = EFAULT;
 		return -1;
 	}
-	if (errno == ENOSYS || errno == EPERM)
-		process_vm_rw_enabled = 0;
+	record_process_vm_errno(ops, pinfp, errno);
 	return -1;
 }
 
-int putdata(pid_t child, unsigned long addr, const void *src, size_t len)
+int putdata(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+	    unsigned long addr, const void *src, size_t len)
 {
-	if (addr == 0 || src == NULL) {
+	if (ops == NULL || pinfp == NULL || addr == 0 || src == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
 	if (len == 0)
 		return 0;
 
-	if (process_vm_rw_enabled) {
+	if (!ops->process_vm_enosys && !(pinfp->flags & FLAG_VM_RW_EPERM)) {
 		struct iovec local_iov = {.iov_base = (void *)src, .iov_len = len};
 		struct iovec remote_iov = {.iov_base = (void *)addr, .iov_len = len};
-		ssize_t n = process_vm_writev(child, &local_iov, 1, &remote_iov, 1, 0);
+		ssize_t n = process_vm_writev(pinfp->pid, &local_iov, 1,
+					      &remote_iov, 1, 0);
 
 		if (n == (ssize_t)len)
 			return 0;
 		if (n < 0) {
 			if (errno == ESRCH)
 				return -1;
-			if (errno == ENOSYS || errno == EPERM)
-				process_vm_rw_enabled = 0;
+			record_process_vm_errno(ops, pinfp, errno);
 		}
 		/* Fall back to PTRACE_POKEDATA on EFAULT/short write so
 		 * read-only (.rodata) private pages still work via FOLL_FORCE. */
 	}
-	return putdata_ptrace(child, addr, src, len);
+	return putdata_ptrace(pinfp->pid, addr, src, len);
 }
 
-int putdata_iov(pid_t child, const struct iovec *local_iov,
+int putdata_iov(struct ptrace_ops_state *ops, struct proc_info *pinfp,
+		const struct iovec *local_iov,
 		const struct iovec *remote_iov, size_t iovcnt, size_t total_len)
 {
-	if (!process_vm_rw_enabled) {
-		errno = ENOSYS;
-		return -1;
-	}
-	if (local_iov == NULL || remote_iov == NULL || iovcnt == 0 || total_len == 0) {
+	if (ops == NULL || pinfp == NULL ||
+	    local_iov == NULL || remote_iov == NULL ||
+	    iovcnt == 0 || total_len == 0) {
 		errno = EINVAL;
 		return -1;
 	}
-	ssize_t n = process_vm_writev(child, local_iov, (unsigned long)iovcnt,
+	if (ops->process_vm_enosys) {
+		errno = ENOSYS;
+		return -1;
+	}
+	if (pinfp->flags & FLAG_VM_RW_EPERM) {
+		errno = EPERM;
+		return -1;
+	}
+	ssize_t n = process_vm_writev(pinfp->pid, local_iov, (unsigned long)iovcnt,
 				      remote_iov, (unsigned long)iovcnt, 0);
 	if (n == (ssize_t)total_len)
 		return 0;
@@ -446,7 +474,6 @@ int putdata_iov(pid_t child, const struct iovec *local_iov,
 		errno = EFAULT;
 		return -1;
 	}
-	if (errno == ENOSYS || errno == EPERM)
-		process_vm_rw_enabled = 0;
+	record_process_vm_errno(ops, pinfp, errno);
 	return -1;
 }

@@ -67,40 +67,11 @@ extern void mgraftcp_finish_udp_use(uint32_t token, int accepted);
 
 static const uint16_t DEFAULT_LOCAL_PORT = 2233;
 
-static uint16_t LOCAL_PROXY_PORT;
-static uint16_t DNS_PROXY_PORT;
-static uint16_t DNS_PROXY_PORT6;
-static uint16_t UDP_PROXY_PORT;
-
-static bool IGNORE_LOCAL = true;
-static cidr_trie_t *BLACKLIST_IP = NULL;
-static cidr_trie_t *WHITELIST_IP = NULL;
-
-static uid_t run_uid;
-static gid_t run_gid;
-static gid_t *run_groups;
-static int run_group_count;
-
-static int exit_code = 0;
-static pid_t root_pid = -1;
-static int startup_fd = -1;
-
-struct tracee_queue {
-	struct proc_info *head;
-	struct proc_info *tail;
+static struct tracer_ctx g_tracer = {
+	.ignore_local = true,
+	.root_pid = -1,
+	.startup_fd = -1,
 };
-
-static struct tracee_queue creators;
-static struct tracee_queue waiting_children;
-static uint64_t creation_seq;
-
-/* Only used when a child dies before its creator reports its PID. */
-struct reaped_child {
-	pid_t pid;
-	uint64_t creation_seq;
-	struct reaped_child *next;
-};
-static struct reaped_child *reaped_children;
 
 static void child_write_str(const char *s)
 {
@@ -158,18 +129,20 @@ static bool is_loopback4(uint32_t ip)
 	return (ntohl(ip) & 0xff000000U) == 0x7f000000U;
 }
 
-static bool is_internal_proxy_endpoint4(const struct sockaddr_in *sa,
+static bool is_internal_proxy_endpoint4(const struct tracer_ctx *ctx,
+					const struct sockaddr_in *sa,
 					bool stream)
 {
 	if (!is_loopback4(sa->sin_addr.s_addr) && sa->sin_addr.s_addr != 0)
 		return false;
 	if (stream)
-		return port_matches(sa->sin_port, LOCAL_PROXY_PORT);
-	return port_matches(sa->sin_port, DNS_PROXY_PORT) ||
-	       port_matches(sa->sin_port, UDP_PROXY_PORT);
+		return port_matches(sa->sin_port, ctx->local_port);
+	return port_matches(sa->sin_port, ctx->dns_port) ||
+	       port_matches(sa->sin_port, ctx->udp_port);
 }
 
-static bool is_internal_proxy_endpoint6(const struct sockaddr_in6 *sa6,
+static bool is_internal_proxy_endpoint6(const struct tracer_ctx *ctx,
+					const struct sockaddr_in6 *sa6,
 					bool stream)
 {
 	const struct in6_addr *addr = &sa6->sin6_addr;
@@ -177,17 +150,17 @@ static bool is_internal_proxy_endpoint6(const struct sockaddr_in6 *sa6,
 
 	if (IN6_IS_ADDR_LOOPBACK(addr) || IN6_IS_ADDR_UNSPECIFIED(addr)) {
 		if (stream)
-			return port_matches(sa6->sin6_port, LOCAL_PROXY_PORT);
-		return port_matches(sa6->sin6_port, DNS_PROXY_PORT6);
+			return port_matches(sa6->sin6_port, ctx->local_port);
+		return port_matches(sa6->sin6_port, ctx->dns6_port);
 	}
 	if (IN6_IS_ADDR_V4MAPPED(addr)) {
 		memcpy(&mapped4, addr->s6_addr + 12, sizeof(mapped4));
 		if (!is_loopback4(mapped4) && mapped4 != 0)
 			return false;
 		if (stream)
-			return port_matches(sa6->sin6_port, LOCAL_PROXY_PORT);
-		return port_matches(sa6->sin6_port, DNS_PROXY_PORT) ||
-		       port_matches(sa6->sin6_port, UDP_PROXY_PORT);
+			return port_matches(sa6->sin6_port, ctx->local_port);
+		return port_matches(sa6->sin6_port, ctx->dns_port) ||
+		       port_matches(sa6->sin6_port, ctx->udp_port);
 	}
 	return false;
 }
@@ -223,8 +196,8 @@ static void build_dns_sockaddr6(struct sockaddr_in6 *sa6, uint16_t port)
 	sa6->sin6_addr.s6_addr[15] = 1;
 }
 
-static bool ip4_is_ignore(uint32_t ip);
-static bool ip6_is_ignore(const uint8_t *ip);
+static bool ip4_is_ignore(const struct tracer_ctx *ctx, uint32_t ip);
+static bool ip6_is_ignore(const struct tracer_ctx *ctx, const uint8_t *ip);
 
 union inet_sockaddr {
 	struct sockaddr_in v4;
@@ -247,24 +220,25 @@ struct dest_endpoint {
  * ::ffff:127.0.0.1 on DNS_PROXY_PORT.
  * Invariant (enforced by client_prepare): DNS_PROXY_PORT6 != 0 implies
  * DNS_PROXY_PORT != 0. */
-static size_t build_dns_rewrite_sockaddr(const struct dest_endpoint *dest,
+static size_t build_dns_rewrite_sockaddr(const struct tracer_ctx *ctx,
+					 const struct dest_endpoint *dest,
 					 union inet_sockaddr *out)
 {
-	if (DNS_PROXY_PORT == 0 || dest->port != 53)
+	if (ctx->dns_port == 0 || dest->port != 53)
 		return 0;
 	if (dest->family == AF_INET) {
 		build_loopback_sockaddr4(&out->v4, INADDR_LOOPBACK,
-					 DNS_PROXY_PORT);
+					 ctx->dns_port);
 		return sizeof(out->v4);
 	}
 	if (dest->family != AF_INET6)
 		return 0;
-	if (DNS_PROXY_PORT6 != 0 &&
+	if (ctx->dns6_port != 0 &&
 	    !IN6_IS_ADDR_V4MAPPED(&dest->sa.v6.sin6_addr))
-		build_dns_sockaddr6(&out->v6, DNS_PROXY_PORT6);
+		build_dns_sockaddr6(&out->v6, ctx->dns6_port);
 	else
 		build_loopback_sockaddr6(&out->v6, INADDR_LOOPBACK,
-					 DNS_PROXY_PORT);
+					 ctx->dns_port);
 	return sizeof(out->v6);
 }
 
@@ -304,7 +278,8 @@ static bool parse_dest_endpoint_buf(struct dest_endpoint *out, size_t read_len)
 }
 
 /* read_dest_endpoint reads a sockaddr in a single memory operation. */
-static bool read_dest_endpoint(pid_t pid, unsigned long addr, int addrlen,
+static bool read_dest_endpoint(struct tracer_ctx *ctx, struct proc_info *pinfp,
+			       unsigned long addr, int addrlen,
 			       struct dest_endpoint *out)
 {
 	size_t read_len;
@@ -314,7 +289,7 @@ static bool read_dest_endpoint(pid_t pid, unsigned long addr, int addrlen,
 		return false;
 	read_len = addrlen >= (int)sizeof(out->sa.v6) ?
 		   sizeof(out->sa.v6) : sizeof(out->sa.v4);
-	if (getdata(pid, addr, &out->sa, read_len) < 0)
+	if (getdata(&ctx->ops, pinfp, addr, &out->sa, read_len) < 0)
 		return false;
 
 	return parse_dest_endpoint_buf(out, read_len);
@@ -324,20 +299,22 @@ static bool read_dest_endpoint(pid_t pid, unsigned long addr, int addrlen,
  * loopback proxy listeners we just installed, so we don't recurse into
  * ourselves.
  */
-static bool dest_is_internal_proxy(const struct dest_endpoint *dest, bool stream)
+static bool dest_is_internal_proxy(const struct tracer_ctx *ctx,
+				   const struct dest_endpoint *dest, bool stream)
 {
 	if (dest->family == AF_INET)
-		return is_internal_proxy_endpoint4(&dest->sa.v4, stream);
-	return is_internal_proxy_endpoint6(&dest->sa.v6, stream);
+		return is_internal_proxy_endpoint4(ctx, &dest->sa.v4, stream);
+	return is_internal_proxy_endpoint6(ctx, &dest->sa.v6, stream);
 }
 
 /* Returns the loopback token when dest addresses the embedded generic UDP
  * proxy listener, or 0 otherwise. */
-static uint32_t dest_internal_udp_token(const struct dest_endpoint *dest)
+static uint32_t dest_internal_udp_token(const struct tracer_ctx *ctx,
+					const struct dest_endpoint *dest)
 {
 	uint32_t raw;
 
-	if (UDP_PROXY_PORT == 0 || dest->port != UDP_PROXY_PORT)
+	if (ctx->udp_port == 0 || dest->port != ctx->udp_port)
 		return 0;
 	if (dest->family == AF_INET) {
 		raw = dest->sa.v4.sin_addr.s_addr;
@@ -353,17 +330,19 @@ static uint32_t dest_internal_udp_token(const struct dest_endpoint *dest)
 /* dest_is_in_ignore_list reports whether dest's address is on the user-supplied
  * blacklist or outside the user-supplied whitelist.
  */
-static bool dest_is_in_ignore_list(const struct dest_endpoint *dest)
+static bool dest_is_in_ignore_list(const struct tracer_ctx *ctx,
+				   const struct dest_endpoint *dest)
 {
 	if (dest->family == AF_INET)
-		return ip4_is_ignore(dest->sa.v4.sin_addr.s_addr);
-	return ip6_is_ignore(dest->sa.v6.sin6_addr.s6_addr);
+		return ip4_is_ignore(ctx, dest->sa.v4.sin_addr.s_addr);
+	return ip6_is_ignore(ctx, dest->sa.v6.sin6_addr.s6_addr);
 }
 
 /* write_loopback_token rewrites the tracee's destination sockaddr at addr to
  * point at the loopback token.
  */
-static bool write_loopback_token(pid_t pid, unsigned long addr,
+static bool write_loopback_token(struct tracer_ctx *ctx, struct proc_info *pinfp,
+				 unsigned long addr,
 				 const struct dest_endpoint *dest,
 				 uint32_t token, uint16_t loopback_port)
 {
@@ -373,7 +352,7 @@ static bool write_loopback_token(pid_t pid, unsigned long addr,
 		build_loopback_sockaddr4(&proxy_sa.v4, token, loopback_port);
 	else
 		build_loopback_sockaddr6(&proxy_sa.v6, token, loopback_port);
-	return putdata(pid, addr, &proxy_sa, (size_t)dest->len) == 0;
+	return putdata(&ctx->ops, pinfp, addr, &proxy_sa, (size_t)dest->len) == 0;
 }
 
 static int load_ip_file(const char *path, cidr_trie_t **trie)
@@ -424,21 +403,21 @@ static int load_ip_file(const char *path, cidr_trie_t **trie)
 	return 0;
 }
 
-static bool ip4_is_ignore(uint32_t ip)
+static bool ip4_is_ignore(const struct tracer_ctx *ctx, uint32_t ip)
 {
 	uint32_t host_ip = ntohl(ip);
 
-	if (IGNORE_LOCAL &&
+	if (ctx->ignore_local &&
 	    ((host_ip & 0xff000000U) == 0x7f000000U || host_ip == 0))
 		return true;
-	if (BLACKLIST_IP && cidr4_trie_lookup(BLACKLIST_IP, host_ip))
+	if (ctx->blacklist_ip && cidr4_trie_lookup(ctx->blacklist_ip, host_ip))
 		return true;
-	if (WHITELIST_IP && !cidr4_trie_lookup(WHITELIST_IP, host_ip))
+	if (ctx->whitelist_ip && !cidr4_trie_lookup(ctx->whitelist_ip, host_ip))
 		return true;
 	return false;
 }
 
-static bool ip6_is_ignore(const uint8_t *ip)
+static bool ip6_is_ignore(const struct tracer_ctx *ctx, const uint8_t *ip)
 {
 	struct in6_addr addr;
 
@@ -448,25 +427,25 @@ static bool ip6_is_ignore(const uint8_t *ip)
 
 		memcpy(&v4, ip + 12, sizeof(v4));
 		host_v4 = ntohl(v4);
-		if (IGNORE_LOCAL &&
+		if (ctx->ignore_local &&
 		    ((host_v4 & 0xff000000U) == 0x7f000000U || host_v4 == 0))
 			return true;
-		if (BLACKLIST_IP &&
-		    (cidr4_trie_lookup(BLACKLIST_IP, host_v4) ||
-		     cidr6_trie_lookup(BLACKLIST_IP, ip)))
+		if (ctx->blacklist_ip &&
+		    (cidr4_trie_lookup(ctx->blacklist_ip, host_v4) ||
+		     cidr6_trie_lookup(ctx->blacklist_ip, ip)))
 			return true;
-		if (WHITELIST_IP &&
-		    !(cidr4_trie_lookup(WHITELIST_IP, host_v4) ||
-		      cidr6_trie_lookup(WHITELIST_IP, ip)))
+		if (ctx->whitelist_ip &&
+		    !(cidr4_trie_lookup(ctx->whitelist_ip, host_v4) ||
+		      cidr6_trie_lookup(ctx->whitelist_ip, ip)))
 			return true;
 		return false;
 	}
-	if (IGNORE_LOCAL &&
+	if (ctx->ignore_local &&
 	    (IN6_IS_ADDR_LOOPBACK(&addr) || IN6_IS_ADDR_UNSPECIFIED(&addr)))
 		return true;
-	if (BLACKLIST_IP && cidr6_trie_lookup(BLACKLIST_IP, ip))
+	if (ctx->blacklist_ip && cidr6_trie_lookup(ctx->blacklist_ip, ip))
 		return true;
-	if (WHITELIST_IP && !cidr6_trie_lookup(WHITELIST_IP, ip))
+	if (ctx->whitelist_ip && !cidr6_trie_lookup(ctx->whitelist_ip, ip))
 		return true;
 	return false;
 }
@@ -810,11 +789,11 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 	return b->len;
 }
 
-static void install_seccomp(void)
+static void install_seccomp(const struct tracer_ctx *ctx)
 {
 	struct bpf_builder builder;
-	unsigned int len = build_seccomp_filter(&builder, DNS_PROXY_PORT != 0,
-						UDP_PROXY_PORT != 0);
+	unsigned int len = build_seccomp_filter(&builder, ctx->dns_port != 0,
+						ctx->udp_port != 0);
 	if (len == 0) {
 		errno = EINVAL;
 		child_die_errno("build_seccomp_filter");
@@ -843,7 +822,8 @@ static void install_seccomp(void)
 }
 #endif
 
-static void socket_pre_handle(struct proc_info *pinfp,
+static void socket_pre_handle(const struct tracer_ctx *ctx,
+			      struct proc_info *pinfp,
 			      const struct syscall_entry_info *info)
 {
 #ifndef ENABLE_SECCOMP_BPF
@@ -861,7 +841,7 @@ static void socket_pre_handle(struct proc_info *pinfp,
 	if (socket_type == SOCK_DGRAM) {
 		int protocol;
 
-		if (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0)
+		if (ctx->dns_port == 0 && ctx->udp_port == 0)
 			return;
 
 		protocol = (int)info->args[2];
@@ -892,16 +872,6 @@ static void save_pending_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	if (len > 0)
 		memcpy(pinfp->pending.sockaddr.data, sockaddr, len);
 }
-
-/* Direct-mapped cache of permanently pinned UDP routes (valid until tracer exit). */
-#define PINNED_UDP_CACHE_SIZE 64U
-struct pinned_udp_entry {
-	uint32_t token;
-	sa_family_t family;
-	uint16_t port;
-	uint8_t ip[16];
-};
-static struct pinned_udp_entry pinned_udp_cache[PINNED_UDP_CACHE_SIZE];
 
 static unsigned int pinned_udp_slot(sa_family_t family, const void *ip,
 				    uint16_t port)
@@ -938,22 +908,24 @@ static void canonical_dest_key(const struct dest_endpoint *dest,
 	*iplen_out = dest->family == AF_INET ? 4 : 16;
 }
 
-static uint32_t lookup_pinned_udp_cache(const struct dest_endpoint *dest)
+static uint32_t lookup_pinned_udp_cache(const struct tracer_ctx *ctx,
+					const struct dest_endpoint *dest)
 {
 	sa_family_t family;
 	const void *ip;
 	size_t iplen;
-	struct pinned_udp_entry *e;
+	const struct pinned_udp_entry *e;
 
 	canonical_dest_key(dest, &family, &ip, &iplen);
-	e = &pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
+	e = &ctx->pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
 	if (e->token != 0 && e->family == family &&
 	    e->port == dest->port && memcmp(e->ip, ip, iplen) == 0)
 		return e->token;
 	return 0;
 }
 
-static void store_pinned_udp_cache(const struct dest_endpoint *dest,
+static void store_pinned_udp_cache(struct tracer_ctx *ctx,
+				   const struct dest_endpoint *dest,
 				   uint32_t token)
 {
 	sa_family_t family;
@@ -962,7 +934,7 @@ static void store_pinned_udp_cache(const struct dest_endpoint *dest,
 	struct pinned_udp_entry *e;
 
 	canonical_dest_key(dest, &family, &ip, &iplen);
-	e = &pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
+	e = &ctx->pinned_udp_cache[pinned_udp_slot(family, ip, dest->port)];
 	e->family = family;
 	e->port = dest->port;
 	memset(e->ip, 0, sizeof(e->ip));
@@ -989,7 +961,8 @@ static bool dest_endpoint_equal(const struct dest_endpoint *a,
  * UDP route token on syscall exit. DNS rewrites are always left in place so
  * concurrent or retrying resolvers keep matching the proxy peer address.
  */
-static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
+static bool rewrite_udp_sockaddr(struct tracer_ctx *ctx,
+				 struct proc_info *pinfp, unsigned long addr,
 				 int addrlen, bool may_retain_dest,
 				 struct saved_sockaddr *saved_out)
 {
@@ -1001,15 +974,15 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	bool no_finish;
 	bool rewritten;
 
-	if (pinfp == NULL || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0) ||
+	if (pinfp == NULL || (ctx->dns_port == 0 && ctx->udp_port == 0) ||
 	    addr == 0)
 		return false;
-	if (!read_dest_endpoint(pinfp->pid, addr, addrlen, &dest))
+	if (!read_dest_endpoint(ctx, pinfp, addr, addrlen, &dest))
 		return false;
-	if (dest_is_internal_proxy(&dest, false)) {
+	if (dest_is_internal_proxy(ctx, &dest, false)) {
 		if (!may_retain_dest)
 			return false;
-		loopback_token = dest_internal_udp_token(&dest);
+		loopback_token = dest_internal_udp_token(ctx, &dest);
 		if (loopback_token == 0 ||
 		    !mgraftcp_start_exposed_udp_use(loopback_token))
 			return false;
@@ -1020,17 +993,17 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 		return true;
 	}
 
-	dns_len = build_dns_rewrite_sockaddr(&dest, &dns_sa);
+	dns_len = build_dns_rewrite_sockaddr(ctx, &dest, &dns_sa);
 	if (dns_len != 0) {
-		if (putdata(pinfp->pid, addr, &dns_sa, dns_len) < 0)
+		if (putdata(&ctx->ops, pinfp, addr, &dns_sa, dns_len) < 0)
 			fprintf(stderr, "graftcp rewrite DNS UDP failed\n");
 		return false;
 	}
 
-	if (UDP_PROXY_PORT == 0 || dest_is_in_ignore_list(&dest))
+	if (ctx->udp_port == 0 || dest_is_in_ignore_list(ctx, &dest))
 		return false;
 
-	loopback_token = lookup_pinned_udp_cache(&dest);
+	loopback_token = lookup_pinned_udp_cache(ctx, &dest);
 	if (loopback_token != 0) {
 		no_finish = true;
 	} else {
@@ -1044,11 +1017,11 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 			return false;
 		}
 		if (reserved & UDP_RESERVE_PINNED)
-			store_pinned_udp_cache(&dest, loopback_token);
+			store_pinned_udp_cache(ctx, &dest, loopback_token);
 		no_finish = (reserved & UDP_RESERVE_NO_FINISH) != 0;
 	}
-	rewritten = write_loopback_token(pinfp->pid, addr, &dest,
-					 loopback_token, UDP_PROXY_PORT);
+	rewritten = write_loopback_token(ctx, pinfp, addr, &dest,
+					 loopback_token, ctx->udp_port);
 	if (!rewritten) {
 		char ipbuf[INET6_ADDRSTRLEN];
 		fprintf(stderr, "graftcp rewrite UDP failed for %s:%d\n",
@@ -1074,7 +1047,8 @@ static bool rewrite_udp_sockaddr(struct proc_info *pinfp, unsigned long addr,
 	return true;
 }
 
-static void tcp_connect_pre_handle(struct proc_info *pinfp,
+static void tcp_connect_pre_handle(struct tracer_ctx *ctx,
+				   struct proc_info *pinfp,
 				   const struct syscall_entry_info *info)
 {
 	unsigned long addr = info->args[1];
@@ -1082,11 +1056,11 @@ static void tcp_connect_pre_handle(struct proc_info *pinfp,
 	struct dest_endpoint dest;
 	uint32_t loopback_token;
 
-	if (!read_dest_endpoint(pinfp->pid, addr, addrlen, &dest))
+	if (!read_dest_endpoint(ctx, pinfp, addr, addrlen, &dest))
 		return;
-	if (dest_is_internal_proxy(&dest, true))
+	if (dest_is_internal_proxy(ctx, &dest, true))
 		return;
-	if (dest_is_in_ignore_list(&dest))
+	if (dest_is_in_ignore_list(ctx, &dest))
 		return;
 
 	loopback_token = mgraftcp_register_connect(dest.family, dest_raw_ip(&dest),
@@ -1097,8 +1071,8 @@ static void tcp_connect_pre_handle(struct proc_info *pinfp,
 			format_dest_ip(&dest, ipbuf), dest.port);
 		return;
 	}
-	if (!write_loopback_token(pinfp->pid, addr, &dest, loopback_token,
-				  LOCAL_PROXY_PORT)) {
+	if (!write_loopback_token(ctx, pinfp, addr, &dest, loopback_token,
+				  ctx->local_port)) {
 		char ipbuf[INET6_ADDRSTRLEN];
 		fprintf(stderr, "graftcp rewrite connect failed for %s:%d\n",
 			format_dest_ip(&dest, ipbuf), dest.port);
@@ -1108,7 +1082,8 @@ static void tcp_connect_pre_handle(struct proc_info *pinfp,
 	save_pending_sockaddr(pinfp, addr, &dest.sa, (size_t)dest.len, 0);
 }
 
-static void connect_pre_handle(struct proc_info *pinfp,
+static void connect_pre_handle(struct tracer_ctx *ctx,
+			       struct proc_info *pinfp,
 			       const struct syscall_entry_info *info)
 {
 	int socket_fd = (int)info->args[0];
@@ -1120,13 +1095,13 @@ static void connect_pre_handle(struct proc_info *pinfp,
 		return;
 	sock_type = sock->type & SOCK_TYPE_MASK;
 	if (sock_type == SOCK_STREAM) {
-		tcp_connect_pre_handle(pinfp, info);
+		tcp_connect_pre_handle(ctx, pinfp, info);
 		return;
 	}
 	if (sock_type != SOCK_DGRAM)
 		return;
 
-	if (rewrite_udp_sockaddr(pinfp, info->args[1], (int)info->args[2],
+	if (rewrite_udp_sockaddr(ctx, pinfp, info->args[1], (int)info->args[2],
 				 true, &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
@@ -1138,7 +1113,8 @@ static bool udp_send_may_retain_dest(const struct tracked_socket *sock,
 	return (flags & MSG_MORE) != 0 || tracked_socket_may_cork(sock);
 }
 
-static void sendto_pre_handle(struct proc_info *pinfp,
+static void sendto_pre_handle(struct tracer_ctx *ctx,
+			      struct proc_info *pinfp,
 			      const struct syscall_entry_info *info)
 {
 	int socket_fd = (int)info->args[0];
@@ -1147,14 +1123,15 @@ static void sendto_pre_handle(struct proc_info *pinfp,
 
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
-	if (rewrite_udp_sockaddr(pinfp, info->args[4], (int)info->args[5],
+	if (rewrite_udp_sockaddr(ctx, pinfp, info->args[4], (int)info->args[5],
 				 udp_send_may_retain_dest(sock, info->args[3]),
 				 &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
 				      saved.token);
 }
 
-static void sendmsg_pre_handle(struct proc_info *pinfp,
+static void sendmsg_pre_handle(struct tracer_ctx *ctx,
+			       struct proc_info *pinfp,
 			       const struct syscall_entry_info *info)
 {
 	int socket_fd = (int)info->args[0];
@@ -1166,13 +1143,13 @@ static void sendmsg_pre_handle(struct proc_info *pinfp,
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM ||
 	    msg_addr == 0)
 		return;
-	if (getdata(pinfp->pid, msg_addr, &msg,
+	if (getdata(&ctx->ops, pinfp, msg_addr, &msg,
 		    offsetof(struct msghdr, msg_namelen) +
 		    sizeof(msg.msg_namelen)) < 0)
 		return;
 	if (msg.msg_name == NULL)
 		return;
-	if (rewrite_udp_sockaddr(pinfp, (unsigned long)msg.msg_name,
+	if (rewrite_udp_sockaddr(ctx, pinfp, (unsigned long)msg.msg_name,
 				 (int)msg.msg_namelen,
 				 udp_send_may_retain_dest(sock, info->args[2]),
 				 &saved))
@@ -1181,8 +1158,8 @@ static void sendmsg_pre_handle(struct proc_info *pinfp,
 }
 
 /* Settle a sendmmsg batch. The kernel may hold the first `keep` messages. */
-static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep,
-			     bool restore)
+static void finish_udp_batch(struct tracer_ctx *ctx, struct proc_info *pinfp,
+			     unsigned int keep, bool restore)
 {
 	unsigned int remaining = pinfp->batch_restore_count;
 
@@ -1219,13 +1196,13 @@ static void finish_udp_batch(struct proc_info *pinfp, unsigned int keep,
 			}
 			if (niov == 0 ||
 			    (niov > 1 &&
-			     putdata_iov(pinfp->pid, local_iov,
+			     putdata_iov(&ctx->ops, pinfp, local_iov,
 					 remote_iov, niov, total) == 0)) {
 				pos -= chunk;
 				continue;
 			}
 			for (unsigned int k = 0; k < niov; k++) {
-				if (putdata(pinfp->pid,
+				if (putdata(&ctx->ops, pinfp,
 					    (unsigned long)remote_iov[k].iov_base,
 					    local_iov[k].iov_base,
 					    local_iov[k].iov_len) < 0) {
@@ -1275,7 +1252,8 @@ static void append_batch_restore(struct proc_info *pinfp,
 /* Batch-rewrite a non-overlapping chunk of sendmmsg destinations in 2 syscalls
  * (1 process_vm_readv + 1 process_vm_writev). Returns false to fall back to
  * sequential handling if buffers overlap or any batch VM operation fails. */
-static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
+static bool try_batch_rewrite_sendmmsg(struct tracer_ctx *ctx,
+				       struct proc_info *pinfp,
 				       const struct mmsghdr *msgs,
 				       unsigned int n,
 				       unsigned int base_index,
@@ -1290,7 +1268,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	size_t read_total = 0;
 	unsigned int ncand = 0;
 
-	if (n <= 1 || (DNS_PROXY_PORT == 0 && UDP_PROXY_PORT == 0))
+	if (n <= 1 || (ctx->dns_port == 0 && ctx->udp_port == 0))
 		return false;
 
 	for (unsigned int k = 0; k < n; k++) {
@@ -1333,9 +1311,9 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	if (ncand == 0)
 		return true;
 	if (ncand == 1) {
-		if (getdata(pinfp->pid, addrs[0], &dests[0].sa, read_lens[0]) < 0)
+		if (getdata(&ctx->ops, pinfp, addrs[0], &dests[0].sa, read_lens[0]) < 0)
 			return false;
-	} else if (getdata_iov(pinfp->pid, read_local, read_remote, ncand,
+	} else if (getdata_iov(&ctx->ops, pinfp, read_local, read_remote, ncand,
 			       read_total) < 0) {
 		return false;
 	}
@@ -1361,9 +1339,9 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 
 		if (!parse_dest_endpoint_buf(dest, read_lens[c]))
 			continue;
-		if (dest_is_internal_proxy(dest, false)) {
+		if (dest_is_internal_proxy(ctx, dest, false)) {
 			if (may_retain) {
-				uint32_t tok = dest_internal_udp_token(dest);
+				uint32_t tok = dest_internal_udp_token(ctx, dest);
 				if (tok != 0 && tok != last_exposed_token) {
 					last_exposed_token = tok;
 					if (mgraftcp_start_exposed_udp_use(tok)) {
@@ -1378,7 +1356,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 			continue;
 		}
 
-		dns_len = build_dns_rewrite_sockaddr(dest, &rewritten_sa[nwrite]);
+		dns_len = build_dns_rewrite_sockaddr(ctx, dest, &rewritten_sa[nwrite]);
 		if (dns_len != 0) {
 			write_local[nwrite].iov_base = &rewritten_sa[nwrite];
 			write_local[nwrite].iov_len = dns_len;
@@ -1391,7 +1369,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 			nwrite++;
 			continue;
 		}
-		if (UDP_PROXY_PORT == 0 || dest_is_in_ignore_list(dest))
+		if (ctx->udp_port == 0 || dest_is_in_ignore_list(ctx, dest))
 			continue;
 
 		uint32_t token = 0;
@@ -1401,7 +1379,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		    dest_endpoint_equal(dest, &last_dest)) {
 			token = last_token;
 			no_finish = true;
-		} else if ((token = lookup_pinned_udp_cache(dest)) != 0) {
+		} else if ((token = lookup_pinned_udp_cache(ctx, dest)) != 0) {
 			no_finish = true;
 		} else {
 			uint64_t reserved = mgraftcp_reserve_udp(
@@ -1415,7 +1393,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 				continue;
 			}
 			if (reserved & UDP_RESERVE_PINNED)
-				store_pinned_udp_cache(dest, token);
+				store_pinned_udp_cache(ctx, dest, token);
 			no_finish = (reserved & UDP_RESERVE_NO_FINISH) != 0;
 			if (!may_retain && no_finish) {
 				last_dest = *dest;
@@ -1427,10 +1405,10 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 
 		if (dest->family == AF_INET)
 			build_loopback_sockaddr4(&rewritten_sa[nwrite].v4, token,
-						 UDP_PROXY_PORT);
+						 ctx->udp_port);
 		else
 			build_loopback_sockaddr6(&rewritten_sa[nwrite].v6, token,
-						 UDP_PROXY_PORT);
+						 ctx->udp_port);
 		write_local[nwrite].iov_base = &rewritten_sa[nwrite];
 		write_local[nwrite].iov_len = (size_t)dest->len;
 		write_remote[nwrite].iov_base = (void *)addrs[c];
@@ -1451,7 +1429,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 		return true;
 
 	if (nwrite > 1 &&
-	    putdata_iov(pinfp->pid, write_local, write_remote, nwrite, write_total) == 0) {
+	    putdata_iov(&ctx->ops, pinfp, write_local, write_remote, nwrite, write_total) == 0) {
 		for (unsigned int w = 0; w < nwrite; w++) {
 			if (finish_tokens[w] != 0) {
 				if (finish_retained[w])
@@ -1470,7 +1448,7 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	bool tracee_gone = false;
 	for (unsigned int w = 0; w < nwrite; w++) {
 		bool ok = !tracee_gone &&
-			  putdata(pinfp->pid,
+			  putdata(&ctx->ops, pinfp,
 				  (unsigned long)write_remote[w].iov_base,
 				  write_local[w].iov_base,
 				  write_local[w].iov_len) == 0;
@@ -1500,7 +1478,8 @@ static bool try_batch_rewrite_sendmmsg(struct proc_info *pinfp,
 	return true;
 }
 
-static void sendmmsg_pre_handle(struct proc_info *pinfp,
+static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
+				struct proc_info *pinfp,
 				const struct syscall_entry_info *info)
 {
 	int fd = (int)info->args[0];
@@ -1540,7 +1519,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 		if (chunk > 1) {
 			size_t want_bytes = (size_t)chunk * sizeof(struct mmsghdr);
 
-			got = getdata_partial(pinfp->pid, addr, chunk_msgs, want_bytes);
+			got = getdata_partial(&ctx->ops, pinfp, addr, chunk_msgs, want_bytes);
 			if (got >= 0) {
 				bulk_have = (unsigned int)((size_t)got / sizeof(struct mmsghdr));
 				hit_fault = (size_t)got < want_bytes;
@@ -1548,7 +1527,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 		}
 
 		if (got >= 0) {
-			if (try_batch_rewrite_sendmmsg(pinfp, chunk_msgs, bulk_have,
+			if (try_batch_rewrite_sendmmsg(ctx, pinfp, chunk_msgs, bulk_have,
 						       i, count, may_retain)) {
 				i += bulk_have;
 				addr += (unsigned long)bulk_have * sizeof(struct mmsghdr);
@@ -1559,7 +1538,7 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 
 					if (chunk_msgs[k].msg_hdr.msg_name == NULL)
 						continue;
-					if (!rewrite_udp_sockaddr(pinfp,
+					if (!rewrite_udp_sockaddr(ctx, pinfp,
 								  (unsigned long)chunk_msgs[k].msg_hdr.msg_name,
 								  (int)chunk_msgs[k].msg_hdr.msg_namelen,
 								  may_retain, &saved))
@@ -1574,11 +1553,11 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 				struct saved_sockaddr saved;
 
 				if (i < count && addr <= ULONG_MAX - sizeof(struct mmsghdr) &&
-				    getdata(pinfp->pid, addr, &hdr,
+				    getdata(&ctx->ops, pinfp, addr, &hdr,
 					    offsetof(struct msghdr, msg_namelen) +
 					    sizeof(hdr.msg_namelen)) == 0 &&
 				    hdr.msg_name != NULL &&
-				    rewrite_udp_sockaddr(pinfp,
+				    rewrite_udp_sockaddr(ctx, pinfp,
 							 (unsigned long)hdr.msg_name,
 							 (int)hdr.msg_namelen,
 							 may_retain, &saved)) {
@@ -1594,13 +1573,13 @@ static void sendmmsg_pre_handle(struct proc_info *pinfp,
 				struct msghdr hdr;
 				struct saved_sockaddr saved;
 
-				if (getdata(pinfp->pid, addr, &hdr,
+				if (getdata(&ctx->ops, pinfp, addr, &hdr,
 					    offsetof(struct msghdr, msg_namelen) +
 					    sizeof(hdr.msg_namelen)) < 0)
 					goto done;
 				if (hdr.msg_name == NULL)
 					continue;
-				if (!rewrite_udp_sockaddr(pinfp,
+				if (!rewrite_udp_sockaddr(ctx, pinfp,
 							  (unsigned long)hdr.msg_name,
 							  (int)hdr.msg_namelen,
 							  may_retain, &saved))
@@ -1615,13 +1594,14 @@ done:
 		pinfp->exit_op = EXIT_UDP_BATCH;
 }
 
-static void setsockopt_pre_handle(struct proc_info *pinfp,
+static void setsockopt_pre_handle(struct tracer_ctx *ctx,
+				  struct proc_info *pinfp,
 				  const struct syscall_entry_info *info)
 {
 	int fd, enabled;
 	unsigned long addr;
 
-	if (UDP_PROXY_PORT == 0 ||
+	if (ctx->udp_port == 0 ||
 	    (int)info->args[1] != IPPROTO_UDP ||
 	    (int)info->args[2] != UDP_CORK ||
 	    (long)info->args[4] < (long)sizeof(enabled))
@@ -1632,7 +1612,7 @@ static void setsockopt_pre_handle(struct proc_info *pinfp,
 	addr = info->args[3];
 	/* Mark before resuming. Another task sharing the socket can send
 	 * before we observe the result. Keep it marked across toggles. */
-	if (getdata(pinfp->pid, addr, &enabled, sizeof(enabled)) < 0 || enabled)
+	if (getdata(&ctx->ops, pinfp, addr, &enabled, sizeof(enabled)) < 0 || enabled)
 		mark_socket_may_cork(pinfp, fd);
 }
 
@@ -1795,8 +1775,9 @@ static char **build_child_env_with_home(const char *home, char **entry_out)
 	return envp;
 }
 
-static void do_child(const char *username, char **argv, char **child_envp,
-		     int ready_fd, pid_t tracer_pid)
+static void do_child(const struct tracer_ctx *ctx, const char *username,
+		     char **argv, char **child_envp, int ready_fd,
+		     pid_t tracer_pid)
 {
 	pid_t pid;
 	char ready;
@@ -1829,16 +1810,16 @@ static void do_child(const char *username, char **argv, char **child_envp,
 	if (prctl(PR_SET_PDEATHSIG, 0L, 0L, 0L, 0L) < 0)
 		child_die_errno("prctl(clear PR_SET_PDEATHSIG)");
 	if (username &&
-	    setgroups((size_t)run_group_count,
-		      run_group_count > 0 ? run_groups : NULL) < 0)
+	    setgroups((size_t)ctx->run_group_count,
+		      ctx->run_group_count > 0 ? ctx->run_groups : NULL) < 0)
 		child_die_errno("setgroups");
 #ifdef ENABLE_SECCOMP_BPF
-	install_seccomp();
+	install_seccomp(ctx);
 #endif
 	if (username) {
-		if (setregid(run_gid, run_gid) < 0)
+		if (setregid(ctx->run_gid, ctx->run_gid) < 0)
 			child_die_errno("setregid");
-		if (setreuid(run_uid, run_uid) < 0)
+		if (setreuid(ctx->run_uid, ctx->run_uid) < 0)
 			child_die_errno("setreuid");
 	}
 	if (child_envp != NULL)
@@ -1847,7 +1828,8 @@ static void do_child(const char *username, char **argv, char **child_envp,
 		child_die_errno("execvp");
 }
 
-static int start_tracee(const char *username, char **argv, char **child_envp)
+static int start_tracee(struct tracer_ctx *ctx, const char *username,
+			char **argv, char **child_envp)
 {
 	pid_t child;
 	pid_t tracer_pid = getpid();
@@ -1866,17 +1848,17 @@ static int start_tracee(const char *username, char **argv, char **child_envp)
 		return -1;
 	} else if (child == 0) {
 		close(pair[0]);
-		do_child(username, argv, child_envp, pair[1], tracer_pid);
+		do_child(ctx, username, argv, child_envp, pair[1], tracer_pid);
 	}
 	close(pair[1]);
-	startup_fd = pair[0];
-	root_pid = child;
-	pi = alloc_proc_info(child);
+	ctx->startup_fd = pair[0];
+	ctx->root_pid = child;
+	pi = alloc_proc_info(ctx, child);
 	if (pi == NULL) {
 		perror("calloc");
-		close(startup_fd);
-		startup_fd = -1;
-		root_pid = -1;
+		close(ctx->startup_fd);
+		ctx->startup_fd = -1;
+		ctx->root_pid = -1;
 		if (kill(child, SIGKILL) == 0 || errno == ESRCH) {
 			while (waitpid(child, NULL, __WALL) < 0 && errno == EINTR)
 				;
@@ -1916,30 +1898,31 @@ static void dequeue_tracee(struct tracee_queue *queue, struct proc_info *p)
 	p->queue_state = QUEUE_NONE;
 }
 
-static void start_child_creation(struct proc_info *p)
+static void start_child_creation(struct tracer_ctx *ctx, struct proc_info *p)
 {
 	if (p->queue_state == QUEUE_CREATOR)
 		return;
-	p->creation_seq = ++creation_seq;
-	enqueue_tracee(&creators, p, QUEUE_CREATOR);
+	p->creation_seq = ++ctx->creation_seq;
+	enqueue_tracee(&ctx->creators, p, QUEUE_CREATOR);
 }
 
 /* child_pid is zero if the creator retired without reporting a child. */
-static bool finish_child_creation(struct proc_info *p, pid_t child_pid)
+static bool finish_child_creation(struct tracer_ctx *ctx, struct proc_info *p,
+				  pid_t child_pid)
 {
-	struct reaped_child **link = &reaped_children;
+	struct reaped_child **link = &ctx->reaped_children;
 	bool matched = false;
 
 	if (p->queue_state != QUEUE_CREATOR)
 		return false;
-	dequeue_tracee(&creators, p);
+	dequeue_tracee(&ctx->creators, p);
 	while (*link) {
 		struct reaped_child *child = *link;
 		/* Overlapping creators may both report the same numeric PID.
 		 * Keep rejecting ambiguous events until every candidate retires. */
 		if (child_pid == child->pid && p->creation_seq <= child->creation_seq)
 			matched = true;
-		if (!creators.head || creators.head->creation_seq > child->creation_seq) {
+		if (!ctx->creators.head || ctx->creators.head->creation_seq > child->creation_seq) {
 			*link = child->next;
 			free(child);
 		} else {
@@ -1949,13 +1932,13 @@ static bool finish_child_creation(struct proc_info *p, pid_t child_pid)
 	return matched;
 }
 
-static void remove_waiting_child(struct proc_info *child)
+static void remove_waiting_child(struct tracer_ctx *ctx, struct proc_info *child)
 {
 	if (child->queue_state == QUEUE_WAITING_CHILD)
-		dequeue_tracee(&waiting_children, child);
+		dequeue_tracee(&ctx->waiting_children, child);
 }
 
-static int resume_tracee(struct proc_info *p, int sig)
+static int resume_tracee(struct tracer_ctx *ctx, struct proc_info *p, int sig)
 {
 	int request = PTRACE_SYSCALL;
 
@@ -1967,29 +1950,29 @@ static int resume_tracee(struct proc_info *p, int sig)
 		return 0;
 	if (errno != ESRCH)
 		return -1;
-	finish_child_creation(p, 0);
+	finish_child_creation(ctx, p, 0);
 	return 0;
 }
 
-static int resume_unmatched_children(void)
+static int resume_unmatched_children(struct tracer_ctx *ctx)
 {
-	struct proc_info *oldest = creators.head;
+	struct proc_info *oldest = ctx->creators.head;
 	struct proc_info *child;
 
 	/* Only creators already in the kernel when this stop was observed
 	 * can supply the child's table. Later forks cannot prolong the wait. */
-	while ((child = waiting_children.head) != NULL &&
+	while ((child = ctx->waiting_children.head) != NULL &&
 	       (oldest == NULL || oldest->creation_seq > child->creation_seq)) {
-		remove_waiting_child(child);
+		remove_waiting_child(ctx, child);
 		fprintf(stderr, "graftcp: missing creation event for %d; inherited sockets are untracked\n",
 			child->pid);
-		if (resume_tracee(child, 0) < 0)
+		if (resume_tracee(ctx, child, 0) < 0)
 			return -1;
 	}
 	return 0;
 }
 
-static int remember_reaped_child(pid_t pid, uint64_t seq)
+static int remember_reaped_child(struct tracer_ctx *ctx, pid_t pid, uint64_t seq)
 {
 	struct reaped_child *child = malloc(sizeof(*child));
 
@@ -1997,12 +1980,13 @@ static int remember_reaped_child(pid_t pid, uint64_t seq)
 		return -1;
 	child->pid = pid;
 	child->creation_seq = seq;
-	child->next = reaped_children;
-	reaped_children = child;
+	child->next = ctx->reaped_children;
+	ctx->reaped_children = child;
 	return 0;
 }
 
-static int inherit_child_proc_info(struct proc_info *parent, unsigned event)
+static int inherit_child_proc_info(struct tracer_ctx *ctx,
+				   struct proc_info *parent, unsigned event)
 {
 	unsigned long new_pid = 0;
 	struct proc_info *child;
@@ -2016,14 +2000,14 @@ static int inherit_child_proc_info(struct proc_info *parent, unsigned event)
 		return 0;
 	if (ptrace(PTRACE_GETEVENTMSG, parent->pid, 0, &new_pid) < 0) {
 		int ret = errno == ESRCH ? 0 : -1;
-		finish_child_creation(parent, 0);
+		finish_child_creation(ctx, parent, 0);
 		return ret;
 	}
-	if (finish_child_creation(parent, (pid_t)new_pid))
+	if (finish_child_creation(ctx, parent, (pid_t)new_pid))
 		return 0;
-	child = find_proc_info((pid_t)new_pid);
+	child = find_proc_info(ctx, (pid_t)new_pid);
 	if (!child)
-		child = alloc_proc_info((pid_t)new_pid);
+		child = alloc_proc_info(ctx, (pid_t)new_pid);
 	if (child == NULL)
 		return -1;
 	/* clone/clone3 can report any of these events, depending on its flags. */
@@ -2034,38 +2018,39 @@ static int inherit_child_proc_info(struct proc_info *parent, unsigned event)
 		return -1;
 
 	if (child->queue_state == QUEUE_WAITING_CHILD) {
-		remove_waiting_child(child);
-		return resume_tracee(child, 0);
+		remove_waiting_child(ctx, child);
+		return resume_tracee(ctx, child, 0);
 	}
 	return 0;
 }
 
-static int trace_syscall_entering(struct proc_info *pinfp)
+static int trace_syscall_entering(struct tracer_ctx *ctx,
+				  struct proc_info *pinfp)
 {
 	struct syscall_entry_info info;
 
-	if (get_syscall_entry_info(pinfp->pid, &info) < 0)
+	if (get_syscall_entry_info(&ctx->ops, pinfp->pid, &info) < 0)
 		return -1;
 	pinfp->csn = info.nr;
 	pinfp->exit_op = EXIT_NONE;
 	switch (pinfp->csn) {
 	case SYS_socket:
-		socket_pre_handle(pinfp, &info);
+		socket_pre_handle(ctx, pinfp, &info);
 		break;
 	case SYS_connect:
-		connect_pre_handle(pinfp, &info);
+		connect_pre_handle(ctx, pinfp, &info);
 		break;
 	case SYS_sendto:
-		sendto_pre_handle(pinfp, &info);
+		sendto_pre_handle(ctx, pinfp, &info);
 		break;
 	case SYS_sendmsg:
-		sendmsg_pre_handle(pinfp, &info);
+		sendmsg_pre_handle(ctx, pinfp, &info);
 		break;
 	case SYS_sendmmsg:
-		sendmmsg_pre_handle(pinfp, &info);
+		sendmmsg_pre_handle(ctx, pinfp, &info);
 		break;
 	case SYS_setsockopt:
-		setsockopt_pre_handle(pinfp, &info);
+		setsockopt_pre_handle(ctx, pinfp, &info);
 		break;
 	case SYS_close:
 		close_pre_handle(pinfp, &info);
@@ -2074,7 +2059,7 @@ static int trace_syscall_entering(struct proc_info *pinfp)
 		uint64_t flags = clone_pre_handle(pinfp, &info);
 
 		if (!(flags & CLONE_UNTRACED)) {
-			start_child_creation(pinfp);
+			start_child_creation(ctx, pinfp);
 			pinfp->exit_op = EXIT_CHILD_CREATE;
 			pinfp->pending.create.clone_flags = flags;
 		}
@@ -2086,12 +2071,12 @@ static int trace_syscall_entering(struct proc_info *pinfp)
 		uint64_t flags = 0;
 
 		/* flags is the first field of the Linux clone_args ABI. */
-		if (getdata(pinfp->pid, addr, &flags, sizeof(flags)) < 0)
+		if (getdata(&ctx->ops, pinfp, addr, &flags, sizeof(flags)) < 0)
 			flags = 0;
 		/* An untraced vfork can wait for its child without ever
 		 * reporting a creation event. */
 		if (!(flags & CLONE_UNTRACED)) {
-			start_child_creation(pinfp);
+			start_child_creation(ctx, pinfp);
 			pinfp->exit_op = EXIT_CHILD_CREATE;
 			pinfp->pending.create.clone_flags = flags;
 		}
@@ -2105,7 +2090,7 @@ static int trace_syscall_entering(struct proc_info *pinfp)
 	case SYS_vfork:
 #endif
 #if defined(SYS_fork) || defined(SYS_vfork)
-		start_child_creation(pinfp);
+		start_child_creation(ctx, pinfp);
 		pinfp->exit_op = EXIT_CHILD_CREATE;
 		pinfp->pending.create.clone_flags = 0;
 		break;
@@ -2182,16 +2167,16 @@ static void finish_pending_udp_use(struct proc_info *pinfp, bool accepted)
 	}
 }
 
-static void retire_tracee(struct proc_info *pinfp)
+static void retire_tracee(struct tracer_ctx *ctx, struct proc_info *pinfp)
 {
 	/* A surviving socket alias may still use an in-flight destination. */
 	finish_pending_udp_use(pinfp, true);
-	finish_udp_batch(pinfp, UINT_MAX, false);
+	finish_udp_batch(ctx, pinfp, UINT_MAX, false);
 	clear_pending_dup_snapshot(pinfp);
 	pinfp->exit_op = EXIT_NONE;
-	finish_child_creation(pinfp, 0);
-	remove_waiting_child(pinfp);
-	free_proc_info(pinfp);
+	finish_child_creation(ctx, pinfp, 0);
+	remove_waiting_child(ctx, pinfp);
+	free_proc_info(ctx, pinfp);
 }
 
 static void unshare_files(struct proc_info *pinfp)
@@ -2202,7 +2187,7 @@ static void unshare_files(struct proc_info *pinfp)
 	}
 }
 
-static void handle_exec(struct proc_info *pinfp)
+static void handle_exec(struct tracer_ctx *ctx, struct proc_info *pinfp)
 {
 	unsigned long old_tid = 0;
 	struct proc_info *old;
@@ -2210,18 +2195,20 @@ static void handle_exec(struct proc_info *pinfp)
 	/* A non-leader exec takes over the leader's TID. */
 	if (ptrace(PTRACE_GETEVENTMSG, pinfp->pid, 0, &old_tid) == 0 &&
 	    old_tid != (unsigned long)pinfp->pid &&
-	    (old = find_proc_info((pid_t)old_tid)) != NULL) {
+	    (old = find_proc_info(ctx, (pid_t)old_tid)) != NULL) {
 		share_tracked_sockets(pinfp, old);
-		retire_tracee(old);
+		retire_tracee(ctx, old);
 	}
-	finish_child_creation(pinfp, 0);
-	remove_waiting_child(pinfp);
+	finish_child_creation(ctx, pinfp, 0);
+	remove_waiting_child(ctx, pinfp);
 	unshare_files(pinfp);
 	close_exec_sockets(pinfp);
 	finish_pending_udp_use(pinfp, true);
-	finish_udp_batch(pinfp, UINT_MAX, false);
+	finish_udp_batch(ctx, pinfp, UINT_MAX, false);
 	clear_pending_dup_snapshot(pinfp);
 	pinfp->exit_op = EXIT_NONE;
+	/* Kernel resets dumpable/creds on exec; retry process_vm_readv/writev. */
+	pinfp->flags &= ~FLAG_VM_RW_EPERM;
 #ifdef ENABLE_SECCOMP_BPF
 	pinfp->flags &= ~FLAG_INSYSCALL;
 	pinfp->csn = -1;
@@ -2232,7 +2219,8 @@ static void handle_exec(struct proc_info *pinfp)
 #endif
 }
 
-static int trace_syscall_exiting(struct proc_info *pinfp)
+static int trace_syscall_exiting(struct tracer_ctx *ctx,
+				 struct proc_info *pinfp)
 {
 	long child_ret;
 	enum syscall_exit_op op = pinfp->exit_op;
@@ -2241,7 +2229,7 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 	case EXIT_NONE:
 		break;
 	case EXIT_SOCKET:
-		child_ret = get_retval(pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid);
 		if (errno) {
 			/* Let the wait loop collect the tracee exit status. */
 			if (errno == ESRCH)
@@ -2257,7 +2245,7 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 		if (pinfp->pending.sockaddr.udp_token != 0) {
 			int ret_err;
 
-			child_ret = get_retval(pinfp->pid);
+			child_ret = get_retval(&ctx->ops, pinfp->pid);
 			ret_err = errno;
 			/* An unreadable result may have installed the destination. */
 			finish_pending_udp_use(pinfp, child_ret >= 0 || ret_err != 0);
@@ -2265,7 +2253,7 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 				restore = false;
 		}
 		if (restore &&
-		    putdata(pinfp->pid, pinfp->pending.sockaddr.addr,
+		    putdata(&ctx->ops, pinfp, pinfp->pending.sockaddr.addr,
 			    pinfp->pending.sockaddr.data,
 			    pinfp->pending.sockaddr.len) < 0 &&
 		    errno != ESRCH)
@@ -2274,25 +2262,26 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 	}
 	case EXIT_UDP_BATCH:
 		if (!pinfp->batch_needs_retval) {
-			finish_udp_batch(pinfp, UINT_MAX, true);
+			finish_udp_batch(ctx, pinfp, UINT_MAX, true);
 			break;
 		}
-		child_ret = get_retval(pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid);
 		if (errno != 0) {
 			/* An unreadable result may have sent the whole batch.
 			 * Skip restore only if the tracee is gone (ESRCH). */
-			finish_udp_batch(pinfp, UINT_MAX, errno != ESRCH);
+			finish_udp_batch(ctx, pinfp, UINT_MAX, errno != ESRCH);
 			break;
 		}
 		/* The kernel queues a message before it stores msg_len, and does
 		 * not count the message if that store faults. So the message
 		 * after the last one counted may be queued too, as may the
 		 * first one when the call fails with EFAULT. */
-		finish_udp_batch(pinfp, child_ret > 0 ? (unsigned int)child_ret + 1U :
+		finish_udp_batch(ctx, pinfp,
+				 child_ret > 0 ? (unsigned int)child_ret + 1U :
 				 (unsigned int)(child_ret == -EFAULT), true);
 		break;
 	case EXIT_DUP:
-		child_ret = get_retval(pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid);
 		if (errno) {
 			clear_pending_dup_snapshot(pinfp);
 			if (errno == ESRCH)
@@ -2303,7 +2292,7 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 		dup_exiting_handle(pinfp, (int)child_ret);
 		break;
 	case EXIT_CLOEXEC:
-		child_ret = get_retval(pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid);
 		if (errno) {
 			if (errno == ESRCH)
 				break;
@@ -2315,12 +2304,12 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 					   pinfp->pending.cloexec.cloexec);
 		break;
 	case EXIT_UNSHARE_FILES:
-		if (get_retval(pinfp->pid) == 0 && errno == 0)
+		if (get_retval(&ctx->ops, pinfp->pid) == 0 && errno == 0)
 			unshare_files(pinfp);
 		break;
 #ifdef SYS_close_range
 	case EXIT_CLOSE_RANGE:
-		if (get_retval(pinfp->pid) == 0 && errno == 0) {
+		if (get_retval(&ctx->ops, pinfp->pid) == 0 && errno == 0) {
 			if (pinfp->pending.close_range.flags & GRAFTCP_CLOSE_RANGE_UNSHARE)
 				unshare_files(pinfp);
 			close_tracked_range(pinfp,
@@ -2338,7 +2327,7 @@ static int trace_syscall_exiting(struct proc_info *pinfp)
 		break;
 	}
 
-	finish_child_creation(pinfp, 0);
+	finish_child_creation(ctx, pinfp, 0);
 	pinfp->exit_op = EXIT_NONE;
 	pinfp->flags &= ~FLAG_INSYSCALL;
 	return 0;
@@ -2359,7 +2348,7 @@ static bool is_group_stop(pid_t pid)
 	return errno == EINVAL;
 }
 
-static int do_trace(void)
+static int do_trace(struct tracer_ctx *ctx)
 {
 	pid_t child;
 	int status;
@@ -2375,7 +2364,7 @@ static int do_trace(void)
 			      PTRACE_O_EXITKILL;
 
 	for (;;) {
-		if (resume_unmatched_children() < 0)
+		if (resume_unmatched_children(ctx) < 0)
 			return -1;
 		do {
 			child = waitpid(-1, &status, __WALL);
@@ -2385,31 +2374,32 @@ static int do_trace(void)
 				return 0;
 			return -1;
 		}
-		pinfp = find_proc_info(child);
+		pinfp = find_proc_info(ctx, child);
 		if (!WIFSTOPPED(status)) {
-			if (child == root_pid && WIFEXITED(status))
-				exit_code = WEXITSTATUS(status);
-			else if (child == root_pid && WIFSIGNALED(status))
-				exit_code = 128 + WTERMSIG(status);
+			if (child == ctx->root_pid && WIFEXITED(status))
+				ctx->exit_code = WEXITSTATUS(status);
+			else if (child == ctx->root_pid && WIFSIGNALED(status))
+				ctx->exit_code = 128 + WTERMSIG(status);
 			if (!pinfp || pinfp->queue_state == QUEUE_WAITING_CHILD) {
-				uint64_t seq = pinfp ? pinfp->creation_seq : creation_seq;
+				uint64_t seq = pinfp ? pinfp->creation_seq : ctx->creation_seq;
 
-				if (creators.head && creators.head->creation_seq <= seq &&
-				    remember_reaped_child(child, seq) < 0)
+				if (ctx->creators.head &&
+				    ctx->creators.head->creation_seq <= seq &&
+				    remember_reaped_child(ctx, child, seq) < 0)
 					return -1;
 				if (!pinfp)
 					continue;
 			}
-			retire_tracee(pinfp);
+			retire_tracee(ctx, pinfp);
 			continue;
 		}
 		if (!pinfp) {
-			pinfp = alloc_proc_info(child);
+			pinfp = alloc_proc_info(ctx, child);
 			/* The child's initial stop can arrive before the parent's
 			 * creation event. Install its table before it runs. */
 			if (pinfp && WSTOPSIG(status) == SIGSTOP) {
-				pinfp->creation_seq = creation_seq;
-				enqueue_tracee(&waiting_children, pinfp,
+				pinfp->creation_seq = ctx->creation_seq;
+				enqueue_tracee(&ctx->waiting_children, pinfp,
 					       QUEUE_WAITING_CHILD);
 				continue;
 			}
@@ -2447,14 +2437,14 @@ static int do_trace(void)
 				exit(setup_errno);
 			}
 			do {
-				n = send(startup_fd, "R", 1, MSG_NOSIGNAL);
+				n = send(ctx->startup_fd, "R", 1, MSG_NOSIGNAL);
 			} while (n < 0 && errno == EINTR);
 			if (n < 0 && errno != EPIPE && errno != ECONNRESET) {
 				perror("confirm tracee startup");
 				exit(1);
 			}
-			close(startup_fd);
-			startup_fd = -1;
+			close(ctx->startup_fd);
+			ctx->startup_fd = -1;
 			pinfp->flags &= ~FLAG_STARTUP;
 		}
 		event = ((unsigned)status >> 16);
@@ -2462,21 +2452,21 @@ static int do_trace(void)
 		sig = 0;
 		if (event != 0) {
 			if (event == PTRACE_EVENT_EXEC)
-				handle_exec(pinfp);
+				handle_exec(ctx, pinfp);
 #ifdef ENABLE_SECCOMP_BPF
 			if (event == PTRACE_EVENT_SECCOMP &&
-			    trace_syscall_entering(pinfp) < 0 && errno != ESRCH)
+			    trace_syscall_entering(ctx, pinfp) < 0 && errno != ESRCH)
 				perror("trace_syscall_entering");
 #endif
-			if (inherit_child_proc_info(pinfp, event) < 0) {
+			if (inherit_child_proc_info(ctx, pinfp, event) < 0) {
 				perror("initialize new tracee");
 				return -1;
 			}
 			goto end;
 		}
 		if (is_syscall_stop(status)) {
-			int rc = exiting(pinfp) ? trace_syscall_exiting(pinfp) :
-				 trace_syscall_entering(pinfp);
+			int rc = exiting(pinfp) ? trace_syscall_exiting(ctx, pinfp) :
+				 trace_syscall_entering(ctx, pinfp);
 			if (rc < 0 && errno != ESRCH)
 				perror("trace_syscall");
 			goto end;
@@ -2488,13 +2478,14 @@ static int do_trace(void)
 		     is_group_stop(child)))
 			sig = 0;
 end:
-		if (resume_tracee(pinfp, sig) < 0)
+		if (resume_tracee(ctx, pinfp, sig) < 0)
 			return -1;
 	}
 	return 0;
 }
 
-static int prepare_run_groups(const char *username, gid_t gid)
+static int prepare_run_groups(struct tracer_ctx *ctx, const char *username,
+			      gid_t gid)
 {
 	gid_t *groups;
 	int ngroups = 16;
@@ -2508,9 +2499,9 @@ static int prepare_run_groups(const char *username, gid_t gid)
 			return -1;
 		}
 		if (getgrouplist(username, gid, groups, &requested) >= 0) {
-			free(run_groups);
-			run_groups = groups;
-			run_group_count = requested;
+			free(ctx->run_groups);
+			ctx->run_groups = groups;
+			ctx->run_group_count = requested;
 			return 0;
 		}
 		free(groups);
@@ -2527,45 +2518,37 @@ static int prepare_run_groups(const char *username, gid_t gid)
 	}
 }
 
-static void reset_tracer_state(void)
+static void tracer_ctx_destroy(struct tracer_ctx *ctx)
 {
 	struct proc_info *p;
 	struct reaped_child *rc;
 
-	if (startup_fd >= 0) {
-		close(startup_fd);
-		startup_fd = -1;
+	if (ctx == NULL)
+		return;
+	if (ctx->startup_fd >= 0) {
+		close(ctx->startup_fd);
+		ctx->startup_fd = -1;
 	}
-	while ((p = first_proc_info()) != NULL)
-		retire_tracee(p);
-	creators.head = creators.tail = NULL;
-	waiting_children.head = waiting_children.tail = NULL;
-	while ((rc = reaped_children) != NULL) {
-		reaped_children = rc->next;
+	while ((p = first_proc_info(ctx)) != NULL)
+		retire_tracee(ctx, p);
+	ctx->creators.head = ctx->creators.tail = NULL;
+	ctx->waiting_children.head = ctx->waiting_children.tail = NULL;
+	while ((rc = ctx->reaped_children) != NULL) {
+		ctx->reaped_children = rc->next;
 		free(rc);
 	}
-	creation_seq = 0;
-	exit_code = 0;
-	root_pid = -1;
-	LOCAL_PROXY_PORT = 0;
-	DNS_PROXY_PORT = 0;
-	DNS_PROXY_PORT6 = 0;
-	UDP_PROXY_PORT = 0;
-	IGNORE_LOCAL = true;
-	run_uid = 0;
-	run_gid = 0;
-	free(run_groups);
-	run_groups = NULL;
-	run_group_count = 0;
-	cidr_trie_free(BLACKLIST_IP);
-	BLACKLIST_IP = NULL;
-	cidr_trie_free(WHITELIST_IP);
-	WHITELIST_IP = NULL;
-	memset(pinned_udp_cache, 0, sizeof(pinned_udp_cache));
+	free(ctx->run_groups);
+	cidr_trie_free(ctx->blacklist_ip);
+	cidr_trie_free(ctx->whitelist_ip);
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->ignore_local = true;
+	ctx->root_pid = -1;
+	ctx->startup_fd = -1;
 }
 
 int client_prepare(const struct graftcp_config *cfg, int argc, char **argv)
 {
+	struct tracer_ctx *ctx = &g_tracer;
 	char **child_envp = NULL;
 	char *home_entry = NULL;
 	char **child_argv = NULL;
@@ -2573,7 +2556,7 @@ int client_prepare(const struct graftcp_config *cfg, int argc, char **argv)
 	const char *whiteip_file_path;
 	const char *username;
 
-	reset_tracer_state();
+	tracer_ctx_destroy(ctx);
 
 	if (cfg == NULL) {
 		fprintf(stderr, "graftcp: missing tracer configuration\n");
@@ -2595,15 +2578,15 @@ int client_prepare(const struct graftcp_config *cfg, int argc, char **argv)
 	username = (cfg->username && cfg->username[0] != '\0') ?
 		   cfg->username : NULL;
 
-	IGNORE_LOCAL = cfg->ignore_local;
-	if (blackip_file_path && load_ip_file(blackip_file_path, &BLACKLIST_IP) < 0)
+	ctx->ignore_local = cfg->ignore_local;
+	if (blackip_file_path && load_ip_file(blackip_file_path, &ctx->blacklist_ip) < 0)
 		goto fail;
-	if (whiteip_file_path && load_ip_file(whiteip_file_path, &WHITELIST_IP) < 0)
+	if (whiteip_file_path && load_ip_file(whiteip_file_path, &ctx->whitelist_ip) < 0)
 		goto fail;
-	LOCAL_PROXY_PORT = cfg->local_port != 0 ? cfg->local_port : DEFAULT_LOCAL_PORT;
-	DNS_PROXY_PORT = cfg->dns_port;
-	DNS_PROXY_PORT6 = cfg->dns6_port;
-	UDP_PROXY_PORT = cfg->udp_port;
+	ctx->local_port = cfg->local_port != 0 ? cfg->local_port : DEFAULT_LOCAL_PORT;
+	ctx->dns_port = cfg->dns_port;
+	ctx->dns6_port = cfg->dns6_port;
+	ctx->udp_port = cfg->udp_port;
 
 	if (username) {
 		struct passwd *pent;
@@ -2617,9 +2600,9 @@ int client_prepare(const struct graftcp_config *cfg, int argc, char **argv)
 			fprintf(stderr, "Cannot find user '%s'\n", username);
 			goto fail;
 		}
-		run_gid = pent->pw_gid;
-		run_uid = pent->pw_uid;
-		if (prepare_run_groups(username, run_gid) < 0)
+		ctx->run_gid = pent->pw_gid;
+		ctx->run_uid = pent->pw_uid;
+		if (prepare_run_groups(ctx, username, ctx->run_gid) < 0)
 			goto fail;
 		child_envp = build_child_env_with_home(pent->pw_dir, &home_entry);
 		if (child_envp == NULL)
@@ -2635,30 +2618,31 @@ int client_prepare(const struct graftcp_config *cfg, int argc, char **argv)
 	memcpy(child_argv, argv, (size_t)argc * sizeof(*child_argv));
 	child_argv[argc] = NULL;
 
-	if (start_tracee(username, child_argv, child_envp) < 0)
+	if (start_tracee(ctx, username, child_argv, child_envp) < 0)
 		goto fail;
 
 	free(child_argv);
 	free(child_envp);
 	free(home_entry);
-	free(run_groups);
-	run_groups = NULL;
-	run_group_count = 0;
+	free(ctx->run_groups);
+	ctx->run_groups = NULL;
+	ctx->run_group_count = 0;
 	return 0;
 
 fail:
 	free(child_argv);
 	free(child_envp);
 	free(home_entry);
-	reset_tracer_state();
+	tracer_ctx_destroy(ctx);
 	return 1;
 }
 
 int client_trace(void)
 {
-	int ret = do_trace();
-	int code = ret < 0 ? -1 : exit_code;
+	struct tracer_ctx *ctx = &g_tracer;
+	int ret = do_trace(ctx);
+	int code = ret < 0 ? -1 : ctx->exit_code;
 
-	reset_tracer_state();
+	tracer_ctx_destroy(ctx);
 	return code;
 }

@@ -419,39 +419,42 @@ void close_exec_sockets(struct proc_info *p)
 	}
 }
 
-static struct proc_info *PROC_INFO_TAB;
-
-static void add_proc_info(struct proc_info *p)
+static void add_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 {
-	if (p == NULL)
+	if (ctx == NULL || p == NULL)
 		return;
-	HASH_ADD(hh, PROC_INFO_TAB, pid, sizeof(p->pid), p);
+	HASH_ADD(hh, ctx->procs, pid, sizeof(p->pid), p);
 }
 
-static void del_proc_info(struct proc_info *p)
+static void del_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 {
-	if (p == NULL)
+	if (ctx == NULL || p == NULL)
 		return;
-	HASH_DEL(PROC_INFO_TAB, p);
+	HASH_DEL(ctx->procs, p);
 }
 
-struct proc_info *find_proc_info(pid_t pid)
+struct proc_info *find_proc_info(struct tracer_ctx *ctx, pid_t pid)
 {
 	struct proc_info *p;
 
-	HASH_FIND(hh, PROC_INFO_TAB, &pid, sizeof(pid), p);
+	if (ctx == NULL)
+		return NULL;
+	HASH_FIND(hh, ctx->procs, &pid, sizeof(pid), p);
 	return p;
 }
 
-struct proc_info *first_proc_info(void)
+struct proc_info *first_proc_info(struct tracer_ctx *ctx)
 {
-	return PROC_INFO_TAB;
+	return ctx != NULL ? ctx->procs : NULL;
 }
 
-struct proc_info *alloc_proc_info(pid_t pid)
+struct proc_info *alloc_proc_info(struct tracer_ctx *ctx, pid_t pid)
 {
-	struct proc_info *newp = calloc(1, sizeof(*newp));
+	struct proc_info *newp;
 
+	if (ctx == NULL)
+		return NULL;
+	newp = calloc(1, sizeof(*newp));
 	if (newp == NULL)
 		return NULL;
 	newp->files = calloc(1, sizeof(*newp->files));
@@ -461,11 +464,11 @@ struct proc_info *alloc_proc_info(pid_t pid)
 	}
 	newp->files->refs = 1;
 	newp->pid = pid;
-	add_proc_info(newp);
+	add_proc_info(ctx, newp);
 	return newp;
 }
 
-void free_proc_info(struct proc_info *p)
+void free_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 {
 	if (p == NULL)
 		return;
@@ -474,17 +477,19 @@ void free_proc_info(struct proc_info *p)
 	       !(p->exit_op == EXIT_SOCKADDR_RESTORE &&
 		 p->pending.sockaddr.udp_token != 0));
 	clear_pending_dup_snapshot(p);
-	del_proc_info(p);
+	del_proc_info(ctx, p);
 	release_socket_table(p->files);
 	free(p->batch_restore);
 	free(p);
 }
 
-void free_all_proc_info(void)
+void free_all_proc_info(struct tracer_ctx *ctx)
 {
 	struct proc_info *p, *tmp;
 
-	HASH_ITER(hh, PROC_INFO_TAB, p, tmp) {
-		free_proc_info(p);
+	if (ctx == NULL)
+		return;
+	HASH_ITER(hh, ctx->procs, p, tmp) {
+		free_proc_info(ctx, p);
 	}
 }
