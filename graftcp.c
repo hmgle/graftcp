@@ -504,6 +504,7 @@ enum seccomp_label {
 	BPF_LBL_UNSHARE,
 	BPF_LBL_SETSOCKOPT,
 	BPF_LBL_SOCKET,
+	BPF_LBL_SENDTO,
 	BPF_LBL_COUNT,
 };
 
@@ -689,7 +690,7 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 	ADD_RULE(SYS_fcntl64, BPF_LBL_FCNTL);
 #endif
 	if (trace_dgram) {
-		ADD_RULE(SYS_sendto, BPF_LBL_TRACE);
+		ADD_RULE(SYS_sendto, BPF_LBL_SENDTO);
 		ADD_RULE(SYS_sendmsg, BPF_LBL_TRACE);
 		ADD_RULE(SYS_sendmmsg, BPF_LBL_TRACE);
 	}
@@ -783,6 +784,20 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, 0, BPF_LBL_TRACE, -1);
 		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP,
 			   BPF_LBL_TRACE, BPF_LBL_ALLOW);
+	}
+
+	/* sendto(fd, buf, len, flags, dest_addr, addrlen): skip connected or
+	 * out-of-range calls that read_dest_endpoint() would reject. */
+	if (trace_dgram) {
+		bpf_bind(b, BPF_LBL_SENDTO);
+		bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+							 SECCOMP_ARG_LO32_OFFSET(5)));
+		bpf_jmp_to(b, BPF_JMP | BPF_JGE | BPF_K,
+			   (uint32_t)sizeof(struct sockaddr_in), -1,
+			   BPF_LBL_ALLOW);
+		bpf_jmp_to(b, BPF_JMP | BPF_JGT | BPF_K,
+			   (uint32_t)sizeof(struct sockaddr_storage),
+			   BPF_LBL_ALLOW, BPF_LBL_TRACE);
 	}
 
 	bpf_bind(b, BPF_LBL_TRACE);

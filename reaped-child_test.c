@@ -226,6 +226,9 @@ static uint32_t eval_cbpf(const struct sock_filter *insns, unsigned int len,
 		case BPF_JMP | BPF_JGE | BPF_K:
 			pc += (A >= f->k) ? f->jt : f->jf;
 			break;
+		case BPF_JMP | BPF_JGT | BPF_K:
+			pc += (A > f->k) ? f->jt : f->jf;
+			break;
 		case BPF_JMP | BPF_JSET | BPF_K:
 			pc += (A & f->k) ? f->jt : f->jf;
 			break;
@@ -238,8 +241,9 @@ static uint32_t eval_cbpf(const struct sock_filter *insns, unsigned int len,
 	return UINT32_MAX;
 }
 
-static uint32_t run_filter(const struct bpf_builder *b, uint32_t arch,
-			   uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2)
+static uint32_t run_filter6(const struct bpf_builder *b, uint32_t arch,
+			    uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+			    uint64_t a3, uint64_t a4, uint64_t a5)
 {
 	struct seccomp_data d = {0};
 
@@ -248,7 +252,16 @@ static uint32_t run_filter(const struct bpf_builder *b, uint32_t arch,
 	d.args[0] = a0;
 	d.args[1] = a1;
 	d.args[2] = a2;
+	d.args[3] = a3;
+	d.args[4] = a4;
+	d.args[5] = a5;
 	return eval_cbpf(b->insns, b->len, &d);
+}
+
+static uint32_t run_filter(const struct bpf_builder *b, uint32_t arch,
+			   uint32_t nr, uint64_t a0, uint64_t a1, uint64_t a2)
+{
+	return run_filter6(b, arch, nr, a0, a1, a2, 0, 0, 0);
 }
 
 static int verify_kernel_accepts_filter(const struct bpf_builder *b)
@@ -275,7 +288,7 @@ static int verify_kernel_accepts_filter(const struct bpf_builder *b)
 
 static int test_seccomp_filter(void)
 {
-	struct bpf_builder tcp, dns, udp;
+	struct bpf_builder tcp, dns, udp, both;
 	uint32_t native_arch =
 #ifdef GRAFTCP_AUDIT_ARCH
 		GRAFTCP_AUDIT_ARCH;
@@ -285,19 +298,29 @@ static int test_seccomp_filter(void)
 
 	if (build_seccomp_filter(&tcp, false, false) == 0 ||
 	    build_seccomp_filter(&dns, true, false) == 0 ||
-	    build_seccomp_filter(&udp, false, true) == 0) {
+	    build_seccomp_filter(&udp, false, true) == 0 ||
+	    build_seccomp_filter(&both, true, true) == 0) {
 		fprintf(stderr, "build_seccomp_filter failed\n");
 		return 1;
 	}
 	if (verify_kernel_accepts_filter(&tcp) != 0 ||
 	    verify_kernel_accepts_filter(&dns) != 0 ||
-	    verify_kernel_accepts_filter(&udp) != 0) {
+	    verify_kernel_accepts_filter(&udp) != 0 ||
+	    verify_kernel_accepts_filter(&both) != 0) {
 		fprintf(stderr, "kernel rejected built seccomp filter\n");
 		return 1;
 	}
 
 #define EXPECT(b, nr, a0, a1, a2, want) do { \
 	uint32_t got = run_filter(&(b), native_arch, (uint32_t)(nr), (uint64_t)(a0), (uint64_t)(a1), (uint64_t)(a2)); \
+	if (got != (want)) { \
+		fprintf(stderr, "seccomp mismatch at line %d: got %#x want %#x\n", __LINE__, got, (want)); \
+		return 1; \
+	} \
+} while (0)
+
+#define EXPECT6(b, nr, a0, a1, a2, a3, a4, a5, want) do { \
+	uint32_t got = run_filter6(&(b), native_arch, (uint32_t)(nr), (uint64_t)(a0), (uint64_t)(a1), (uint64_t)(a2), (uint64_t)(a3), (uint64_t)(a4), (uint64_t)(a5)); \
 	if (got != (want)) { \
 		fprintf(stderr, "seccomp mismatch at line %d: got %#x want %#x\n", __LINE__, got, (want)); \
 		return 1; \
@@ -340,14 +363,39 @@ static int test_seccomp_filter(void)
 	EXPECT(dns, SYS_socket, AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP, SECCOMP_RET_TRACE);
 	EXPECT(udp, SYS_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMP, SECCOMP_RET_ALLOW);
 
-	/* send* and setsockopt filtering across modes. */
-	EXPECT(tcp, SYS_sendto, 3, 0, 0, SECCOMP_RET_ALLOW);
-	EXPECT(dns, SYS_sendto, 3, 0, 0, SECCOMP_RET_TRACE);
-	EXPECT(udp, SYS_sendmmsg, 3, 0, 0, SECCOMP_RET_TRACE);
+	/* send* and setsockopt filtering across all four modes. */
+	EXPECT6(tcp, SYS_sendto, 3, 0, 0, 0, 0, 0, SECCOMP_RET_ALLOW);
+	EXPECT6(tcp, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in), SECCOMP_RET_ALLOW);
+	EXPECT6(tcp, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in6), SECCOMP_RET_ALLOW);
+	EXPECT6(tcp, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_storage), SECCOMP_RET_ALLOW);
+	{
+		const struct bpf_builder *dgram_modes[] = {&dns, &udp, &both};
+
+		for (size_t i = 0; i < sizeof(dgram_modes) / sizeof(dgram_modes[0]); i++) {
+			const struct bpf_builder *m = dgram_modes[i];
+
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0, 0, SECCOMP_RET_ALLOW);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, 1, SECCOMP_RET_ALLOW);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in) - 1, SECCOMP_RET_ALLOW);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in), SECCOMP_RET_TRACE);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in6), SECCOMP_RET_TRACE);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_storage), SECCOMP_RET_TRACE);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_storage) + 1, SECCOMP_RET_ALLOW);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, (uint32_t)-1, SECCOMP_RET_ALLOW);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0, (0xdeadbeefULL << 32) | 0U, SECCOMP_RET_ALLOW);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, (0xdeadbeefULL << 32) | sizeof(struct sockaddr_in), SECCOMP_RET_TRACE);
+			EXPECT6(*m, SYS_sendto, 3, 0, 0, 0, 0x1000, (0xdeadbeefULL << 32) | (uint32_t)-1, SECCOMP_RET_ALLOW);
+			EXPECT(*m, SYS_sendmsg, 3, 0, 0, SECCOMP_RET_TRACE);
+			EXPECT(*m, SYS_sendmmsg, 3, 0, 0, SECCOMP_RET_TRACE);
+		}
+	}
 	EXPECT(tcp, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_ALLOW);
 	EXPECT(dns, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_ALLOW);
 	EXPECT(udp, SYS_setsockopt, 3, IPPROTO_TCP, 1, SECCOMP_RET_ALLOW);
 	EXPECT(udp, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_TRACE);
+	EXPECT(both, SYS_socket, AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP, SECCOMP_RET_TRACE);
+	EXPECT(both, SYS_setsockopt, 3, IPPROTO_TCP, 1, SECCOMP_RET_ALLOW);
+	EXPECT(both, SYS_setsockopt, 3, IPPROTO_UDP, UDP_CORK, SECCOMP_RET_TRACE);
 
 	/* Always-traced syscalls. */
 	EXPECT(tcp, SYS_close, 3, 0, 0, SECCOMP_RET_TRACE);
@@ -355,6 +403,7 @@ static int test_seccomp_filter(void)
 	EXPECT(tcp, SYS_clone, 0, 0, 0, SECCOMP_RET_TRACE);
 	EXPECT(tcp, SYS_dup, 3, 0, 0, SECCOMP_RET_TRACE);
 	EXPECT(tcp, SYS_dup3, 3, 4, 0, SECCOMP_RET_TRACE);
+#undef EXPECT6
 #undef EXPECT
 	return 0;
 }
