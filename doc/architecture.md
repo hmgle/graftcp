@@ -95,6 +95,8 @@ Additional endpoint rules:
 - **Descriptor tracking**: `graftcp` tracks socket descriptors across `dup*`, `fcntl(F_DUPFD*)`, `unshare(CLONE_FILES)`, and (when build headers expose it) `close_range()` including `CLOSE_RANGE_UNSHARE` and `CLOSE_RANGE_CLOEXEC`. Descriptors received over `SCM_RIGHTS` can go untracked.
 - **Shared descriptor tables (`CLONE_FILES`) and fork races**: With `CLONE_FILES`, the kernel shares a single descriptor table while `graftcp` tracks tasks separately, so a task can miss a socket opened by another or see stale socket-type metadata after descriptor reuse. If a child creation event is lost or concurrent forks reuse a PID ambiguously, `graftcp` warns and resumes the child, and inherited sockets may bypass redirection.
 
+- **32-bit compatibility**: On `x86_64` and `arm64`, `graftcp` also tracks 32-bit compat tracees (`i386` including `SYS_socketcall`, and 32-bit ARM EABI) with 32-bit `msghdr`/`mmsghdr` decoding; unsupported ABIs (such as `x32`) are safely allowed without mismatching syscall numbers.
+
 ## Planned Improvements
 
 - Virtualize `getpeername()` / `getsockname()` so traced programs observe the original remote address instead of the loopback token endpoint.

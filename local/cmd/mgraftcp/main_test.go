@@ -378,36 +378,107 @@ func TestTracerResumesChildAfterForkEventESRCH(t *testing.T) {
 }
 
 func TestTracerInheritsSocketWhenChildStopsFirst(t *testing.T) {
-	upstream, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	// Reserve an unreachable target port (direct listener replies 'D' and flags
+	// a bypass); only the mock SOCKS5 proxy replies 'R'.
+	directTrap, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer upstream.Close()
-	port := strconv.Itoa(upstream.Addr().(*net.TCPAddr).Port)
-	cmd := startupProbeCommand(t, "esrch-on-fork-event", "--", "--not-ignore-local", "--", "./fork-event-child", "inherit", port)
-	cmd.Env = append(cmd.Env, "GRAFTCP_TEST_KEEP_CREATOR=1")
-	buildTracerProbe(t, filepath.Join(cmd.Dir, "fork-event-child"), filepath.Join("testdata", "fork-event-child.c"))
+	defer directTrap.Close()
+	targetPort := directTrap.Addr().(*net.TCPAddr).Port
+	directBypass := make(chan struct{}, 1)
+	go func() {
+		conn, err := directTrap.AcceptTCP()
+		if err == nil {
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "D")
+			select {
+			case directBypass <- struct{}{}:
+			default:
+			}
+		}
+	}()
 
-	upstreamResult := make(chan error, 1)
-	if err := upstream.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	socksLn, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+	socksResult := make(chan error, 1)
+	if err := socksLn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	go func() {
-		conn, err := upstream.AcceptTCP()
-		if err == nil {
-			defer conn.Close()
-			_, err = io.WriteString(conn, "R")
+		conn, err := socksLn.AcceptTCP()
+		if err != nil {
+			socksResult <- err
+			return
 		}
-		upstreamResult <- err
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		// SOCKS5 method negotiation.
+		hdr := make([]byte, 2)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			socksResult <- err
+			return
+		}
+		if hdr[0] != 5 || hdr[1] == 0 {
+			socksResult <- fmt.Errorf("unexpected SOCKS5 greeting: %x", hdr)
+			return
+		}
+		methods := make([]byte, hdr[1])
+		if _, err := io.ReadFull(conn, methods); err != nil {
+			socksResult <- err
+			return
+		}
+		if _, err := conn.Write([]byte{5, 0}); err != nil {
+			socksResult <- err
+			return
+		}
+		// SOCKS5 CONNECT IPv4 request.
+		req := make([]byte, 10)
+		if _, err := io.ReadFull(conn, req); err != nil {
+			socksResult <- err
+			return
+		}
+		gotPort := int(req[8])<<8 | int(req[9])
+		if req[0] != 5 || req[1] != 1 || req[3] != 1 ||
+			req[4] != 127 || req[5] != 0 || req[6] != 0 || req[7] != 1 ||
+			gotPort != targetPort {
+			socksResult <- fmt.Errorf("unexpected SOCKS5 CONNECT target: %x (want 127.0.0.1:%d)", req, targetPort)
+			return
+		}
+		if _, err := conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
+			socksResult <- err
+			return
+		}
+		_, err = io.WriteString(conn, "R")
+		socksResult <- err
 	}()
+
+	port := strconv.Itoa(targetPort)
+	cmd := startupProbeCommand(
+		t, "esrch-on-fork-event", "--",
+		"--select_proxy_mode", "only_socks5",
+		"--socks5", socksLn.Addr().String(),
+		"--not-ignore-local", "--",
+		"./fork-event-child", "inherit", port,
+	)
+	cmd.Env = append(cmd.Env, "GRAFTCP_TEST_KEEP_CREATOR=1")
+	buildTracerProbe(t, filepath.Join(cmd.Dir, "fork-event-child"), filepath.Join("testdata", "fork-event-child.c"))
 
 	output, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 37 || len(output) != 0 {
 		t.Fatalf("graftcp returned %v, want silent exit status 37 after proxying the inherited socket\n%s", err, output)
 	}
-	if err := <-upstreamResult; err != nil {
-		t.Fatalf("upstream connection: %v", err)
+	select {
+	case <-directBypass:
+		t.Fatal("inherited socket connected directly instead of traversing SOCKS5 proxy")
+	default:
+	}
+	if err := <-socksResult; err != nil {
+		t.Fatalf("mock SOCKS5 proxy: %v", err)
 	}
 }
 
