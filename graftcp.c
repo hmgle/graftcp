@@ -26,18 +26,13 @@
 #include <sys/uio.h>
 #include <netinet/udp.h>
 #include <linux/net.h>
-#include <linux/version.h>
-#if !defined(DISABLE_SECCOMP_BPF) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
-#define ENABLE_SECCOMP_BPF
-#endif
+
+#include "tracer.h"
 #ifdef ENABLE_SECCOMP_BPF
 #include <linux/audit.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
 #endif /* ifdef ENABLE_SECCOMP_BPF */
-
-#include "graftcp.h"
-#include "cidr-trie.h"
 
 /* Values from the Linux UAPI, also usable with older C library headers. */
 #define GRAFTCP_CLOSE_RANGE_UNSHARE (1U << 1)
@@ -46,10 +41,6 @@
 #ifndef PTRACE_O_EXITKILL
 /* glibc declares this option as an enum, so use its Linux ABI value. */
 #define PTRACE_O_EXITKILL (1U << 20)
-#endif
-
-#ifndef SYS_SENDMMSG
-#define SYS_SENDMMSG 20
 #endif
 
 extern char **environ;
@@ -631,11 +622,6 @@ static const struct syscall_rule_spec compat_syscall_rules[] = {
 };
 #endif
 #endif /* ENABLE_SECCOMP_BPF */
-
-static bool is_compat32_abi(enum tracee_abi abi)
-{
-	return abi == TRACEE_ABI_I386 || abi == TRACEE_ABI_ARM32;
-}
 
 static enum tracer_syscall resolve_native_syscall(int nr)
 {

@@ -18,7 +18,7 @@ gcc -I. -x c -fsyntax-only - <<'EOF'
 enum { native_clone3 = SYS_clone3 };
 #undef SYS_clone3
 #undef __NR_clone3
-#include "graftcp.h"
+#include "tracer.h"
 _Static_assert(SYS_clone3 == native_clone3, "incorrect clone3 fallback");
 #endif
 EOF
