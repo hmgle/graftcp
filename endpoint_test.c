@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "tracer.h"
+#include "endpoint.h"
 
 static int test_endpoint_and_dns(void)
 {

@@ -24,6 +24,7 @@
 #include <linux/net.h>
 
 #include "tracer.h"
+#include "endpoint.h"
 
 /* Values from the Linux UAPI, also usable with older C library headers. */
 #define GRAFTCP_CLOSE_RANGE_UNSHARE (1U << 1)

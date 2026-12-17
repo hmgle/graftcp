@@ -18,6 +18,7 @@
 #include <stdlib.h>
 
 #include "tracer.h"
+#include "endpoint.h"
 
 static bool port_matches(uint16_t port, uint16_t expected)
 {

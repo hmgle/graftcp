@@ -20,6 +20,7 @@
 #include <sys/uio.h>
 
 #include "tracer.h"
+#include "endpoint.h"
 
 #define UDP_RESERVE_TOKEN_MASK 0xffffffffULL
 #define UDP_RESERVE_NO_FINISH  (1ULL << 32)
