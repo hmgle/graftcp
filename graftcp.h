@@ -89,6 +89,13 @@ enum tracee_queue_state {
 	QUEUE_WAITING_CHILD,
 };
 
+enum tracee_abi {
+	TRACEE_ABI_NATIVE = 0,
+	TRACEE_ABI_I386,	/* 32-bit x86 compat on x86_64 */
+	TRACEE_ABI_ARM32,	/* 32-bit ARM EABI compat on aarch64 */
+	TRACEE_ABI_UNKNOWN,	/* unsupported ABI (e.g. x32) */
+};
+
 enum syscall_exit_op {
 	EXIT_NONE = 0,
 	EXIT_SOCKET,
@@ -106,6 +113,7 @@ struct proc_info {
 	unsigned int flags;
 	enum tracee_queue_state queue_state;
 	enum syscall_exit_op exit_op;
+	enum tracee_abi abi;
 	int csn;		/* current syscall number */
 	uint64_t creation_seq;
 	struct proc_info *creation_prev;
@@ -151,6 +159,7 @@ struct proc_info {
 };
 
 struct syscall_entry_info {
+	enum tracee_abi abi;
 	int nr;
 	unsigned long args[6];
 };
@@ -256,7 +265,7 @@ bool tracked_socket_table_shared(const struct proc_info *pinfp);
 
 int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
 			   struct syscall_entry_info *info);
-long get_retval(struct ptrace_ops_state *ops, pid_t pid);
+long get_retval(struct ptrace_ops_state *ops, pid_t pid, enum tracee_abi abi);
 
 int getdata(struct ptrace_ops_state *ops, struct proc_info *pinfp,
 	    unsigned long addr, void *dst, size_t len);

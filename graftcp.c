@@ -39,11 +39,9 @@
 #include "graftcp.h"
 #include "cidr-trie.h"
 
-#ifdef SYS_close_range
 /* Values from the Linux UAPI, also usable with older C library headers. */
 #define GRAFTCP_CLOSE_RANGE_UNSHARE (1U << 1)
 #define GRAFTCP_CLOSE_RANGE_CLOEXEC (1U << 2)
-#endif
 
 #ifndef PTRACE_O_EXITKILL
 /* glibc declares this option as an enum, so use its Linux ABI value. */
@@ -478,14 +476,26 @@ enum tracer_syscall {
 	TRACER_SYS_SOCKETCALL,
 };
 
-#ifdef ENABLE_SECCOMP_BPF
 #if defined(__x86_64__) && !defined(__ILP32__)
+#define GRAFTCP_COMPAT_ABI TRACEE_ABI_I386
+#define GRAFTCP_HAS_SOCKETCALL_BPF 1
+#ifdef ENABLE_SECCOMP_BPF
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_X86_64
+#define GRAFTCP_COMPAT_AUDIT_ARCH AUDIT_ARCH_I386
+#endif
 #elif defined(__i386__)
+#define GRAFTCP_HAS_SOCKETCALL_BPF 1
+#ifdef ENABLE_SECCOMP_BPF
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_I386
+#endif
 #elif (defined(__aarch64__) || defined(__arm64__)) && !defined(__AARCH64EB__)
+#define GRAFTCP_COMPAT_ABI TRACEE_ABI_ARM32
+#ifdef ENABLE_SECCOMP_BPF
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#define GRAFTCP_COMPAT_AUDIT_ARCH AUDIT_ARCH_ARM
+#endif
 #elif defined(__arm__)
+#ifdef ENABLE_SECCOMP_BPF
 #if defined(__ARMEB__)
 #ifdef AUDIT_ARCH_ARMEB
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_ARMEB
@@ -494,7 +504,9 @@ enum tracer_syscall {
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_ARM
 #endif
 #endif
+#endif
 
+#ifdef ENABLE_SECCOMP_BPF
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 #define SECCOMP_ARG_LO32_OFFSET(arg)					\
 	(offsetof(struct seccomp_data, args[arg]) + sizeof(uint32_t))
@@ -506,6 +518,7 @@ enum tracer_syscall {
 enum seccomp_label {
 	BPF_LBL_ALLOW = 0,
 	BPF_LBL_TRACE,
+	BPF_LBL_COMPAT_ARCH,
 	BPF_LBL_IOCTL,
 	BPF_LBL_FCNTL,
 	BPF_LBL_UNSHARE,
@@ -578,6 +591,60 @@ static const struct syscall_rule_spec native_syscall_rules[] = {
 #endif
 };
 
+#if defined(__x86_64__) && !defined(__ILP32__)
+/* Linux i386 syscall numbers for 32-bit compat tracees on x86_64. */
+static const struct syscall_rule_spec compat_syscall_rules[] = {
+	SYSCALL_RULE(2, TRACER_SYS_FORK, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(6, TRACER_SYS_CLOSE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(41, TRACER_SYS_DUP, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(54, TRACER_SYS_IOCTL, BPF_LBL_IOCTL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(55, TRACER_SYS_FCNTL, BPF_LBL_FCNTL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(63, TRACER_SYS_DUP2, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(102, TRACER_SYS_SOCKETCALL, BPF_LBL_SOCKETCALL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(120, TRACER_SYS_CLONE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(190, TRACER_SYS_VFORK, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(221, TRACER_SYS_FCNTL, BPF_LBL_FCNTL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(310, TRACER_SYS_UNSHARE, BPF_LBL_UNSHARE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(330, TRACER_SYS_DUP3, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(345, TRACER_SYS_SENDMMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(359, TRACER_SYS_SOCKET, BPF_LBL_SOCKET, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(362, TRACER_SYS_CONNECT, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(366, TRACER_SYS_SETSOCKOPT, BPF_LBL_SETSOCKOPT, SECCOMP_MODE_UDP),
+	SYSCALL_RULE(369, TRACER_SYS_SENDTO, BPF_LBL_SENDTO, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(370, TRACER_SYS_SENDMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(435, TRACER_SYS_CLONE3, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(436, TRACER_SYS_CLOSE_RANGE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+};
+#elif (defined(__aarch64__) || defined(__arm64__)) && !defined(__AARCH64EB__)
+/* Linux ARM EABI syscall numbers for 32-bit compat tracees on aarch64. */
+static const struct syscall_rule_spec compat_syscall_rules[] = {
+	SYSCALL_RULE(2, TRACER_SYS_FORK, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(6, TRACER_SYS_CLOSE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(41, TRACER_SYS_DUP, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(54, TRACER_SYS_IOCTL, BPF_LBL_IOCTL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(55, TRACER_SYS_FCNTL, BPF_LBL_FCNTL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(63, TRACER_SYS_DUP2, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(120, TRACER_SYS_CLONE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(190, TRACER_SYS_VFORK, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(221, TRACER_SYS_FCNTL, BPF_LBL_FCNTL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(281, TRACER_SYS_SOCKET, BPF_LBL_SOCKET, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(283, TRACER_SYS_CONNECT, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(290, TRACER_SYS_SENDTO, BPF_LBL_SENDTO, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(294, TRACER_SYS_SETSOCKOPT, BPF_LBL_SETSOCKOPT, SECCOMP_MODE_UDP),
+	SYSCALL_RULE(296, TRACER_SYS_SENDMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(337, TRACER_SYS_UNSHARE, BPF_LBL_UNSHARE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(358, TRACER_SYS_DUP3, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(374, TRACER_SYS_SENDMMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(435, TRACER_SYS_CLONE3, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(436, TRACER_SYS_CLOSE_RANGE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+};
+#endif
+
+static bool is_compat32_abi(enum tracee_abi abi)
+{
+	return abi == TRACEE_ABI_I386 || abi == TRACEE_ABI_ARM32;
+}
+
 static enum tracer_syscall lookup_syscall_rule(const struct syscall_rule_spec *table,
 					       size_t count, int nr)
 {
@@ -587,6 +654,25 @@ static enum tracer_syscall lookup_syscall_rule(const struct syscall_rule_spec *t
 		if (table[i].nr == (uint32_t)nr)
 			return table[i].id;
 	}
+	return TRACER_SYS_NONE;
+}
+
+static enum tracer_syscall resolve_syscall(enum tracee_abi abi, int nr)
+{
+	if (abi == TRACEE_ABI_NATIVE) {
+		return lookup_syscall_rule(
+			native_syscall_rules,
+			sizeof(native_syscall_rules) / sizeof(native_syscall_rules[0]),
+			nr);
+	}
+#ifdef GRAFTCP_COMPAT_ABI
+	if (abi == GRAFTCP_COMPAT_ABI) {
+		return lookup_syscall_rule(
+			compat_syscall_rules,
+			sizeof(compat_syscall_rules) / sizeof(compat_syscall_rules[0]),
+			nr);
+	}
+#endif
 	return TRACER_SYS_NONE;
 }
 
@@ -604,10 +690,10 @@ struct bpf_fixup {
 };
 
 struct bpf_builder {
-	struct sock_filter insns[128];
+	struct sock_filter insns[256];
 	uint16_t len;
 	int16_t labels[BPF_LBL_COUNT];
-	struct bpf_fixup fixups[128];
+	struct bpf_fixup fixups[256];
 	uint16_t nfixups;
 	bool overflow;
 };
@@ -785,16 +871,42 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 
 	bpf_init(b);
 #ifdef GRAFTCP_AUDIT_ARCH
-	/* Only intercept native-ABI syscalls so compat syscalls never match
-	 * unrelated native syscall numbers. */
+	/* Match native ABI (and compat 32-bit ABI when supported); allow any
+	 * other architecture safely so numbers never collide. */
 	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 						 offsetof(struct seccomp_data, arch)));
+#ifdef GRAFTCP_COMPAT_AUDIT_ARCH
+	bpf_emit(b, (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+						 GRAFTCP_AUDIT_ARCH, 1, 0));
+	bpf_ja_to(b, BPF_LBL_COMPAT_ARCH);
+#else
 	bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, GRAFTCP_AUDIT_ARCH,
 		   -1, BPF_LBL_ALLOW);
+#endif
 #endif
 	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 						 offsetof(struct seccomp_data, nr)));
 	bpf_emit_bst(b, rules, 0, nrules);
+
+#ifdef GRAFTCP_COMPAT_AUDIT_ARCH
+	{
+		struct seccomp_rule compat_rules[32];
+		unsigned int ncompat = collect_seccomp_rules(
+			compat_syscall_rules,
+			sizeof(compat_syscall_rules) / sizeof(compat_syscall_rules[0]),
+			trace_dgram, trace_udp,
+			compat_rules, sizeof(compat_rules) / sizeof(compat_rules[0]));
+
+		if (ncompat == 0)
+			return 0;
+		bpf_bind(b, BPF_LBL_COMPAT_ARCH);
+		bpf_jmp_to(b, BPF_JMP | BPF_JEQ | BPF_K, GRAFTCP_COMPAT_AUDIT_ARCH,
+			   -1, BPF_LBL_ALLOW);
+		bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+							 offsetof(struct seccomp_data, nr)));
+		bpf_emit_bst(b, compat_rules, 0, ncompat);
+	}
+#endif
 
 	/* ioctl(fd, request): only FIOCLEX / FIONCLEX affect cloexec tracking. */
 	bpf_bind(b, BPF_LBL_IOCTL);
@@ -873,7 +985,7 @@ static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
 			   BPF_LBL_ALLOW, BPF_LBL_TRACE);
 	}
 
-#ifdef SYS_socketcall
+#ifdef GRAFTCP_HAS_SOCKETCALL_BPF
 	/* socketcall(call, args): only trace multiplexed socket calls we handle. */
 	bpf_bind(b, BPF_LBL_SOCKETCALL);
 	bpf_emit(b, (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
@@ -1248,6 +1360,52 @@ static void sendto_pre_handle(struct tracer_ctx *ctx,
 				      saved.token);
 }
 
+struct compat_msghdr {
+	uint32_t msg_name;
+	int32_t msg_namelen;
+	uint32_t msg_iov;
+	uint32_t msg_iovlen;
+	uint32_t msg_control;
+	uint32_t msg_controllen;
+	uint32_t msg_flags;
+};
+
+struct compat_mmsghdr {
+	struct compat_msghdr msg_hdr;
+	uint32_t msg_len;
+};
+
+struct msg_dest_ref {
+	unsigned long addr;
+	int len;
+};
+
+static bool read_msghdr_dest(struct tracer_ctx *ctx, struct proc_info *pinfp,
+			     unsigned long msg_addr, bool compat32,
+			     struct msg_dest_ref *out)
+{
+	if (compat32) {
+		struct compat_msghdr cmsg;
+
+		if (getdata(&ctx->ops, pinfp, msg_addr, &cmsg,
+			    offsetof(struct compat_msghdr, msg_namelen) +
+			    sizeof(cmsg.msg_namelen)) < 0)
+			return false;
+		out->addr = (unsigned long)cmsg.msg_name;
+		out->len = (int)cmsg.msg_namelen;
+		return true;
+	}
+	struct msghdr msg;
+
+	if (getdata(&ctx->ops, pinfp, msg_addr, &msg,
+		    offsetof(struct msghdr, msg_namelen) +
+		    sizeof(msg.msg_namelen)) < 0)
+		return false;
+	out->addr = (unsigned long)msg.msg_name;
+	out->len = (int)msg.msg_namelen;
+	return true;
+}
+
 static void sendmsg_pre_handle(struct tracer_ctx *ctx,
 			       struct proc_info *pinfp,
 			       const struct syscall_entry_info *info)
@@ -1255,20 +1413,17 @@ static void sendmsg_pre_handle(struct tracer_ctx *ctx,
 	int socket_fd = (int)info->args[0];
 	unsigned long msg_addr = info->args[1];
 	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
-	struct msghdr msg;
+	struct msg_dest_ref ref;
 	struct saved_sockaddr saved;
 
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM ||
 	    msg_addr == 0)
 		return;
-	if (getdata(&ctx->ops, pinfp, msg_addr, &msg,
-		    offsetof(struct msghdr, msg_namelen) +
-		    sizeof(msg.msg_namelen)) < 0)
+	if (!read_msghdr_dest(ctx, pinfp, msg_addr, is_compat32_abi(info->abi), &ref))
 		return;
-	if (msg.msg_name == NULL)
+	if (ref.addr == 0)
 		return;
-	if (rewrite_udp_sockaddr(ctx, pinfp, (unsigned long)msg.msg_name,
-				 (int)msg.msg_namelen,
+	if (rewrite_udp_sockaddr(ctx, pinfp, ref.addr, ref.len,
 				 udp_send_may_retain_dest(sock, info->args[2]),
 				 &saved))
 		save_pending_sockaddr(pinfp, saved.addr, saved.data, saved.len,
@@ -1372,7 +1527,7 @@ static void append_batch_restore(struct proc_info *pinfp,
  * sequential handling if buffers overlap or any batch VM operation fails. */
 static bool try_batch_rewrite_sendmmsg(struct tracer_ctx *ctx,
 				       struct proc_info *pinfp,
-				       const struct mmsghdr *msgs,
+				       const struct msg_dest_ref *refs,
 				       unsigned int n,
 				       unsigned int base_index,
 				       unsigned int total_count,
@@ -1390,8 +1545,8 @@ static bool try_batch_rewrite_sendmmsg(struct tracer_ctx *ctx,
 		return false;
 
 	for (unsigned int k = 0; k < n; k++) {
-		unsigned long a = (unsigned long)msgs[k].msg_hdr.msg_name;
-		int alen = (int)msgs[k].msg_hdr.msg_namelen;
+		unsigned long a = refs[k].addr;
+		int alen = refs[k].len;
 		size_t rlen;
 		bool dup = false;
 
@@ -1604,8 +1759,15 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 	unsigned long base_addr = info->args[1];
 	/* Like the kernel, use the low 32 bits of vlen and cap it at UIO_MAXIOV. */
 	unsigned int count = (unsigned int)info->args[2];
+	bool compat32 = is_compat32_abi(info->abi);
+	size_t stride = compat32 ? sizeof(struct compat_mmsghdr) : sizeof(struct mmsghdr);
+	unsigned long addr_limit = compat32 ? (unsigned long)UINT32_MAX : ULONG_MAX;
 	struct tracked_socket *sock;
-	struct mmsghdr chunk_msgs[64];
+	union {
+		struct mmsghdr native[64];
+		struct compat_mmsghdr compat[64];
+	} chunk_msgs;
+	struct msg_dest_ref refs[64];
 	bool may_retain;
 
 	assert(pinfp->batch_restore_count == 0);
@@ -1621,9 +1783,9 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 
 	unsigned int i = 0;
 	unsigned long addr = base_addr;
-	while (i < count && addr <= ULONG_MAX - sizeof(struct mmsghdr)) {
+	while (i < count && addr <= addr_limit - stride) {
 		unsigned int chunk = count - i;
-		unsigned long max_fit = (ULONG_MAX - addr) / sizeof(struct mmsghdr);
+		unsigned long max_fit = (addr_limit - addr) / stride;
 
 		if (chunk > 64)
 			chunk = 64;
@@ -1635,30 +1797,39 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 		bool hit_fault = false;
 
 		if (chunk > 1) {
-			size_t want_bytes = (size_t)chunk * sizeof(struct mmsghdr);
+			size_t want_bytes = (size_t)chunk * stride;
 
-			got = getdata_partial(&ctx->ops, pinfp, addr, chunk_msgs, want_bytes);
+			got = getdata_partial(&ctx->ops, pinfp, addr, &chunk_msgs, want_bytes);
 			if (got >= 0) {
-				bulk_have = (unsigned int)((size_t)got / sizeof(struct mmsghdr));
+				bulk_have = (unsigned int)((size_t)got / stride);
 				hit_fault = (size_t)got < want_bytes;
 			}
 		}
 
 		if (got >= 0) {
-			if (try_batch_rewrite_sendmmsg(ctx, pinfp, chunk_msgs, bulk_have,
+			for (unsigned int k = 0; k < bulk_have; k++) {
+				if (compat32) {
+					refs[k].addr = (unsigned long)chunk_msgs.compat[k].msg_hdr.msg_name;
+					refs[k].len = (int)chunk_msgs.compat[k].msg_hdr.msg_namelen;
+				} else {
+					refs[k].addr = (unsigned long)chunk_msgs.native[k].msg_hdr.msg_name;
+					refs[k].len = (int)chunk_msgs.native[k].msg_hdr.msg_namelen;
+				}
+			}
+			if (try_batch_rewrite_sendmmsg(ctx, pinfp, refs, bulk_have,
 						       i, count, may_retain)) {
 				i += bulk_have;
-				addr += (unsigned long)bulk_have * sizeof(struct mmsghdr);
+				addr += (unsigned long)bulk_have * stride;
 			} else {
 				for (unsigned int k = 0; k < bulk_have;
-				     k++, i++, addr += sizeof(struct mmsghdr)) {
+				     k++, i++, addr += stride) {
 					struct saved_sockaddr saved;
 
-					if (chunk_msgs[k].msg_hdr.msg_name == NULL)
+					if (refs[k].addr == 0)
 						continue;
 					if (!rewrite_udp_sockaddr(ctx, pinfp,
-								  (unsigned long)chunk_msgs[k].msg_hdr.msg_name,
-								  (int)chunk_msgs[k].msg_hdr.msg_namelen,
+								  refs[k].addr,
+								  refs[k].len,
 								  may_retain, &saved))
 						continue;
 					saved.index = i;
@@ -1667,17 +1838,13 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 			}
 			if (hit_fault) {
 				/* One trailing entry may still have its msg_name/msg_namelen mapped. */
-				struct msghdr hdr;
+				struct msg_dest_ref tail;
 				struct saved_sockaddr saved;
 
-				if (i < count && addr <= ULONG_MAX - sizeof(struct mmsghdr) &&
-				    getdata(&ctx->ops, pinfp, addr, &hdr,
-					    offsetof(struct msghdr, msg_namelen) +
-					    sizeof(hdr.msg_namelen)) == 0 &&
-				    hdr.msg_name != NULL &&
-				    rewrite_udp_sockaddr(ctx, pinfp,
-							 (unsigned long)hdr.msg_name,
-							 (int)hdr.msg_namelen,
+				if (i < count && addr <= addr_limit - stride &&
+				    read_msghdr_dest(ctx, pinfp, addr, compat32, &tail) &&
+				    tail.addr != 0 &&
+				    rewrite_udp_sockaddr(ctx, pinfp, tail.addr, tail.len,
 							 may_retain, &saved)) {
 					saved.index = i;
 					append_batch_restore(pinfp, &saved, count);
@@ -1686,20 +1853,16 @@ static void sendmmsg_pre_handle(struct tracer_ctx *ctx,
 			}
 		} else {
 			/* Single message or fallback without process_vm_readv. */
-			for (unsigned int k = 0; k < chunk && addr <= ULONG_MAX - sizeof(struct mmsghdr);
-			     k++, i++, addr += sizeof(struct mmsghdr)) {
-				struct msghdr hdr;
+			for (unsigned int k = 0; k < chunk && addr <= addr_limit - stride;
+			     k++, i++, addr += stride) {
+				struct msg_dest_ref ref;
 				struct saved_sockaddr saved;
 
-				if (getdata(&ctx->ops, pinfp, addr, &hdr,
-					    offsetof(struct msghdr, msg_namelen) +
-					    sizeof(hdr.msg_namelen)) < 0)
+				if (!read_msghdr_dest(ctx, pinfp, addr, compat32, &ref))
 					goto done;
-				if (hdr.msg_name == NULL)
+				if (ref.addr == 0)
 					continue;
-				if (!rewrite_udp_sockaddr(ctx, pinfp,
-							  (unsigned long)hdr.msg_name,
-							  (int)hdr.msg_namelen,
+				if (!rewrite_udp_sockaddr(ctx, pinfp, ref.addr, ref.len,
 							  may_retain, &saved))
 					continue;
 				saved.index = i;
@@ -1777,6 +1940,7 @@ static void socketcall_pre_handle(struct tracer_ctx *ctx,
 	if (getdata(&ctx->ops, pinfp, args_addr, raw_args,
 		    nargs * sizeof(raw_args[0])) < 0)
 		return;
+	sub.abi = info->abi;
 	sub.nr = info->nr;
 	for (size_t i = 0; i < nargs; i++)
 		sub.args[i] = (unsigned long)raw_args[i];
@@ -1902,8 +2066,11 @@ static uint64_t clone_pre_handle(struct proc_info *pinfp,
 
 #if defined(__x86_64__)
 	if (flags & CLONE_UNTRACED) {
+		unsigned long reg_off = info->abi == TRACEE_ABI_I386 ?
+					(unsigned long)(sizeof(long) * RBX) :
+					(unsigned long)(sizeof(long) * RDI);
 		if (ptrace(PTRACE_POKEUSER, pinfp->pid,
-			   (void *)(sizeof(long) * RDI),
+			   (void *)reg_off,
 			   (void *)(flags & ~CLONE_UNTRACED)) < 0)
 			perror("ptrace(PTRACE_POKEUSER)");
 		else
@@ -2220,12 +2387,10 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 
 	if (get_syscall_entry_info(&ctx->ops, pinfp->pid, &info) < 0)
 		return -1;
+	pinfp->abi = info.abi;
 	pinfp->csn = info.nr;
 	pinfp->exit_op = EXIT_NONE;
-	sys = lookup_syscall_rule(
-		native_syscall_rules,
-		sizeof(native_syscall_rules) / sizeof(native_syscall_rules[0]),
-		info.nr);
+	sys = resolve_syscall(info.abi, info.nr);
 	switch (sys) {
 	case TRACER_SYS_NONE:
 		break;
@@ -2410,7 +2575,7 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 	case EXIT_NONE:
 		break;
 	case EXIT_SOCKET:
-		child_ret = get_retval(&ctx->ops, pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
 		if (errno) {
 			/* Let the wait loop collect the tracee exit status. */
 			if (errno == ESRCH)
@@ -2426,7 +2591,7 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 		if (pinfp->pending.sockaddr.udp_token != 0) {
 			int ret_err;
 
-			child_ret = get_retval(&ctx->ops, pinfp->pid);
+			child_ret = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
 			ret_err = errno;
 			/* An unreadable result may have installed the destination. */
 			finish_pending_udp_use(pinfp, child_ret >= 0 || ret_err != 0);
@@ -2446,7 +2611,7 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 			finish_udp_batch(ctx, pinfp, UINT_MAX, true);
 			break;
 		}
-		child_ret = get_retval(&ctx->ops, pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
 		if (errno != 0) {
 			/* An unreadable result may have sent the whole batch.
 			 * Skip restore only if the tracee is gone (ESRCH). */
@@ -2462,7 +2627,7 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 				 (unsigned int)(child_ret == -EFAULT), true);
 		break;
 	case EXIT_DUP:
-		child_ret = get_retval(&ctx->ops, pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
 		if (errno) {
 			clear_pending_dup_snapshot(pinfp);
 			if (errno == ESRCH)
@@ -2473,7 +2638,7 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 		dup_exiting_handle(pinfp, (int)child_ret);
 		break;
 	case EXIT_CLOEXEC:
-		child_ret = get_retval(&ctx->ops, pinfp->pid);
+		child_ret = get_retval(&ctx->ops, pinfp->pid, pinfp->abi);
 		if (errno) {
 			if (errno == ESRCH)
 				break;
@@ -2485,12 +2650,11 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 					   pinfp->pending.cloexec.cloexec);
 		break;
 	case EXIT_UNSHARE_FILES:
-		if (get_retval(&ctx->ops, pinfp->pid) == 0 && errno == 0)
+		if (get_retval(&ctx->ops, pinfp->pid, pinfp->abi) == 0 && errno == 0)
 			unshare_files(pinfp);
 		break;
-#ifdef SYS_close_range
 	case EXIT_CLOSE_RANGE:
-		if (get_retval(&ctx->ops, pinfp->pid) == 0 && errno == 0) {
+		if (get_retval(&ctx->ops, pinfp->pid, pinfp->abi) == 0 && errno == 0) {
 			if (pinfp->pending.close_range.flags & GRAFTCP_CLOSE_RANGE_UNSHARE)
 				unshare_files(pinfp);
 			close_tracked_range(pinfp,
@@ -2500,10 +2664,6 @@ static int trace_syscall_exiting(struct tracer_ctx *ctx,
 					     GRAFTCP_CLOSE_RANGE_CLOEXEC) != 0);
 		}
 		break;
-#else
-	case EXIT_CLOSE_RANGE:
-		break;
-#endif
 	case EXIT_CHILD_CREATE:
 		break;
 	}

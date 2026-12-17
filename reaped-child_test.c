@@ -440,6 +440,46 @@ static int test_seccomp_filter(void)
 	EXPECT(both, SYS_socketcall, SYS_SETSOCKOPT, 0x1000, 0, SECCOMP_RET_TRACE);
 	EXPECT(both, SYS_socketcall, SYS_RECVFROM, 0x1000, 0, SECCOMP_RET_ALLOW);
 #endif
+#if defined(__x86_64__) && !defined(__ILP32__)
+	/* x32 syscalls share AUDIT_ARCH_X86_64 with bit 30 set and must be allowed. */
+	if (run_filter(&both, AUDIT_ARCH_X86_64, 0x40000000U | 42U, 3, 0, 0) != SECCOMP_RET_ALLOW) {
+		fprintf(stderr, "x32 syscall was not allowed\n");
+		return 1;
+	}
+	/* Compat i386 syscalls on x86_64 (direct and multiplexed socketcall). */
+	if (run_filter(&tcp, AUDIT_ARCH_I386, 359, AF_INET, SOCK_STREAM, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&tcp, AUDIT_ARCH_I386, 359, AF_UNIX, SOCK_STREAM, 0) != SECCOMP_RET_ALLOW ||
+	    run_filter(&tcp, AUDIT_ARCH_I386, 362, 3, 0, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&tcp, AUDIT_ARCH_I386, 102, SYS_CONNECT, 0x1000, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&tcp, AUDIT_ARCH_I386, 102, SYS_SEND, 0x1000, 0) != SECCOMP_RET_ALLOW ||
+	    run_filter(&tcp, AUDIT_ARCH_I386, 102, SYS_SENDTO, 0x1000, 0) != SECCOMP_RET_ALLOW ||
+	    run_filter(&both, AUDIT_ARCH_I386, 102, SYS_SENDMSG, 0x1000, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_I386, 102, SYS_SENDMMSG, 0x1000, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_I386, 102, SYS_SETSOCKOPT, 0x1000, 0) != SECCOMP_RET_TRACE ||
+	    run_filter6(&both, AUDIT_ARCH_I386, 369, 3, 0, 0, 0, 0, 0) != SECCOMP_RET_ALLOW ||
+	    run_filter6(&both, AUDIT_ARCH_I386, 369, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in)) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_I386, 345, 3, 0, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_I386, 366, 3, IPPROTO_UDP, UDP_CORK) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_I386, 221, 3, F_DUPFD_CLOEXEC, 3) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_I386, 221, 3, F_GETFL, 0) != SECCOMP_RET_ALLOW ||
+	    run_filter(&both, AUDIT_ARCH_I386, 20, 0, 0, 0) != SECCOMP_RET_ALLOW) {
+		fprintf(stderr, "x86_64 compat i386 seccomp rule mismatch\n");
+		return 1;
+	}
+#elif (defined(__aarch64__) || defined(__arm64__)) && !defined(__AARCH64EB__)
+	/* Compat ARM EABI syscalls on aarch64. */
+	if (run_filter(&tcp, AUDIT_ARCH_ARM, 281, AF_INET, SOCK_STREAM, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&tcp, AUDIT_ARCH_ARM, 283, 3, 0, 0) != SECCOMP_RET_TRACE ||
+	    run_filter6(&both, AUDIT_ARCH_ARM, 290, 3, 0, 0, 0, 0, 0) != SECCOMP_RET_ALLOW ||
+	    run_filter6(&both, AUDIT_ARCH_ARM, 290, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in)) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_ARM, 296, 3, 0, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_ARM, 374, 3, 0, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_ARM, 294, 3, IPPROTO_UDP, UDP_CORK) != SECCOMP_RET_TRACE ||
+	    run_filter(&both, AUDIT_ARCH_ARM, 20, 0, 0, 0) != SECCOMP_RET_ALLOW) {
+		fprintf(stderr, "aarch64 compat arm32 seccomp rule mismatch\n");
+		return 1;
+	}
+#endif
 #undef EXPECT6
 #undef EXPECT
 	return 0;

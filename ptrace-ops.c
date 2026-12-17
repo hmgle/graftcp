@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include "graftcp.h"
 #include <sys/uio.h>
+#include <linux/audit.h>
 #include <linux/ptrace.h>
 
 #ifndef offsetof
@@ -40,7 +41,52 @@ static bool is_unsupported_ptrace_errno(int err)
 {
 	return err == EIO || err == EINVAL || err == EOPNOTSUPP || err == ENOSYS;
 }
+
+static enum tracee_abi abi_from_audit_arch(uint32_t arch, int nr)
+{
+#if defined(__x86_64__) && !defined(__ILP32__)
+	if (arch == AUDIT_ARCH_X86_64) {
+		if (((uint32_t)nr & 0x40000000U) != 0)
+			return TRACEE_ABI_UNKNOWN;
+		return TRACEE_ABI_NATIVE;
+	}
+	if (arch == AUDIT_ARCH_I386)
+		return TRACEE_ABI_I386;
+	return TRACEE_ABI_UNKNOWN;
+#elif defined(__i386__)
+	(void)nr;
+	return arch == AUDIT_ARCH_I386 ? TRACEE_ABI_NATIVE : TRACEE_ABI_UNKNOWN;
+#elif (defined(__aarch64__) || defined(__arm64__)) && !defined(__AARCH64EB__)
+	(void)nr;
+	if (arch == AUDIT_ARCH_AARCH64)
+		return TRACEE_ABI_NATIVE;
+	if (arch == AUDIT_ARCH_ARM)
+		return TRACEE_ABI_ARM32;
+	return TRACEE_ABI_UNKNOWN;
+#elif defined(__arm__)
+	(void)nr;
+#if defined(__ARMEB__)
+#ifdef AUDIT_ARCH_ARMEB
+	return arch == AUDIT_ARCH_ARMEB ? TRACEE_ABI_NATIVE : TRACEE_ABI_UNKNOWN;
+#else
+	(void)arch;
+	return TRACEE_ABI_NATIVE;
 #endif
+#else
+	return arch == AUDIT_ARCH_ARM ? TRACEE_ABI_NATIVE : TRACEE_ABI_UNKNOWN;
+#endif
+#else
+	(void)arch;
+	(void)nr;
+	return TRACEE_ABI_NATIVE;
+#endif
+}
+#endif
+
+static bool is_compat32_tracee_abi(enum tracee_abi abi)
+{
+	return abi == TRACEE_ABI_I386 || abi == TRACEE_ABI_ARM32;
+}
 
 static int get_syscall_entry_info_regs(pid_t pid,
 				       struct syscall_entry_info *info)
@@ -51,7 +97,20 @@ static int get_syscall_entry_info_regs(pid_t pid,
 	errno = 0;
 	if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0)
 		return -1;
+	if (regs.cs == 0x23) {
+		info->abi = TRACEE_ABI_I386;
+		info->nr = (int)(int32_t)regs.orig_rax;
+		info->args[0] = (unsigned long)(uint32_t)regs.rbx;
+		info->args[1] = (unsigned long)(uint32_t)regs.rcx;
+		info->args[2] = (unsigned long)(uint32_t)regs.rdx;
+		info->args[3] = (unsigned long)(uint32_t)regs.rsi;
+		info->args[4] = (unsigned long)(uint32_t)regs.rdi;
+		info->args[5] = (unsigned long)(uint32_t)regs.rbp;
+		return 0;
+	}
 	info->nr = (int)regs.orig_rax;
+	info->abi = (((uint32_t)regs.orig_rax & 0x40000000U) != 0) ?
+		    TRACEE_ABI_UNKNOWN : TRACEE_ABI_NATIVE;
 	info->args[0] = regs.rdi;
 	info->args[1] = regs.rsi;
 	info->args[2] = regs.rdx;
@@ -65,6 +124,7 @@ static int get_syscall_entry_info_regs(pid_t pid,
 	errno = 0;
 	if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0)
 		return -1;
+	info->abi = TRACEE_ABI_NATIVE;
 	info->nr = (int)regs.orig_eax;
 	info->args[0] = (unsigned long)regs.ebx;
 	info->args[1] = (unsigned long)regs.ecx;
@@ -79,6 +139,7 @@ static int get_syscall_entry_info_regs(pid_t pid,
 	errno = 0;
 	if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0)
 		return -1;
+	info->abi = TRACEE_ABI_NATIVE;
 	info->nr = (int)regs.ARM_r7;
 	info->args[0] = (unsigned long)regs.ARM_ORIG_r0;
 	info->args[1] = (unsigned long)regs.ARM_r1;
@@ -102,18 +163,20 @@ static int get_syscall_entry_info_regs(pid_t pid,
 		return -1;
 	switch (iov.iov_len) {
 	case sizeof(regs.aarch64_r):
+		info->abi = TRACEE_ABI_NATIVE;
 		info->nr = (int)regs.aarch64_r.regs[8];
 		for (int i = 0; i < 6; i++)
 			info->args[i] = (unsigned long)regs.aarch64_r.regs[i];
 		return 0;
 	case sizeof(regs.arm_r):
-		info->nr = (int)regs.arm_r.ARM_r7;
-		info->args[0] = (unsigned long)regs.arm_r.ARM_ORIG_r0;
-		info->args[1] = (unsigned long)regs.arm_r.ARM_r1;
-		info->args[2] = (unsigned long)regs.arm_r.ARM_r2;
-		info->args[3] = (unsigned long)regs.arm_r.ARM_r3;
-		info->args[4] = (unsigned long)regs.arm_r.ARM_r4;
-		info->args[5] = (unsigned long)regs.arm_r.ARM_r5;
+		info->abi = TRACEE_ABI_ARM32;
+		info->nr = (int)(int32_t)regs.arm_r.ARM_r7;
+		info->args[0] = (unsigned long)(uint32_t)regs.arm_r.ARM_ORIG_r0;
+		info->args[1] = (unsigned long)(uint32_t)regs.arm_r.ARM_r1;
+		info->args[2] = (unsigned long)(uint32_t)regs.arm_r.ARM_r2;
+		info->args[3] = (unsigned long)(uint32_t)regs.arm_r.ARM_r3;
+		info->args[4] = (unsigned long)(uint32_t)regs.arm_r.ARM_r4;
+		info->args[5] = (unsigned long)(uint32_t)regs.arm_r.ARM_r5;
 		return 0;
 	default:
 		errno = EIO;
@@ -141,14 +204,20 @@ int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
 			ops->syscall_info_support = 1;
 			if (si.op == PTRACE_SYSCALL_INFO_SECCOMP) {
 				info->nr = (int)si.seccomp.nr;
+				info->abi = abi_from_audit_arch(si.arch, info->nr);
 				for (int i = 0; i < 6; i++)
-					info->args[i] = (unsigned long)si.seccomp.args[i];
+					info->args[i] = is_compat32_tracee_abi(info->abi) ?
+						(unsigned long)(uint32_t)si.seccomp.args[i] :
+						(unsigned long)si.seccomp.args[i];
 				return 0;
 			}
 			if (si.op == PTRACE_SYSCALL_INFO_ENTRY) {
 				info->nr = (int)si.entry.nr;
+				info->abi = abi_from_audit_arch(si.arch, info->nr);
 				for (int i = 0; i < 6; i++)
-					info->args[i] = (unsigned long)si.entry.args[i];
+					info->args[i] = is_compat32_tracee_abi(info->abi) ?
+						(unsigned long)(uint32_t)si.entry.args[i] :
+						(unsigned long)si.entry.args[i];
 				return 0;
 			}
 		} else if (errno == ESRCH) {
@@ -161,7 +230,7 @@ int get_syscall_entry_info(struct ptrace_ops_state *ops, pid_t pid,
 	return get_syscall_entry_info_regs(pid, info);
 }
 
-static long get_retval_regs(pid_t pid)
+static long get_retval_regs(pid_t pid, enum tracee_abi abi)
 {
 #if defined(__x86_64__)
 	errno = 0;
@@ -169,9 +238,12 @@ static long get_retval_regs(pid_t pid)
 			  (void *)offsetof(struct user, regs.rax), NULL);
 	if (errno != 0)
 		return -1;
+	if (abi == TRACEE_ABI_I386)
+		return (long)(int32_t)val;
 	return val;
 #elif defined(__i386__)
 	struct user_regs_struct regs;
+	(void)abi;
 
 	errno = 0;
 	if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0)
@@ -179,6 +251,7 @@ static long get_retval_regs(pid_t pid)
 	return (long)regs.eax;
 #elif defined(__arm__)
 	struct pt_regs regs;
+	(void)abi;
 
 	errno = 0;
 	if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0)
@@ -193,6 +266,7 @@ static long get_retval_regs(pid_t pid)
 		.iov_base = &regs,
 		.iov_len = sizeof(regs.aarch64_r),
 	};
+	(void)abi;
 
 	errno = 0;
 	if (ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, &iov) < 0)
@@ -211,7 +285,7 @@ static long get_retval_regs(pid_t pid)
 #endif
 }
 
-long get_retval(struct ptrace_ops_state *ops, pid_t pid)
+long get_retval(struct ptrace_ops_state *ops, pid_t pid, enum tracee_abi abi)
 {
 	if (ops == NULL) {
 		errno = EINVAL;
@@ -225,8 +299,13 @@ long get_retval(struct ptrace_ops_state *ops, pid_t pid)
 		if (ptrace(PTRACE_GET_SYSCALL_INFO, pid,
 			   (void *)sizeof(si), &si) >= 0) {
 			ops->syscall_info_support = 1;
-			if (si.op == PTRACE_SYSCALL_INFO_EXIT)
-				return (long)si.exit.rval;
+			if (si.op == PTRACE_SYSCALL_INFO_EXIT) {
+				long rval = (long)si.exit.rval;
+
+				if (is_compat32_tracee_abi(abi))
+					rval = (long)(int32_t)rval;
+				return rval;
+			}
 		} else if (errno == ESRCH) {
 			return -1;
 		} else if (is_unsupported_ptrace_errno(errno)) {
@@ -234,7 +313,7 @@ long get_retval(struct ptrace_ops_state *ops, pid_t pid)
 		}
 	}
 #endif
-	return get_retval_regs(pid);
+	return get_retval_regs(pid, abi);
 }
 
 /* Position the last partial chunk inside a ptrace word. For a buffer at

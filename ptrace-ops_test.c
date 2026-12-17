@@ -122,6 +122,7 @@ static void run_syscall_and_mem_tests(int use_syscall_info, int use_vm_rw)
 		wait_stop(child, &status);
 	}
 
+	CHECK(info.abi == TRACEE_ABI_NATIVE, "abi = %d, want native", (int)info.abi);
 	CHECK(info.nr == SYS_sendto, "nr = %d, want %d", info.nr, SYS_sendto);
 	CHECK(info.args[0] == 0x11111, "arg0 = %#lx", info.args[0]);
 	CHECK(info.args[1] == 0x22222, "arg1 = %#lx", info.args[1]);
@@ -206,7 +207,7 @@ static void run_syscall_and_mem_tests(int use_syscall_info, int use_vm_rw)
 	CHECK(ptrace(PTRACE_SYSCALL, child, 0, 0) == 0, "PTRACE_SYSCALL exit");
 	wait_stop(child, &status);
 	errno = 0;
-	long ret = get_retval(&ops, child);
+	long ret = get_retval(&ops, child, info.abi);
 	CHECK(errno == 0 && ret == -EBADF,
 	      "get_retval = %ld (errno %d), want %d (si=%d)",
 	      ret, errno, -EBADF, use_syscall_info);
