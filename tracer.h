@@ -429,4 +429,15 @@ int load_ip_file(const char *path, cidr_trie_t **trie);
 bool ip4_is_ignore(const struct tracer_ctx *ctx, uint32_t ip);
 bool ip6_is_ignore(const struct tracer_ctx *ctx, const uint8_t *ip);
 
+void connect_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
+			const struct syscall_entry_info *info);
+void sendto_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
+		       const struct syscall_entry_info *info);
+void sendmsg_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
+			const struct syscall_entry_info *info);
+void sendmmsg_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
+			 const struct syscall_entry_info *info);
+void rewrite_handle_exit(struct tracer_ctx *ctx, struct proc_info *pinfp);
+void rewrite_abandon_pending(struct tracer_ctx *ctx, struct proc_info *pinfp);
+
 #endif

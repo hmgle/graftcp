@@ -76,7 +76,7 @@ LOCAL_DIR := local
 TARGET := $(LOCAL_DIR)/graftcp
 ALIAS_TARGET := $(LOCAL_DIR)/mgraftcp
 
-LIB_SRCS := graftcp.c syscall-policy.c endpoint.c util.c ptrace-ops.c cidr-trie.c
+LIB_SRCS := graftcp.c syscall-policy.c endpoint.c rewrite.c util.c ptrace-ops.c cidr-trie.c
 LIB_OBJS := $(LIB_SRCS:.c=.o)
 LIB_DEPS := $(LIB_OBJS:.o=.d)
 
