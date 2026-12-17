@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.12.0] - 2026-12-17
+
+### Added
+
+- Support 64-bit tracing of 32-bit compat tracees (`i386` on `x86_64`,
+  including `SYS_socketcall`, and 32-bit ARM EABI on `arm64`) with 32-bit
+  `msghdr`/`mmsghdr` decoding for `sendmsg` and `sendmmsg`, while safely
+  allowing unsupported ABIs such as `x32`.
+- Support `SYS_socketcall` multiplexing on `i386` with seccomp-BPF subcall
+  filtering so handled socket operations trap while data-plane calls such as
+  `send` and `recv` pass directly in BPF.
+- Add bilingual `doc/architecture` and `doc/faq` guides shipped with release
+  packages, along with automated Markdown link and packaged-doc validation in
+  CI.
+
+### Changed
+
+- Reduce tracing overhead in seccomp-BPF and the tracer hot path: skip
+  `sendto` traps when `addrlen` is outside valid sockaddr bounds (with a fast
+  path ahead of the BST in DNS/UDP modes), streamline the seccomp-BPF binary
+  search tree, replace linear syscall lookup with `O(1)` switch dispatch,
+  cache the hottest TID lookup, and check `PTRACE_EVENT_SECCOMP` first.
+- Consolidate C tracer state into `struct tracer_ctx` with explicit cleanup,
+  and scope `process_vm_readv`/`process_vm_writev` `EPERM` fallback per TID
+  (reset on `execve`) while keeping `ENOSYS` global.
+- Streamline `README.md` and `README.zh-CN.md`, and update technical docs to
+  accurately cover `CLONE_FILES` shared descriptor tables, seccomp-BPF
+  filtering, and 32-bit ABI support.
+
 ## [v0.11.1] - 2026-12-12
 
 ### Fixed
