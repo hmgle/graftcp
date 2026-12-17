@@ -26,7 +26,7 @@
 #include <sys/uio.h>
 #include <netinet/udp.h>
 #include <linux/version.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+#if !defined(DISABLE_SECCOMP_BPF) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
 #define ENABLE_SECCOMP_BPF
 #endif
 #ifdef ENABLE_SECCOMP_BPF
@@ -450,6 +450,28 @@ static bool ip6_is_ignore(const struct tracer_ctx *ctx, const uint8_t *ip)
 	return false;
 }
 
+enum tracer_syscall {
+	TRACER_SYS_NONE = 0,
+	TRACER_SYS_SOCKET,
+	TRACER_SYS_CONNECT,
+	TRACER_SYS_SENDTO,
+	TRACER_SYS_SENDMSG,
+	TRACER_SYS_SENDMMSG,
+	TRACER_SYS_SETSOCKOPT,
+	TRACER_SYS_CLOSE,
+	TRACER_SYS_CLONE,
+	TRACER_SYS_CLONE3,
+	TRACER_SYS_FORK,
+	TRACER_SYS_VFORK,
+	TRACER_SYS_UNSHARE,
+	TRACER_SYS_IOCTL,
+	TRACER_SYS_CLOSE_RANGE,
+	TRACER_SYS_DUP,
+	TRACER_SYS_DUP2,
+	TRACER_SYS_DUP3,
+	TRACER_SYS_FCNTL,
+};
+
 #ifdef ENABLE_SECCOMP_BPF
 #if defined(__x86_64__) && !defined(__ILP32__)
 #define GRAFTCP_AUDIT_ARCH AUDIT_ARCH_X86_64
@@ -486,6 +508,79 @@ enum seccomp_label {
 	BPF_LBL_SENDTO,
 	BPF_LBL_COUNT,
 };
+
+enum seccomp_mode_flag {
+	SECCOMP_MODE_ALWAYS = 0,
+	SECCOMP_MODE_DGRAM  = 1U << 0,
+	SECCOMP_MODE_UDP    = 1U << 1,
+};
+
+struct syscall_rule_spec {
+	uint32_t nr;
+	enum tracer_syscall id;
+	uint8_t target_label;
+	uint8_t mode_flags;
+};
+
+#define SYSCALL_RULE(nr_val, id_val, lbl_val, mode_val) \
+	{(uint32_t)(nr_val), (id_val), (uint8_t)(lbl_val), (uint8_t)(mode_val)}
+#else
+struct syscall_rule_spec {
+	uint32_t nr;
+	enum tracer_syscall id;
+};
+
+#define SYSCALL_RULE(nr_val, id_val, lbl_val, mode_val) \
+	{(uint32_t)(nr_val), (id_val)}
+#endif
+
+static const struct syscall_rule_spec native_syscall_rules[] = {
+	SYSCALL_RULE(SYS_close, TRACER_SYS_CLOSE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(SYS_socket, TRACER_SYS_SOCKET, BPF_LBL_SOCKET, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(SYS_connect, TRACER_SYS_CONNECT, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(SYS_clone, TRACER_SYS_CLONE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(SYS_unshare, TRACER_SYS_UNSHARE, BPF_LBL_UNSHARE, SECCOMP_MODE_ALWAYS),
+#ifdef SYS_clone3
+	SYSCALL_RULE(SYS_clone3, TRACER_SYS_CLONE3, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+#endif
+#ifdef SYS_fork
+	SYSCALL_RULE(SYS_fork, TRACER_SYS_FORK, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+#endif
+#ifdef SYS_vfork
+	SYSCALL_RULE(SYS_vfork, TRACER_SYS_VFORK, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+#endif
+#ifdef SYS_close_range
+	SYSCALL_RULE(SYS_close_range, TRACER_SYS_CLOSE_RANGE, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+#endif
+	SYSCALL_RULE(SYS_ioctl, TRACER_SYS_IOCTL, BPF_LBL_IOCTL, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(SYS_dup, TRACER_SYS_DUP, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+#ifdef SYS_dup2
+	SYSCALL_RULE(SYS_dup2, TRACER_SYS_DUP2, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+#endif
+	SYSCALL_RULE(SYS_dup3, TRACER_SYS_DUP3, BPF_LBL_TRACE, SECCOMP_MODE_ALWAYS),
+	SYSCALL_RULE(SYS_fcntl, TRACER_SYS_FCNTL, BPF_LBL_FCNTL, SECCOMP_MODE_ALWAYS),
+#ifdef SYS_fcntl64
+	SYSCALL_RULE(SYS_fcntl64, TRACER_SYS_FCNTL, BPF_LBL_FCNTL, SECCOMP_MODE_ALWAYS),
+#endif
+	SYSCALL_RULE(SYS_sendto, TRACER_SYS_SENDTO, BPF_LBL_SENDTO, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(SYS_sendmsg, TRACER_SYS_SENDMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(SYS_sendmmsg, TRACER_SYS_SENDMMSG, BPF_LBL_TRACE, SECCOMP_MODE_DGRAM),
+	SYSCALL_RULE(SYS_setsockopt, TRACER_SYS_SETSOCKOPT, BPF_LBL_SETSOCKOPT, SECCOMP_MODE_UDP),
+};
+
+static enum tracer_syscall lookup_syscall_rule(const struct syscall_rule_spec *table,
+					       size_t count, int nr)
+{
+	if (nr < 0)
+		return TRACER_SYS_NONE;
+	for (size_t i = 0; i < count; i++) {
+		if (table[i].nr == (uint32_t)nr)
+			return table[i].id;
+	}
+	return TRACER_SYS_NONE;
+}
+
+#ifdef ENABLE_SECCOMP_BPF
 
 struct seccomp_rule {
 	uint32_t nr;
@@ -628,66 +723,55 @@ static bool bpf_resolve(struct bpf_builder *b)
 	return true;
 }
 
-static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
-					 bool trace_udp)
+static unsigned int collect_seccomp_rules(const struct syscall_rule_spec *specs,
+					  size_t nspecs, bool trace_dgram,
+					  bool trace_udp,
+					  struct seccomp_rule *out,
+					  size_t out_cap)
 {
-	struct seccomp_rule rules[24];
 	unsigned int nrules = 0;
-	bool trace_dgram = trace_dns || trace_udp;
 
-#define ADD_RULE(syscall_nr, lbl) do {					\
-	rules[nrules].nr = (uint32_t)(syscall_nr);			\
-	rules[nrules].target_label = (uint8_t)(lbl);			\
-	nrules++;							\
-} while (0)
+	for (size_t i = 0; i < nspecs; i++) {
+		uint8_t mode = specs[i].mode_flags;
 
-	ADD_RULE(SYS_close, BPF_LBL_TRACE);
-	ADD_RULE(SYS_socket, BPF_LBL_SOCKET);
-	ADD_RULE(SYS_connect, BPF_LBL_TRACE);
-	ADD_RULE(SYS_clone, BPF_LBL_TRACE);
-	ADD_RULE(SYS_unshare, BPF_LBL_UNSHARE);
-#ifdef SYS_clone3
-	ADD_RULE(SYS_clone3, BPF_LBL_TRACE);
-#endif
-#ifdef SYS_fork
-	ADD_RULE(SYS_fork, BPF_LBL_TRACE);
-#endif
-#ifdef SYS_vfork
-	ADD_RULE(SYS_vfork, BPF_LBL_TRACE);
-#endif
-#ifdef SYS_close_range
-	ADD_RULE(SYS_close_range, BPF_LBL_TRACE);
-#endif
-	ADD_RULE(SYS_ioctl, BPF_LBL_IOCTL);
-	ADD_RULE(SYS_dup, BPF_LBL_TRACE);
-#ifdef SYS_dup2
-	ADD_RULE(SYS_dup2, BPF_LBL_TRACE);
-#endif
-	ADD_RULE(SYS_dup3, BPF_LBL_TRACE);
-	ADD_RULE(SYS_fcntl, BPF_LBL_FCNTL);
-#ifdef SYS_fcntl64
-	ADD_RULE(SYS_fcntl64, BPF_LBL_FCNTL);
-#endif
-	if (trace_dgram) {
-		ADD_RULE(SYS_sendto, BPF_LBL_SENDTO);
-		ADD_RULE(SYS_sendmsg, BPF_LBL_TRACE);
-		ADD_RULE(SYS_sendmmsg, BPF_LBL_TRACE);
+		if ((mode & SECCOMP_MODE_DGRAM) && !trace_dgram)
+			continue;
+		if ((mode & SECCOMP_MODE_UDP) && !trace_udp)
+			continue;
+		if (nrules >= out_cap)
+			return 0;
+		out[nrules].nr = specs[i].nr;
+		out[nrules].target_label = specs[i].target_label;
+		nrules++;
 	}
-	if (trace_udp)
-		ADD_RULE(SYS_setsockopt, BPF_LBL_SETSOCKOPT);
-#undef ADD_RULE
 
 	/* Insertion sort by syscall number (async-signal-safe, zero alloc). */
 	for (unsigned int i = 1; i < nrules; i++) {
-		struct seccomp_rule key = rules[i];
+		struct seccomp_rule key = out[i];
 		unsigned int j = i;
 
-		while (j > 0 && rules[j - 1].nr > key.nr) {
-			rules[j] = rules[j - 1];
+		while (j > 0 && out[j - 1].nr > key.nr) {
+			out[j] = out[j - 1];
 			j--;
 		}
-		rules[j] = key;
+		out[j] = key;
 	}
+	return nrules;
+}
+
+static unsigned int build_seccomp_filter(struct bpf_builder *b, bool trace_dns,
+					 bool trace_udp)
+{
+	struct seccomp_rule rules[32];
+	bool trace_dgram = trace_dns || trace_udp;
+	unsigned int nrules = collect_seccomp_rules(
+		native_syscall_rules,
+		sizeof(native_syscall_rules) / sizeof(native_syscall_rules[0]),
+		trace_dgram, trace_udp,
+		rules, sizeof(rules) / sizeof(rules[0]));
+
+	if (nrules == 0)
+		return 0;
 
 	bpf_init(b);
 #ifdef GRAFTCP_AUDIT_ARCH
@@ -1639,7 +1723,8 @@ static void dup_pre_handle(struct proc_info *pinfp,
 }
 
 static void dup2_pre_handle(struct proc_info *pinfp,
-			    const struct syscall_entry_info *info)
+			    const struct syscall_entry_info *info,
+			    bool is_dup3)
 {
 	int oldfd = (int)info->args[0];
 	int newfd = (int)info->args[1];
@@ -1654,7 +1739,7 @@ static void dup2_pre_handle(struct proc_info *pinfp,
 	pinfp->pending.dup.oldfd = oldfd;
 	pinfp->pending.dup.newfd = newfd;
 	pinfp->pending.dup.fixed = true;
-	pinfp->pending.dup.cloexec = pinfp->csn == SYS_dup3 &&
+	pinfp->pending.dup.cloexec = is_dup3 &&
 		(info->args[2] & O_CLOEXEC) != 0;
 	snapshot_pending_dup_socket(pinfp, oldfd);
 }
@@ -2028,34 +2113,41 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 				  struct proc_info *pinfp)
 {
 	struct syscall_entry_info info;
+	enum tracer_syscall sys;
 
 	if (get_syscall_entry_info(&ctx->ops, pinfp->pid, &info) < 0)
 		return -1;
 	pinfp->csn = info.nr;
 	pinfp->exit_op = EXIT_NONE;
-	switch (pinfp->csn) {
-	case SYS_socket:
+	sys = lookup_syscall_rule(
+		native_syscall_rules,
+		sizeof(native_syscall_rules) / sizeof(native_syscall_rules[0]),
+		info.nr);
+	switch (sys) {
+	case TRACER_SYS_NONE:
+		break;
+	case TRACER_SYS_SOCKET:
 		socket_pre_handle(ctx, pinfp, &info);
 		break;
-	case SYS_connect:
+	case TRACER_SYS_CONNECT:
 		connect_pre_handle(ctx, pinfp, &info);
 		break;
-	case SYS_sendto:
+	case TRACER_SYS_SENDTO:
 		sendto_pre_handle(ctx, pinfp, &info);
 		break;
-	case SYS_sendmsg:
+	case TRACER_SYS_SENDMSG:
 		sendmsg_pre_handle(ctx, pinfp, &info);
 		break;
-	case SYS_sendmmsg:
+	case TRACER_SYS_SENDMMSG:
 		sendmmsg_pre_handle(ctx, pinfp, &info);
 		break;
-	case SYS_setsockopt:
+	case TRACER_SYS_SETSOCKOPT:
 		setsockopt_pre_handle(ctx, pinfp, &info);
 		break;
-	case SYS_close:
+	case TRACER_SYS_CLOSE:
 		close_pre_handle(pinfp, &info);
 		break;
-	case SYS_clone: {
+	case TRACER_SYS_CLONE: {
 		uint64_t flags = clone_pre_handle(pinfp, &info);
 
 		if (!(flags & CLONE_UNTRACED)) {
@@ -2065,8 +2157,7 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 		}
 		break;
 	}
-#ifdef SYS_clone3
-	case SYS_clone3: {
+	case TRACER_SYS_CLONE3: {
 		unsigned long addr = info.args[0];
 		uint64_t flags = 0;
 
@@ -2082,25 +2173,18 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 		}
 		break;
 	}
-#endif
-#ifdef SYS_fork
-	case SYS_fork:
-#endif
-#ifdef SYS_vfork
-	case SYS_vfork:
-#endif
-#if defined(SYS_fork) || defined(SYS_vfork)
+	case TRACER_SYS_FORK:
+	case TRACER_SYS_VFORK:
 		start_child_creation(ctx, pinfp);
 		pinfp->exit_op = EXIT_CHILD_CREATE;
 		pinfp->pending.create.clone_flags = 0;
 		break;
-#endif
-	case SYS_unshare:
+	case TRACER_SYS_UNSHARE:
 		if ((info.args[0] & CLONE_FILES) != 0 &&
 		    tracked_socket_table_shared(pinfp))
 			pinfp->exit_op = EXIT_UNSHARE_FILES;
 		break;
-	case SYS_ioctl: {
+	case TRACER_SYS_IOCTL: {
 		unsigned int req = (unsigned int)info.args[1];
 		int fd = (int)info.args[0];
 
@@ -2113,8 +2197,7 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 		}
 		break;
 	}
-#ifdef SYS_close_range
-	case SYS_close_range: {
+	case TRACER_SYS_CLOSE_RANGE: {
 		unsigned int flags = (unsigned int)info.args[2];
 
 		if (tracked_socket_count(pinfp) > 0 ||
@@ -2126,26 +2209,18 @@ static int trace_syscall_entering(struct tracer_ctx *ctx,
 		}
 		break;
 	}
-#endif
-	case SYS_dup:
+	case TRACER_SYS_DUP:
 		dup_pre_handle(pinfp, &info);
 		break;
-#ifdef SYS_dup2
-	case SYS_dup2:
-		dup2_pre_handle(pinfp, &info);
+	case TRACER_SYS_DUP2:
+		dup2_pre_handle(pinfp, &info, false);
 		break;
-#endif
-	case SYS_dup3:
-		dup2_pre_handle(pinfp, &info);
+	case TRACER_SYS_DUP3:
+		dup2_pre_handle(pinfp, &info, true);
 		break;
-	case SYS_fcntl:
+	case TRACER_SYS_FCNTL:
 		fcntl_pre_handle(pinfp, &info);
 		break;
-#ifdef SYS_fcntl64
-	case SYS_fcntl64:
-		fcntl_pre_handle(pinfp, &info);
-		break;
-#endif
 	}
 #ifdef ENABLE_SECCOMP_BPF
 	/* Only stop on syscall exit when the exit path actually has work. */
