@@ -18,10 +18,12 @@ static int connect_inherited_socket(const char *port)
 		.sin_port = original_port,
 		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
 	};
-	struct sockaddr_in peer;
+	struct sockaddr_in peer, local;
 	socklen_t peer_len = sizeof(peer);
+	socklen_t local_len = sizeof(local);
 	int fd, status;
-	char reply;
+	unsigned char reply[3];
+	uint16_t seen_port;
 	pid_t child;
 
 	fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -31,8 +33,13 @@ static int connect_inherited_socket(const char *port)
 	if (child == 0) {
 		if (connect(fd, (struct sockaddr *)&dest, sizeof(dest)) < 0 ||
 		    getpeername(fd, (struct sockaddr *)&peer, &peer_len) < 0 ||
-		    peer.sin_port == original_port ||
-		    read(fd, &reply, 1) != 1 || reply != 'R')
+		    peer.sin_port != original_port ||
+		    getsockname(fd, (struct sockaddr *)&local, &local_len) < 0 ||
+		    read(fd, reply, sizeof(reply)) != (ssize_t)sizeof(reply) ||
+		    reply[0] != 'R')
+			_exit(125);
+		seen_port = (uint16_t)(((uint16_t)reply[1] << 8) | reply[2]);
+		if (seen_port == ntohs(local.sin_port))
 			_exit(125);
 		_exit(37);
 	}

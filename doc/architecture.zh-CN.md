@@ -95,6 +95,9 @@ UDP 注意事项：
 - **文件描述符跟踪**：跟踪 `dup*`、`fcntl(F_DUPFD*)`、`unshare(CLONE_FILES)`，以及编译头文件支持时的 `close_range()`（含 `CLOSE_RANGE_UNSHARE` 和 `CLOSE_RANGE_CLOEXEC`）。通过 `SCM_RIGHTS` 接收的描述符可能漏跟踪。
 - **`CLONE_FILES` 与 fork 竞态**：使用 `CLONE_FILES` 时内核共享描述符表，但 `graftcp` 按任务分别跟踪，可能导致某任务漏掉另一任务新建的 socket，或描述符复用后仍按旧 socket 类型处理。若子进程创建事件丢失，或并发 fork 复用 PID 导致无法确定创建者，`graftcp` 会告警并恢复子进程，继承的 socket 可能绕过重定向。
 
+- **32 位兼容进程支持**：在 `x86_64` 与 `arm64` 上，`graftcp` 同时跟踪 32 位兼容进程（`i386` 含 `SYS_socketcall` 以及 32 位 ARM EABI）并解析 32 位 `msghdr`/`mmsghdr` 布局；不支持的 ABI（如 `x32`）安全放行，不与原生 syscall 编号冲突。
+- **`getpeername(2)` 地址还原**：对经代理改写的 `connect(2)` 连接（TCP、已连接 UDP 与已连接 DNS），`graftcp` 在共享 socket 状态中记录原始远端地址（兼容 `dup*`、`fork` 与非阻塞 `EINPROGRESS`），并在 `getpeername(2)` 返回时核对内核给出的确为内部代理端点后再还原原始地址与真实长度，避免污染直连 socket。未连接 UDP 的 `recvfrom`/`recvmsg` 来源地址与 `getsockname(2)` 不在还原范围内。
+
 ## 后续计划
 
-- 虚拟化 `getpeername()` / `getsockname()`，使被跟踪程序看到原始远端地址而非 loopback token 地址。
+- 按需补充 `getsockname()`（以及适用场景下的未连接数据报对端地址）虚拟化。

@@ -396,7 +396,8 @@ func TestTracerInheritsSocketWhenChildStopsFirst(t *testing.T) {
 		conn, err := upstream.AcceptTCP()
 		if err == nil {
 			defer conn.Close()
-			_, err = io.WriteString(conn, "R")
+			remotePort := conn.RemoteAddr().(*net.TCPAddr).Port
+			_, err = conn.Write([]byte{'R', byte(remotePort >> 8), byte(remotePort)})
 		}
 		upstreamResult <- err
 	}()

@@ -32,16 +32,29 @@ struct socket_table {
 	unsigned int high_count;
 };
 
-/* Shared by the tracked descriptors referring to one UDP socket. */
-struct udp_socket_state {
-	unsigned int refs;
-	bool may_cork;
-};
-
-static void release_udp_socket_state(struct udp_socket_state *udp)
+void retain_socket_state(struct socket_state *state)
 {
-	if (udp != NULL && --udp->refs == 0)
-		free(udp);
+	if (state != NULL)
+		state->refs++;
+}
+
+void release_socket_state(struct socket_state *state)
+{
+	if (state != NULL && --state->refs == 0)
+		free(state);
+}
+
+struct socket_state *ensure_socket_state(struct tracked_socket *sock)
+{
+	if (sock == NULL)
+		return NULL;
+	if (sock->state == NULL) {
+		sock->state = calloc(1, sizeof(*sock->state));
+		if (sock->state == NULL)
+			return NULL;
+		sock->state->refs = 1;
+	}
+	return sock->state;
 }
 
 static int find_tracked_socket_idx(const struct socket_table *files, int fd)
@@ -114,15 +127,14 @@ static int set_tracked_socket(struct proc_info *pinfp, struct tracked_socket soc
 		}
 		ensure_fd_map(files, (unsigned int)socket.fd);
 		idx = (int)files->count++;
-		files->sockets[idx].udp = NULL;
+		files->sockets[idx].state = NULL;
 		if ((unsigned int)socket.fd < files->map_cap)
 			files->fd_map[socket.fd] = (int32_t)idx;
 		else
 			files->high_count++;
 	}
-	if (socket.udp != NULL)
-		socket.udp->refs++;
-	release_udp_socket_state(files->sockets[idx].udp);
+	retain_socket_state(socket.state);
+	release_socket_state(files->sockets[idx].state);
 	files->sockets[idx] = socket;
 	return 0;
 }
@@ -134,18 +146,18 @@ int track_socket_fd(struct proc_info *pinfp, int fd, int type)
 	if (pinfp == NULL || fd < 0)
 		return -1;
 	if ((type & SOCK_TYPE_MASK) == SOCK_DGRAM) {
-		socket.udp = calloc(1, sizeof(*socket.udp));
-		if (socket.udp == NULL)
+		socket.state = calloc(1, sizeof(*socket.state));
+		if (socket.state == NULL)
 			return -1;
 	}
 	if (set_tracked_socket(pinfp, socket) < 0) {
-		free(socket.udp);
+		free(socket.state);
 		return -1;
 	}
 	return 0;
 }
 
-int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
+int copy_tracked_socket_fd(struct proc_info *dst, struct proc_info *src,
 			   int oldfd, int newfd)
 {
 	struct tracked_socket socket;
@@ -156,6 +168,10 @@ int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,
 	idx = find_tracked_socket_idx(src->files, oldfd);
 	if (idx < 0)
 		return 0;
+	/* Materialize shared state before duplicating so subsequent connect()
+	 * on either descriptor updates the shared peer metadata. */
+	if (ensure_socket_state(&src->files->sockets[idx]) == NULL)
+		return -1;
 	socket = src->files->sockets[idx];
 	socket.fd = newfd;
 	return set_tracked_socket(dst, socket);
@@ -169,15 +185,15 @@ void snapshot_pending_dup_socket(struct proc_info *pinfp, int oldfd)
 		return;
 	pinfp->pending.dup.has_snapshot = false;
 	pinfp->pending.dup.type = 0;
-	pinfp->pending.dup.udp = NULL;
+	pinfp->pending.dup.state = NULL;
 	sock = find_tracked_socket(pinfp, oldfd);
 	if (sock == NULL)
 		return;
 	pinfp->pending.dup.has_snapshot = true;
 	pinfp->pending.dup.type = sock->type;
-	pinfp->pending.dup.udp = sock->udp;
-	if (sock->udp != NULL)
-		sock->udp->refs++;
+	/* Materialize shared state so dup-before-connect shares peer info. */
+	pinfp->pending.dup.state = ensure_socket_state(sock);
+	retain_socket_state(pinfp->pending.dup.state);
 }
 
 int apply_pending_dup_snapshot(struct proc_info *pinfp, int newfd)
@@ -188,7 +204,7 @@ int apply_pending_dup_snapshot(struct proc_info *pinfp, int newfd)
 		return 0;
 	socket.fd = newfd;
 	socket.type = pinfp->pending.dup.type;
-	socket.udp = pinfp->pending.dup.udp;
+	socket.state = pinfp->pending.dup.state;
 	return set_tracked_socket(pinfp, socket);
 }
 
@@ -197,9 +213,29 @@ void clear_pending_dup_snapshot(struct proc_info *pinfp)
 	if (pinfp == NULL || pinfp->exit_op != EXIT_DUP ||
 	    !pinfp->pending.dup.has_snapshot)
 		return;
-	release_udp_socket_state(pinfp->pending.dup.udp);
-	pinfp->pending.dup.udp = NULL;
+	release_socket_state(pinfp->pending.dup.state);
+	pinfp->pending.dup.state = NULL;
 	pinfp->pending.dup.has_snapshot = false;
+}
+
+void clear_pending_sockaddr_peer(struct proc_info *pinfp)
+{
+	if (pinfp == NULL || pinfp->exit_op != EXIT_SOCKADDR_RESTORE ||
+	    pinfp->pending.sockaddr.peer_sock == NULL)
+		return;
+	release_socket_state(pinfp->pending.sockaddr.peer_sock);
+	pinfp->pending.sockaddr.peer_sock = NULL;
+	pinfp->pending.sockaddr.peer_update = false;
+	pinfp->pending.sockaddr.peer_clear = false;
+}
+
+void clear_pending_getpeername(struct proc_info *pinfp)
+{
+	if (pinfp == NULL || pinfp->exit_op != EXIT_GETPEERNAME ||
+	    pinfp->pending.getpeername.sock_state == NULL)
+		return;
+	release_socket_state(pinfp->pending.getpeername.sock_state);
+	pinfp->pending.getpeername.sock_state = NULL;
 }
 
 struct tracked_socket *find_tracked_socket(const struct proc_info *pinfp, int fd)
@@ -230,13 +266,13 @@ void mark_socket_may_cork(struct proc_info *pinfp, int fd)
 {
 	struct tracked_socket *sock = find_tracked_socket(pinfp, fd);
 
-	if (sock != NULL && sock->udp != NULL)
-		sock->udp->may_cork = true;
+	if (sock != NULL && sock->state != NULL)
+		sock->state->may_cork = true;
 }
 
 bool tracked_socket_may_cork(const struct tracked_socket *sock)
 {
-	return sock != NULL && sock->udp != NULL && sock->udp->may_cork;
+	return sock != NULL && sock->state != NULL && sock->state->may_cork;
 }
 
 unsigned int tracked_socket_count(const struct proc_info *pinfp)
@@ -256,7 +292,7 @@ static void untrack_socket_at(struct socket_table *files, unsigned int idx)
 	int old_fd = files->sockets[idx].fd;
 	unsigned int last;
 
-	release_udp_socket_state(files->sockets[idx].udp);
+	release_socket_state(files->sockets[idx].state);
 	if ((unsigned int)old_fd < files->map_cap)
 		files->fd_map[old_fd] = -1;
 	else
@@ -289,13 +325,13 @@ static void release_socket_table(struct socket_table *files)
 	if (--files->refs != 0)
 		return;
 	for (unsigned int i = 0; i < files->count; i++)
-		release_udp_socket_state(files->sockets[i].udp);
+		release_socket_state(files->sockets[i].state);
 	free(files->fd_map);
 	free(files->sockets);
 	free(files);
 }
 
-static struct socket_table *clone_socket_table(const struct socket_table *src)
+static struct socket_table *clone_socket_table(struct socket_table *src)
 {
 	struct socket_table *files = calloc(1, sizeof(*files));
 
@@ -306,6 +342,16 @@ static struct socket_table *clone_socket_table(const struct socket_table *src)
 		bool has_low = false;
 		unsigned int max_low_fd = 0;
 
+		/* Materialize shared socket_state before cloning so sockets
+		 * inherited across fork/unshare share peer metadata even when
+		 * connect() happens afterwards. */
+		for (unsigned int i = 0; i < src->count; i++) {
+			if (ensure_socket_state(&src->sockets[i]) == NULL) {
+				free(files);
+				return NULL;
+			}
+		}
+
 		files->sockets = malloc(size);
 		if (!files->sockets) {
 			free(files);
@@ -315,8 +361,7 @@ static struct socket_table *clone_socket_table(const struct socket_table *src)
 		for (unsigned int i = 0; i < src->count; i++) {
 			unsigned int sfd = (unsigned int)files->sockets[i].fd;
 
-			if (files->sockets[i].udp != NULL)
-				files->sockets[i].udp->refs++;
+			retain_socket_state(files->sockets[i].state);
 			if (sfd < DIRECT_FD_MAX_CAP) {
 				if (!has_low || sfd > max_low_fd)
 					max_low_fd = sfd;
@@ -349,7 +394,7 @@ static struct socket_table *clone_socket_table(const struct socket_table *src)
 	return files;
 }
 
-int copy_tracked_sockets(struct proc_info *dst, const struct proc_info *src)
+int copy_tracked_sockets(struct proc_info *dst, struct proc_info *src)
 {
 	struct socket_table *files;
 
@@ -477,6 +522,8 @@ void free_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 	       !(p->exit_op == EXIT_SOCKADDR_RESTORE &&
 		 p->pending.sockaddr.udp_token != 0));
 	clear_pending_dup_snapshot(p);
+	clear_pending_sockaddr_peer(p);
+	clear_pending_getpeername(p);
 	del_proc_info(ctx, p);
 	release_socket_table(p->files);
 	free(p->batch_restore);

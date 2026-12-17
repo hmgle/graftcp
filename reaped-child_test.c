@@ -420,12 +420,16 @@ static int test_seccomp_filter(void)
 	/* Always-traced syscalls. */
 	EXPECT(tcp, SYS_close, 3, 0, 0, SECCOMP_RET_TRACE);
 	EXPECT(tcp, SYS_connect, 3, 0, 0, SECCOMP_RET_TRACE);
+#ifdef SYS_getpeername
+	EXPECT(tcp, SYS_getpeername, 3, 0, 0, SECCOMP_RET_TRACE);
+#endif
 	EXPECT(tcp, SYS_clone, 0, 0, 0, SECCOMP_RET_TRACE);
 	EXPECT(tcp, SYS_dup, 3, 0, 0, SECCOMP_RET_TRACE);
 	EXPECT(tcp, SYS_dup3, 3, 4, 0, SECCOMP_RET_TRACE);
 #ifdef SYS_socketcall
 	EXPECT(tcp, SYS_socketcall, SYS_SOCKET, 0x1000, 0, SECCOMP_RET_TRACE);
 	EXPECT(tcp, SYS_socketcall, SYS_CONNECT, 0x1000, 0, SECCOMP_RET_TRACE);
+	EXPECT(tcp, SYS_socketcall, SYS_GETPEERNAME, 0x1000, 0, SECCOMP_RET_TRACE);
 	EXPECT(tcp, SYS_socketcall, SYS_SEND, 0x1000, 0, SECCOMP_RET_ALLOW);
 	EXPECT(tcp, SYS_socketcall, SYS_RECV, 0x1000, 0, SECCOMP_RET_ALLOW);
 	EXPECT(tcp, SYS_socketcall, SYS_SENDTO, 0x1000, 0, SECCOMP_RET_ALLOW);
@@ -450,7 +454,9 @@ static int test_seccomp_filter(void)
 	if (run_filter(&tcp, AUDIT_ARCH_I386, 359, AF_INET, SOCK_STREAM, 0) != SECCOMP_RET_TRACE ||
 	    run_filter(&tcp, AUDIT_ARCH_I386, 359, AF_UNIX, SOCK_STREAM, 0) != SECCOMP_RET_ALLOW ||
 	    run_filter(&tcp, AUDIT_ARCH_I386, 362, 3, 0, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&tcp, AUDIT_ARCH_I386, 368, 3, 0, 0) != SECCOMP_RET_TRACE ||
 	    run_filter(&tcp, AUDIT_ARCH_I386, 102, SYS_CONNECT, 0x1000, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&tcp, AUDIT_ARCH_I386, 102, SYS_GETPEERNAME, 0x1000, 0) != SECCOMP_RET_TRACE ||
 	    run_filter(&tcp, AUDIT_ARCH_I386, 102, SYS_SEND, 0x1000, 0) != SECCOMP_RET_ALLOW ||
 	    run_filter(&tcp, AUDIT_ARCH_I386, 102, SYS_SENDTO, 0x1000, 0) != SECCOMP_RET_ALLOW ||
 	    run_filter(&both, AUDIT_ARCH_I386, 102, SYS_SENDMSG, 0x1000, 0) != SECCOMP_RET_TRACE ||
@@ -470,6 +476,7 @@ static int test_seccomp_filter(void)
 	/* Compat ARM EABI syscalls on aarch64. */
 	if (run_filter(&tcp, AUDIT_ARCH_ARM, 281, AF_INET, SOCK_STREAM, 0) != SECCOMP_RET_TRACE ||
 	    run_filter(&tcp, AUDIT_ARCH_ARM, 283, 3, 0, 0) != SECCOMP_RET_TRACE ||
+	    run_filter(&tcp, AUDIT_ARCH_ARM, 287, 3, 0, 0) != SECCOMP_RET_TRACE ||
 	    run_filter6(&both, AUDIT_ARCH_ARM, 290, 3, 0, 0, 0, 0, 0) != SECCOMP_RET_ALLOW ||
 	    run_filter6(&both, AUDIT_ARCH_ARM, 290, 3, 0, 0, 0, 0x1000, sizeof(struct sockaddr_in)) != SECCOMP_RET_TRACE ||
 	    run_filter(&both, AUDIT_ARCH_ARM, 296, 3, 0, 0) != SECCOMP_RET_TRACE ||

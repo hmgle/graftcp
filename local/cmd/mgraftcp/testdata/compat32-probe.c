@@ -31,6 +31,14 @@ static int do_connect(int use_sc, int fd, const struct sockaddr *sa, socklen_t l
 	return (int)syscall(SYS_socketcall, SYS_CONNECT, args);
 }
 
+static int do_getpeername(int use_sc, int fd, struct sockaddr *sa, socklen_t *len)
+{
+	if (!use_sc)
+		return (int)syscall(SYS_getpeername, fd, sa, len);
+	uint32_t args[3] = {(uint32_t)fd, (uint32_t)(uintptr_t)sa, (uint32_t)(uintptr_t)len};
+	return (int)syscall(SYS_socketcall, SYS_GETPEERNAME, args);
+}
+
 static ssize_t do_sendto(int use_sc, int fd, const void *buf, size_t len,
 			 int flags, const struct sockaddr *sa, socklen_t salen)
 {
@@ -115,6 +123,20 @@ int main(int argc, char **argv)
 	}
 	if (check_sockaddr_unchanged(&tcp_sa, &tcp_orig, "tcp connect") < 0)
 		return 13;
+	{
+		struct sockaddr_in peer;
+		socklen_t peer_len = sizeof(peer);
+
+		memset(&peer, 0, sizeof(peer));
+		if (do_getpeername(use_sc, dup_fd, (struct sockaddr *)&peer, &peer_len) < 0 ||
+		    peer_len != sizeof(peer) ||
+		    peer.sin_family != tcp_orig.sin_family ||
+		    peer.sin_port != tcp_orig.sin_port ||
+		    peer.sin_addr.s_addr != tcp_orig.sin_addr.s_addr) {
+			fprintf(stderr, "compat32 getpeername mismatch\n");
+			return 16;
+		}
+	}
 	const char *req = use_sc ? "tcp-sc" : "tcp-dir";
 	if (write(dup_fd, req, strlen(req)) != (ssize_t)strlen(req)) {
 		perror("write tcp");
