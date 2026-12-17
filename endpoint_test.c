@@ -9,33 +9,57 @@
 #include "tracer.h"
 #include "endpoint.h"
 
+static struct dest_endpoint make_dest4(struct in_addr addr, uint16_t port)
+{
+	struct dest_endpoint ep = {0};
+
+	ep.family = AF_INET;
+	ep.len = sizeof(ep.sa.v4);
+	ep.port = port;
+	ep.sa.v4.sin_family = AF_INET;
+	ep.sa.v4.sin_port = htons(port);
+	ep.sa.v4.sin_addr = addr;
+	return ep;
+}
+
+static struct dest_endpoint make_dest6(struct in6_addr addr, uint16_t port)
+{
+	struct dest_endpoint ep = {0};
+
+	ep.family = AF_INET6;
+	ep.len = sizeof(ep.sa.v6);
+	ep.port = port;
+	ep.sa.v6.sin6_family = AF_INET6;
+	ep.sa.v6.sin6_port = htons(port);
+	ep.sa.v6.sin6_addr = addr;
+	return ep;
+}
+
 static int test_endpoint_and_dns(void)
 {
 	struct tracer_ctx ctx = {.ignore_local = true, .root_pid = -1, .startup_fd = -1};
-	struct dest_endpoint v4_dns = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 53};
-	struct dest_endpoint v4_other = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 443};
-	struct dest_endpoint v6_dns = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 53};
-	struct dest_endpoint mapped_dns = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 53};
+	struct in_addr v4_dns_addr;
+	struct in6_addr v6_dns_addr;
+	struct in6_addr mapped_dns_addr;
+	struct dest_endpoint v4_dns;
+	struct dest_endpoint v4_other;
+	struct dest_endpoint v6_dns;
+	struct dest_endpoint mapped_dns;
 	struct dest_endpoint unix_ep = {.family = AF_UNIX, .len = sizeof(struct sockaddr_in), .port = 53};
+	struct dest_endpoint ep6;
 	union inet_sockaddr out;
-	struct sockaddr_in6 ep6;
 	struct in6_addr expected_mapped = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}}};
 
-	v4_dns.sa.v4.sin_family = AF_INET;
-	v4_dns.sa.v4.sin_port = htons(53);
-	if (inet_pton(AF_INET, "8.8.8.8", &v4_dns.sa.v4.sin_addr) != 1)
+	if (inet_pton(AF_INET, "8.8.8.8", &v4_dns_addr) != 1)
 		return 1;
-	v4_other.sa.v4.sin_family = AF_INET;
-	v4_other.sa.v4.sin_port = htons(443);
-	v4_other.sa.v4.sin_addr = v4_dns.sa.v4.sin_addr;
-	v6_dns.sa.v6.sin6_family = AF_INET6;
-	v6_dns.sa.v6.sin6_port = htons(53);
-	if (inet_pton(AF_INET6, "2001:4860:4860::8888", &v6_dns.sa.v6.sin6_addr) != 1)
+	if (inet_pton(AF_INET6, "2001:4860:4860::8888", &v6_dns_addr) != 1)
 		return 2;
-	mapped_dns.sa.v6.sin6_family = AF_INET6;
-	mapped_dns.sa.v6.sin6_port = htons(53);
-	if (inet_pton(AF_INET6, "::ffff:8.8.8.8", &mapped_dns.sa.v6.sin6_addr) != 1)
+	if (inet_pton(AF_INET6, "::ffff:8.8.8.8", &mapped_dns_addr) != 1)
 		return 3;
+	v4_dns = make_dest4(v4_dns_addr, 53);
+	v4_other = make_dest4(v4_dns_addr, 443);
+	v6_dns = make_dest6(v6_dns_addr, 53);
+	mapped_dns = make_dest6(mapped_dns_addr, 53);
 
 	/* IPv4 and IPv4-mapped IPv6 to the same address/port compare equal. */
 	if (!dest_endpoint_equal(&v4_dns, &mapped_dns) ||
@@ -74,14 +98,11 @@ static int test_endpoint_and_dns(void)
 	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
 		return 9;
 
-	memset(&ep6, 0, sizeof(ep6));
-	ep6.sin6_family = AF_INET6;
-	ep6.sin6_addr = in6addr_loopback;
-	ep6.sin6_port = htons(5353);
-	if (is_internal_proxy_endpoint6(&ctx, &ep6, false))
+	ep6 = make_dest6(in6addr_loopback, 5353);
+	if (dest_is_internal_proxy(&ctx, &ep6, false))
 		return 10;
-	ep6.sin6_addr = expected_mapped;
-	if (!is_internal_proxy_endpoint6(&ctx, &ep6, false))
+	ep6 = make_dest6(expected_mapped, 5353);
+	if (!dest_is_internal_proxy(&ctx, &ep6, false))
 		return 11;
 
 	/* Both IPv4 and IPv6 DNS bound: native IPv6 uses [::1]:5355, mapped stays on 5353. */
@@ -97,16 +118,14 @@ static int test_endpoint_and_dns(void)
 	    memcmp(&out.v6.sin6_addr, &expected_mapped, sizeof(expected_mapped)) != 0)
 		return 13;
 
-	ep6.sin6_addr = in6addr_loopback;
-	ep6.sin6_port = htons(5355);
-	if (!is_internal_proxy_endpoint6(&ctx, &ep6, false))
+	ep6 = make_dest6(in6addr_loopback, 5355);
+	if (!dest_is_internal_proxy(&ctx, &ep6, false))
 		return 14;
-	ep6.sin6_port = htons(5353);
-	if (is_internal_proxy_endpoint6(&ctx, &ep6, false))
+	ep6 = make_dest6(in6addr_loopback, 5353);
+	if (dest_is_internal_proxy(&ctx, &ep6, false))
 		return 15;
-	ep6.sin6_addr = expected_mapped;
-	ep6.sin6_port = htons(5355);
-	if (is_internal_proxy_endpoint6(&ctx, &ep6, false))
+	ep6 = make_dest6(expected_mapped, 5355);
+	if (dest_is_internal_proxy(&ctx, &ep6, false))
 		return 16;
 
 	/* dest_internal_udp_token extracts loopback tokens only for udp_port. */
@@ -114,15 +133,11 @@ static int test_endpoint_and_dns(void)
 	{
 		struct dest_endpoint udp4 = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 45678};
 		struct dest_endpoint udp6_mapped = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 45678};
-		struct dest_endpoint udp6_loop = {.family = AF_INET6, .len = sizeof(struct sockaddr_in6), .port = 45678};
-		struct dest_endpoint non_loop = {.family = AF_INET, .len = sizeof(struct sockaddr_in), .port = 45678};
+		struct dest_endpoint udp6_loop = make_dest6(in6addr_loopback, 45678);
+		struct dest_endpoint non_loop = make_dest4(v4_dns_addr, 45678);
 
 		build_loopback_sockaddr4(&udp4.sa.v4, 0x7f00002aU, 45678);
 		build_loopback_sockaddr6(&udp6_mapped.sa.v6, 0x7f00002bU, 45678);
-		build_dns_sockaddr6(&udp6_loop.sa.v6, 45678);
-		non_loop.sa.v4.sin_family = AF_INET;
-		non_loop.sa.v4.sin_port = htons(45678);
-		non_loop.sa.v4.sin_addr = v4_dns.sa.v4.sin_addr;
 		if (dest_internal_udp_token(&ctx, &udp4) != 0x7f00002aU ||
 		    dest_internal_udp_token(&ctx, &udp6_mapped) != 0x7f00002bU ||
 		    dest_internal_udp_token(&ctx, &udp6_loop) != 0 ||
@@ -141,35 +156,38 @@ static int test_endpoint_and_dns(void)
 	/* Unspecified addresses (0.0.0.0, ::, ::ffff:0.0.0.0) must match internal
 	 * proxy endpoints and ::/128 must be ignored under ignore_local. */
 	{
-		struct sockaddr_in any4 = {.sin_family = AF_INET, .sin_port = htons(2233)};
-		struct sockaddr_in6 any6 = {.sin6_family = AF_INET6, .sin6_port = htons(2233)};
+		struct in_addr any4_addr = {.s_addr = htonl(INADDR_ANY)};
+		struct dest_endpoint any4 = make_dest4(any4_addr, 2233);
+		struct dest_endpoint any6 = make_dest6(in6addr_any, 2233);
 		struct in6_addr mapped_any = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0}}};
 		struct in6_addr mapped_10 = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1}}};
 		struct in_addr v4_10;
+		struct dest_endpoint mapped_10_ep = make_dest6(mapped_10, 443);
+		struct dest_endpoint v4_10_ep;
 		struct dest_endpoint port0 = {.sa.v4 = {.sin_family = AF_INET, .sin_port = 0}};
 		struct dest_endpoint port0_v6 = {.sa.v6 = {.sin6_family = AF_INET6, .sin6_port = 0}};
 
 		ctx.local_port = 2233;
 		ctx.dns6_port = 5355;
-		if (!is_internal_proxy_endpoint4(&ctx, &any4, true) ||
-		    !is_internal_proxy_endpoint6(&ctx, &any6, true))
+		if (!dest_is_internal_proxy(&ctx, &any4, true) ||
+		    !dest_is_internal_proxy(&ctx, &any6, true))
 			return 23;
-		any6.sin6_port = htons(5355);
-		if (!is_internal_proxy_endpoint6(&ctx, &any6, false))
+		any6 = make_dest6(in6addr_any, 5355);
+		if (!dest_is_internal_proxy(&ctx, &any6, false))
 			return 24;
-		any6.sin6_addr = mapped_any;
-		any6.sin6_port = htons(2233);
-		if (!is_internal_proxy_endpoint6(&ctx, &any6, true))
+		any6 = make_dest6(mapped_any, 2233);
+		if (!dest_is_internal_proxy(&ctx, &any6, true))
 			return 25;
 		if (parse_dest_endpoint_buf(&port0, sizeof(port0.sa.v4)) ||
 		    parse_dest_endpoint_buf(&port0_v6, sizeof(port0_v6.sa.v6)))
 			return 26;
 
+		any6 = make_dest6(in6addr_any, 443);
 		ctx.ignore_local = true;
-		if (!ip6_is_ignore(&ctx, in6addr_any.s6_addr))
+		if (!dest_is_in_ignore_list(&ctx, &any6))
 			return 27;
 		ctx.ignore_local = false;
-		if (ip6_is_ignore(&ctx, in6addr_any.s6_addr))
+		if (dest_is_in_ignore_list(&ctx, &any6))
 			return 28;
 
 		/* ::ffff:10.0.0.0/104 in blacklist_ip matches ::ffff:10.0.0.1
@@ -179,8 +197,9 @@ static int test_endpoint_and_dns(void)
 		    cidr_trie_insert_str(ctx.blacklist_ip, "::ffff:10.0.0.0/104", 1) < 0 ||
 		    inet_pton(AF_INET, "10.0.0.1", &v4_10) != 1)
 			return 29;
-		if (!ip6_is_ignore(&ctx, mapped_10.s6_addr) ||
-		    ip4_is_ignore(&ctx, v4_10.s_addr))
+		v4_10_ep = make_dest4(v4_10, 443);
+		if (!dest_is_in_ignore_list(&ctx, &mapped_10_ep) ||
+		    dest_is_in_ignore_list(&ctx, &v4_10_ep))
 			return 30;
 		cidr_trie_free(ctx.blacklist_ip);
 		ctx.blacklist_ip = NULL;
@@ -209,10 +228,18 @@ static int test_endpoint_and_dns(void)
 		unlink(tmpl);
 		struct in_addr v4_doc;
 		struct in6_addr v6_doc;
+		struct dest_endpoint v4_doc_ep;
+		struct dest_endpoint v6_doc_ep;
 		if (inet_pton(AF_INET, "192.0.2.42", &v4_doc) != 1 ||
-		    inet_pton(AF_INET6, "2001:db8::1", &v6_doc) != 1 ||
-		    !ip4_is_ignore(&ctx, v4_doc.s_addr) ||
-		    !ip6_is_ignore(&ctx, v6_doc.s6_addr)) {
+		    inet_pton(AF_INET6, "2001:db8::1", &v6_doc) != 1) {
+			cidr_trie_free(ctx.blacklist_ip);
+			ctx.blacklist_ip = NULL;
+			return 33;
+		}
+		v4_doc_ep = make_dest4(v4_doc, 443);
+		v6_doc_ep = make_dest6(v6_doc, 443);
+		if (!dest_is_in_ignore_list(&ctx, &v4_doc_ep) ||
+		    !dest_is_in_ignore_list(&ctx, &v6_doc_ep)) {
 			cidr_trie_free(ctx.blacklist_ip);
 			ctx.blacklist_ip = NULL;
 			return 33;

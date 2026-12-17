@@ -63,14 +63,6 @@ static inline void build_loopback_sockaddr6(struct sockaddr_in6 *sa6,
 	       sizeof(token_network));
 }
 
-static inline void build_dns_sockaddr6(struct sockaddr_in6 *sa6, uint16_t port)
-{
-	memset(sa6, 0, sizeof(*sa6));
-	sa6->sin6_family = AF_INET6;
-	sa6->sin6_port = htons(port);
-	sa6->sin6_addr.s6_addr[15] = 1;
-}
-
 static inline const void *dest_raw_ip(const struct dest_endpoint *dest)
 {
 	if (dest->family == AF_INET)
@@ -128,10 +120,6 @@ static inline bool dest_endpoint_equal(const struct dest_endpoint *a,
 	return fa == fb && lena == lenb && memcmp(ipa, ipb, lena) == 0;
 }
 
-bool is_internal_proxy_endpoint4(const struct tracer_ctx *ctx,
-				 const struct sockaddr_in *sa, bool stream);
-bool is_internal_proxy_endpoint6(const struct tracer_ctx *ctx,
-				 const struct sockaddr_in6 *sa6, bool stream);
 size_t build_dns_rewrite_sockaddr(const struct tracer_ctx *ctx,
 				  const struct dest_endpoint *dest,
 				  union inet_sockaddr *out);
@@ -144,7 +132,5 @@ uint32_t dest_internal_udp_token(const struct tracer_ctx *ctx,
 bool dest_is_in_ignore_list(const struct tracer_ctx *ctx,
 			    const struct dest_endpoint *dest);
 int load_ip_file(const char *path, cidr_trie_t **trie);
-bool ip4_is_ignore(const struct tracer_ctx *ctx, uint32_t ip);
-bool ip6_is_ignore(const struct tracer_ctx *ctx, const uint8_t *ip);
 
 #endif

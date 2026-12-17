@@ -30,8 +30,9 @@ static bool is_loopback4(uint32_t ip)
 	return (ntohl(ip) & 0xff000000U) == 0x7f000000U;
 }
 
-bool is_internal_proxy_endpoint4(const struct tracer_ctx *ctx,
-				 const struct sockaddr_in *sa, bool stream)
+static bool is_internal_proxy_endpoint4(const struct tracer_ctx *ctx,
+					const struct sockaddr_in *sa,
+					bool stream)
 {
 	if (!is_loopback4(sa->sin_addr.s_addr) && sa->sin_addr.s_addr != 0)
 		return false;
@@ -41,8 +42,9 @@ bool is_internal_proxy_endpoint4(const struct tracer_ctx *ctx,
 	       port_matches(sa->sin_port, ctx->udp_port);
 }
 
-bool is_internal_proxy_endpoint6(const struct tracer_ctx *ctx,
-				 const struct sockaddr_in6 *sa6, bool stream)
+static bool is_internal_proxy_endpoint6(const struct tracer_ctx *ctx,
+					const struct sockaddr_in6 *sa6,
+					bool stream)
 {
 	const struct in6_addr *addr = &sa6->sin6_addr;
 	uint32_t mapped4;
@@ -62,6 +64,14 @@ bool is_internal_proxy_endpoint6(const struct tracer_ctx *ctx,
 		       port_matches(sa6->sin6_port, ctx->udp_port);
 	}
 	return false;
+}
+
+static void build_dns_sockaddr6(struct sockaddr_in6 *sa6, uint16_t port)
+{
+	memset(sa6, 0, sizeof(*sa6));
+	sa6->sin6_family = AF_INET6;
+	sa6->sin6_port = htons(port);
+	sa6->sin6_addr.s6_addr[15] = 1;
 }
 
 /* Build the local DNS proxy sockaddr when dest is a UDP/53 query and DNS
@@ -135,6 +145,53 @@ uint32_t dest_internal_udp_token(const struct tracer_ctx *ctx,
 	return is_loopback4(raw) ? ntohl(raw) : 0;
 }
 
+static bool ip4_is_ignore(const struct tracer_ctx *ctx, uint32_t ip)
+{
+	uint32_t host_ip = ntohl(ip);
+
+	if (ctx->ignore_local &&
+	    ((host_ip & 0xff000000U) == 0x7f000000U || host_ip == 0))
+		return true;
+	if (ctx->blacklist_ip && cidr4_trie_lookup(ctx->blacklist_ip, host_ip))
+		return true;
+	if (ctx->whitelist_ip && !cidr4_trie_lookup(ctx->whitelist_ip, host_ip))
+		return true;
+	return false;
+}
+
+static bool ip6_is_ignore(const struct tracer_ctx *ctx, const uint8_t *ip)
+{
+	struct in6_addr addr;
+
+	memcpy(&addr, ip, sizeof(addr));
+	if (IN6_IS_ADDR_V4MAPPED(&addr)) {
+		uint32_t v4, host_v4;
+
+		memcpy(&v4, ip + 12, sizeof(v4));
+		host_v4 = ntohl(v4);
+		if (ctx->ignore_local &&
+		    ((host_v4 & 0xff000000U) == 0x7f000000U || host_v4 == 0))
+			return true;
+		if (ctx->blacklist_ip &&
+		    (cidr4_trie_lookup(ctx->blacklist_ip, host_v4) ||
+		     cidr6_trie_lookup(ctx->blacklist_ip, ip)))
+			return true;
+		if (ctx->whitelist_ip &&
+		    !(cidr4_trie_lookup(ctx->whitelist_ip, host_v4) ||
+		      cidr6_trie_lookup(ctx->whitelist_ip, ip)))
+			return true;
+		return false;
+	}
+	if (ctx->ignore_local &&
+	    (IN6_IS_ADDR_LOOPBACK(&addr) || IN6_IS_ADDR_UNSPECIFIED(&addr)))
+		return true;
+	if (ctx->blacklist_ip && cidr6_trie_lookup(ctx->blacklist_ip, ip))
+		return true;
+	if (ctx->whitelist_ip && !cidr6_trie_lookup(ctx->whitelist_ip, ip))
+		return true;
+	return false;
+}
+
 /* dest_is_in_ignore_list reports whether dest's address is on the user-supplied
  * blacklist or outside the user-supplied whitelist.
  */
@@ -192,51 +249,4 @@ int load_ip_file(const char *path, cidr_trie_t **trie)
 	free(line);
 	fclose(f);
 	return 0;
-}
-
-bool ip4_is_ignore(const struct tracer_ctx *ctx, uint32_t ip)
-{
-	uint32_t host_ip = ntohl(ip);
-
-	if (ctx->ignore_local &&
-	    ((host_ip & 0xff000000U) == 0x7f000000U || host_ip == 0))
-		return true;
-	if (ctx->blacklist_ip && cidr4_trie_lookup(ctx->blacklist_ip, host_ip))
-		return true;
-	if (ctx->whitelist_ip && !cidr4_trie_lookup(ctx->whitelist_ip, host_ip))
-		return true;
-	return false;
-}
-
-bool ip6_is_ignore(const struct tracer_ctx *ctx, const uint8_t *ip)
-{
-	struct in6_addr addr;
-
-	memcpy(&addr, ip, sizeof(addr));
-	if (IN6_IS_ADDR_V4MAPPED(&addr)) {
-		uint32_t v4, host_v4;
-
-		memcpy(&v4, ip + 12, sizeof(v4));
-		host_v4 = ntohl(v4);
-		if (ctx->ignore_local &&
-		    ((host_v4 & 0xff000000U) == 0x7f000000U || host_v4 == 0))
-			return true;
-		if (ctx->blacklist_ip &&
-		    (cidr4_trie_lookup(ctx->blacklist_ip, host_v4) ||
-		     cidr6_trie_lookup(ctx->blacklist_ip, ip)))
-			return true;
-		if (ctx->whitelist_ip &&
-		    !(cidr4_trie_lookup(ctx->whitelist_ip, host_v4) ||
-		      cidr6_trie_lookup(ctx->whitelist_ip, ip)))
-			return true;
-		return false;
-	}
-	if (ctx->ignore_local &&
-	    (IN6_IS_ADDR_LOOPBACK(&addr) || IN6_IS_ADDR_UNSPECIFIED(&addr)))
-		return true;
-	if (ctx->blacklist_ip && cidr6_trie_lookup(ctx->blacklist_ip, ip))
-		return true;
-	if (ctx->whitelist_ip && !cidr6_trie_lookup(ctx->whitelist_ip, ip))
-		return true;
-	return false;
 }
