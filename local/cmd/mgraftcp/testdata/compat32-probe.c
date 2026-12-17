@@ -90,6 +90,8 @@ static int check_sockaddr_unchanged(const struct sockaddr_in *got,
 
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--check") == 0)
+		return 0;
 	if (argc != 4) {
 		fprintf(stderr, "usage: %s <direct|socketcall> <tcp-port> <udp-port>\n", argv[0]);
 		return 2;

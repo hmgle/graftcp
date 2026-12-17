@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os/exec"
@@ -41,6 +42,12 @@ func TestCompatI386DirectAndSocketcall(t *testing.T) {
 	}
 	probe := filepath.Join(t.TempDir(), "compat32-probe")
 	buildCompatI386Probe(t, probe, filepath.Join("testdata", "compat32-probe.c"))
+	if err := exec.Command(probe, "--check").Run(); err != nil {
+		if errors.Is(err, syscall.ENOEXEC) || errors.Is(err, syscall.ENOSYS) {
+			t.Skipf("running kernel cannot execute i386 binaries: %v", err)
+		}
+		t.Fatalf("compat32 probe self-check failed: %v", err)
+	}
 
 	for _, mode := range []string{"direct", "socketcall"} {
 		t.Run(mode, func(t *testing.T) {
