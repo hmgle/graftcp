@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var bgPIDLineRe = regexp.MustCompile(`^graftcp:   PID (\d+) \((.+)\)$`)
@@ -408,6 +409,30 @@ func TestBackgroundTraceeWarning(t *testing.T) {
 		}
 		if len(data) != 0 {
 			t.Fatalf("read-only pipe end received injected output: %q", data)
+		}
+	})
+
+	t.Run("truncated_utf8_comm_produces_valid_utf8", func(t *testing.T) {
+		t.Parallel()
+		sleepPath, err := exec.LookPath("sleep")
+		if err != nil {
+			t.Skip("sleep binary not found")
+		}
+		tmpDir := t.TempDir()
+		linkPath := filepath.Join(tmpDir, "a五个字以上名称")
+		if err := os.Symlink(sleepPath, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := runTracedHelper(t,
+			"/bin/sh", "-c", fmt.Sprintf(`%q 1.3 >/dev/null 2>&1 & exit 23`, linkPath))
+		if code != 23 {
+			t.Fatalf("exit code = %d, want 23\nstderr:\n%s", code, stderr)
+		}
+		if !utf8.ValidString(stderr) {
+			t.Fatalf("stderr contains invalid UTF-8: %q", stderr)
+		}
+		if !strings.Contains(stderr, "(a五个字以?)") {
+			t.Fatalf("expected truncated UTF-8 name '(a五个字以?)', got:\n%s", stderr)
 		}
 	})
 }

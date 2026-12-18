@@ -236,12 +236,44 @@ static void test_collect_dedup_sorting_and_filtering(void)
 	/* Tracing stop ('t') is still a live traced process. */
 	CHECK(write_fake_status(root, 310, "stopped-ok", 't', 310, tracer_tid) == 0, "status 310");
 
-	CHECK(bg_watcher_collect_processes(root, tracer_tid, tids,
-					   sizeof(tids) / sizeof(tids[0]),
+	/* Truncated UTF-8 from Linux 15-byte comm limit ("a五个字以上名称" -> "a五个字以\xe4\xb8"). */
+	CHECK(write_fake_status(root, 320, "a\xe4\xba\x94\xe4\xb8\xaa\xe5\xad\x97\xe4\xbb\xa5\xe4\xb8",
+				'S', 320, tracer_tid) == 0,
+	      "status 320");
+
+	/* Valid UTF-8 (2/3/4-byte) + invalid bytes (overlong, surrogate, stray 0xff) + C0/C1. */
+	CHECK(write_fake_status(root, 330,
+				"\xc3\xa9\xe4\xb8\xad\xf0\x9f\x9a\x80\xc0\xaf\xed\xa0\x80\xff\x1b\xc2\x85" "ok",
+				'S', 330, tracer_tid) == 0,
+	      "status 330");
+
+	/* Long valid UTF-8 exceeding BG_WATCHER_NAME_MAX must stop on a code-point boundary. */
+	{
+		char long_utf8[128];
+		size_t pos = 0;
+
+		long_utf8[pos++] = 'x';
+		for (int i = 0; i < 25; i++) {
+			memcpy(long_utf8 + pos, "\xe4\xb8\xad", 3); /* '中' (3 bytes) */
+			pos += 3;
+		}
+		long_utf8[pos] = '\0';
+		CHECK(write_fake_status(root, 340, long_utf8, 'S', 340, tracer_tid) == 0,
+		      "status 340");
+	}
+
+	const pid_t tids_all[] = {
+		200, 102, 101, 100, 150, 151, 160, 161,
+		250, 251, 260, 261, 270, 300, 310, 320, 330, 340
+	};
+	(void)tids;
+
+	CHECK(bg_watcher_collect_processes(root, tracer_tid, tids_all,
+					   sizeof(tids_all) / sizeof(tids_all[0]),
 					   &procs, &count) == 0,
 	      "collect failed");
-	CHECK(count == 6, "got count %zu, want 6", count);
-	if (count == 6 && procs != NULL) {
+	CHECK(count == 9, "got count %zu, want 9", count);
+	if (count == 9 && procs != NULL) {
 		CHECK(procs[0].pid == 100 && strcmp(procs[0].name, "app-main") == 0,
 		      "procs[0] = %d (%s)", procs[0].pid, procs[0].name);
 		CHECK(procs[1].pid == 150 && strcmp(procs[1].name, "daemon-main") == 0,
@@ -254,6 +286,18 @@ static void test_collect_dedup_sorting_and_filtering(void)
 		      "procs[4] = %d (%s)", procs[4].pid, procs[4].name);
 		CHECK(procs[5].pid == 310 && strcmp(procs[5].name, "stopped-ok") == 0,
 		      "procs[5] = %d (%s)", procs[5].pid, procs[5].name);
+		CHECK(procs[6].pid == 320 &&
+		      strcmp(procs[6].name, "a\xe4\xba\x94\xe4\xb8\xaa\xe5\xad\x97\xe4\xbb\xa5?") == 0,
+		      "procs[6] = %d (%s)", procs[6].pid, procs[6].name);
+		/* 0xc0, 0xaf -> ??, 0xed,0xa0,0x80 -> ???, 0xff -> ?, 0x1b -> ?, 0xc2 0x85 -> ? */
+		CHECK(procs[7].pid == 330 &&
+		      strcmp(procs[7].name, "\xc3\xa9\xe4\xb8\xad\xf0\x9f\x9a\x80????????ok") == 0,
+		      "procs[7] = %d (%s)", procs[7].pid, procs[7].name);
+		/* 1 + 20 * 3 = 61 bytes (< 64); 21st 3-byte char would need 64+1 bytes so stops cleanly. */
+		CHECK(procs[8].pid == 340 && strlen(procs[8].name) == 61 &&
+		      procs[8].name[0] == 'x' &&
+		      memcmp(procs[8].name + 58, "\xe4\xb8\xad", 3) == 0,
+		      "procs[8] = %d len=%zu", procs[8].pid, strlen(procs[8].name));
 	}
 	free(procs);
 	cleanup_tree(root);

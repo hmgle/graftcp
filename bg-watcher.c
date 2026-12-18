@@ -67,6 +67,71 @@ static bool parse_pid_field(const char *s, pid_t *out)
 	return true;
 }
 
+/*
+ * Validate one UTF-8 sequence starting at raw[0..len-1].
+ * Returns the valid sequence length (2..4) and decoded code point in *cp_out,
+ * or 0 on invalid/truncated bytes and sets *skip_out to the maximal invalid
+ * subpart length (1..3) to replace with a single '?'.
+ */
+static size_t decode_utf8_multibyte(const unsigned char *raw, size_t len,
+				    uint32_t *cp_out, size_t *skip_out)
+{
+	unsigned char c0 = raw[0];
+
+	*cp_out = 0;
+	*skip_out = 1;
+
+	if (c0 >= 0xc2U && c0 <= 0xdfU) {
+		if (len >= 2 && (raw[1] & 0xc0U) == 0x80U) {
+			*cp_out = ((uint32_t)(c0 & 0x1fU) << 6) |
+				  (uint32_t)(raw[1] & 0x3fU);
+			return 2;
+		}
+		return 0;
+	}
+
+	if (c0 >= 0xe0U && c0 <= 0xefU) {
+		bool c1_ok = (len >= 2) &&
+			     (raw[1] & 0xc0U) == 0x80U &&
+			     !(c0 == 0xe0U && raw[1] < 0xa0U) &&
+			     !(c0 == 0xedU && raw[1] > 0x9fU);
+		if (!c1_ok)
+			return 0;
+		if (len >= 3 && (raw[2] & 0xc0U) == 0x80U) {
+			*cp_out = ((uint32_t)(c0 & 0x0fU) << 12) |
+				  ((uint32_t)(raw[1] & 0x3fU) << 6) |
+				  (uint32_t)(raw[2] & 0x3fU);
+			return 3;
+		}
+		*skip_out = 2;
+		return 0;
+	}
+
+	if (c0 >= 0xf0U && c0 <= 0xf4U) {
+		bool c1_ok = (len >= 2) &&
+			     (raw[1] & 0xc0U) == 0x80U &&
+			     !(c0 == 0xf0U && raw[1] < 0x90U) &&
+			     !(c0 == 0xf4U && raw[1] > 0x8fU);
+		if (!c1_ok)
+			return 0;
+		if (len < 3 || (raw[2] & 0xc0U) != 0x80U) {
+			*skip_out = 2;
+			return 0;
+		}
+		if (len >= 4 && (raw[3] & 0xc0U) == 0x80U) {
+			*cp_out = ((uint32_t)(c0 & 0x07U) << 18) |
+				  ((uint32_t)(raw[1] & 0x3fU) << 12) |
+				  ((uint32_t)(raw[2] & 0x3fU) << 6) |
+				  (uint32_t)(raw[3] & 0x3fU);
+			return 4;
+		}
+		*skip_out = 3;
+		return 0;
+	}
+
+	return 0;
+}
+
 static void sanitize_proc_name(const char *raw, size_t raw_len,
 			       char *dst, size_t dst_size)
 {
@@ -80,18 +145,33 @@ static void sanitize_proc_name(const char *raw, size_t raw_len,
 	while (i < raw_len && out + 1 < dst_size) {
 		unsigned char c = (unsigned char)raw[i];
 
-		if (c < 0x20U || c == 0x7fU) {
-			dst[out++] = '?';
+		if (c < 0x80U) {
+			if (c < 0x20U || c == 0x7fU)
+				dst[out++] = '?';
+			else
+				dst[out++] = (char)c;
 			i++;
-		} else if (c == 0xc2U && i + 1 < raw_len &&
-			   (unsigned char)raw[i + 1] >= 0x80U &&
-			   (unsigned char)raw[i + 1] <= 0x9fU) {
+			continue;
+		}
+
+		uint32_t cp = 0;
+		size_t skip = 1;
+		size_t seq_len = decode_utf8_multibyte((const unsigned char *)raw + i,
+						       raw_len - i, &cp, &skip);
+		if (seq_len == 0) {
+			dst[out++] = '?';
+			i += skip;
+		} else if (cp >= 0x80U && cp <= 0x9fU) {
 			/* Replace UTF-8 C1 control characters (e.g. U+009B CSI). */
 			dst[out++] = '?';
-			i += 2;
+			i += seq_len;
+		} else if (out + seq_len < dst_size) {
+			memcpy(dst + out, raw + i, seq_len);
+			out += seq_len;
+			i += seq_len;
 		} else {
-			dst[out++] = (char)c;
-			i++;
+			/* Do not emit a partial UTF-8 sequence at the buffer limit. */
+			break;
 		}
 	}
 	if (out == 0) {
