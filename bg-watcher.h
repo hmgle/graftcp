@@ -20,32 +20,35 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-#define BG_WATCHER_DEFAULT_DELAY_MS 1000U
-#define BG_WATCHER_RETRY_DELAY_MS   100U
-#define BG_WATCHER_MAX_RETRIES      3U
-#define BG_WATCHER_MAX_SHOWN        10U
-#define BG_WATCHER_NAME_MAX         64U
+#define BG_WATCHER_DEFAULT_DELAY_MS  1000U
+#define BG_WATCHER_RETRY_DELAY_MS    100U
+#define BG_WATCHER_MAX_RETRIES       3U
+#define BG_WATCHER_STOP_EMIT_WAIT_MS 20U
+#define BG_WATCHER_MAX_SHOWN         10U
+#define BG_WATCHER_NAME_MAX          64U
 
 struct tracer_ctx;
+struct bg_watcher_state;
+
+typedef void (*bg_watcher_emit_fn)(int fd, const char *buf, size_t len, void *arg);
 
 struct bg_watcher_opts {
-	pid_t tracer_tid;	/* <= 0 captures SYS_gettid on caller thread */
-	unsigned int delay_ms;	/* 0 uses BG_WATCHER_DEFAULT_DELAY_MS */
-	unsigned int retry_ms;	/* 0 uses BG_WATCHER_RETRY_DELAY_MS */
-	unsigned int max_retries; /* 0 uses BG_WATCHER_MAX_RETRIES */
-	const char *proc_root;	/* NULL uses "/proc" */
-	int output_fd;		/* >= 0 overrides STDERR_FILENO; < 0 uses STDERR_FILENO */
+	pid_t tracer_tid;		/* <= 0 captures SYS_gettid on caller thread */
+	unsigned int delay_ms;		/* 0 uses BG_WATCHER_DEFAULT_DELAY_MS */
+	unsigned int retry_ms;		/* 0 uses BG_WATCHER_RETRY_DELAY_MS */
+	unsigned int max_retries;	/* 0 uses BG_WATCHER_MAX_RETRIES */
+	unsigned int stop_wait_ms;	/* 0 uses BG_WATCHER_STOP_EMIT_WAIT_MS */
+	const char *proc_root;		/* NULL uses "/proc" */
+	int output_fd;			/* >= 0 overrides STDERR_FILENO; < 0 uses STDERR_FILENO */
+	bg_watcher_emit_fn emit_fn;	/* NULL uses default best-effort emit */
+	void *emit_arg;
 };
 
 struct bg_watcher {
-	bool attempted;		/* tracer thread only: start attempted once */
-	bool started;		/* tracer thread only: helper pthread joinable */
-	bool cancelled;		/* guarded by mu */
-	pid_t tracer_tid;	/* captured on tracer thread before spawn */
-	const struct bg_watcher_opts *opts; /* NULL in production */
+	bool attempted;			/* tracer thread only: start attempted once */
+	bool started;			/* tracer thread only: helper pthread active */
 	pthread_t thread;
-	pthread_mutex_t mu;
-	pthread_cond_t cond;
+	struct bg_watcher_state *state;	/* refcounted state shared with helper thread */
 };
 
 struct bg_proc_entry {
@@ -61,6 +64,7 @@ void bg_watcher_stop(struct tracer_ctx *ctx);
 /* Helpers exposed for C unit tests. */
 void bg_watcher_start_with_opts(struct tracer_ctx *ctx,
 				const struct bg_watcher_opts *opts);
+bool bg_watcher_is_local_fstype(const char *fstype);
 int bg_watcher_collect_processes(const char *proc_root, pid_t tracer_tid,
 				 const pid_t *tids, size_t tid_count,
 				 struct bg_proc_entry **out_procs,

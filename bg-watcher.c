@@ -41,6 +41,32 @@ struct proc_status_info {
 	bool has_tracer_pid;
 };
 
+enum bg_watcher_phase {
+	BG_PHASE_IDLE = 0,	/* waiting on condvar or scanning /proc */
+	BG_PHASE_SNAPSHOT,	/* actively reading ctx->procs under ctx->procs_mu */
+	BG_PHASE_EMIT,		/* ctx fully detached; doing best-effort stderr I/O */
+	BG_PHASE_DONE,		/* helper finished all work and closed dup_fd */
+};
+
+struct bg_watcher_state {
+	pthread_mutex_t mu;
+	pthread_cond_t cond;
+	int refs;			/* starts at 2: tracer + helper thread */
+	bool cancelled;			/* guarded by mu */
+	enum bg_watcher_phase phase;	/* guarded by mu */
+
+	struct tracer_ctx *ctx;		/* cleared before BG_PHASE_EMIT */
+	pid_t tracer_tid;
+	unsigned int delay_ms;
+	unsigned int retry_ms;
+	unsigned int max_retries;
+	unsigned int stop_wait_ms;
+	char *proc_root;		/* owned heap copy; NULL uses "/proc" */
+	int dup_fd;			/* private dup of output_fd; closed by helper */
+	bg_watcher_emit_fn emit_fn;
+	void *emit_arg;
+};
+
 static bool is_live_state(char state)
 {
 	return state != '\0' && state != 'Z' && state != 'X' && state != 'x';
@@ -443,16 +469,174 @@ size_t bg_watcher_format_warning(char *buf, size_t buf_size,
 	return pos;
 }
 
+static void write_best_effort(int fd, bool use_send, const char *buf, size_t len)
+{
+	while (len > 0) {
+		ssize_t n = use_send ?
+			    send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL) :
+			    write(fd, buf, len);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		if (n == 0)
+			return;
+		buf += n;
+		len -= (size_t)n;
+	}
+}
+
+bool bg_watcher_is_local_fstype(const char *fstype)
+{
+	static const char *const allowed[] = {
+		"bcachefs", "btrfs", "devpts", "devtmpfs", "erofs",
+		"exfat", "ext2", "ext3", "ext4", "f2fs", "jfs",
+		"nilfs2", "ntfs3", "overlay", "ramfs", "reiserfs",
+		"shmem", "squashfs", "tmpfs", "vfat", "xfs", "zfs",
+	};
+
+	if (fstype == NULL || fstype[0] == '\0')
+		return false;
+	for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+		if (strcmp(fstype, allowed[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool read_fd_mnt_id(int fd, long *mnt_id_out)
+{
+	char path[64];
+	char buf[512];
+	size_t used = 0;
+	int info_fd;
+	char *line;
+
+	if (snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd) >= (int)sizeof(path))
+		return false;
+	info_fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (info_fd < 0)
+		return false;
+	while (used + 1 < sizeof(buf)) {
+		ssize_t n = read(info_fd, buf + used, sizeof(buf) - 1 - used);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(info_fd);
+			return false;
+		}
+		if (n == 0)
+			break;
+		used += (size_t)n;
+	}
+	close(info_fd);
+	buf[used] = '\0';
+
+	line = buf;
+	while (*line != '\0') {
+		char *nl = strchr(line, '\n');
+
+		if (nl != NULL)
+			*nl = '\0';
+		if (strncmp(line, "mnt_id:", 7) == 0) {
+			char *s = line + 7;
+			char *end = NULL;
+			long val;
+
+			while (*s == ' ' || *s == '\t')
+				s++;
+			if (*s < '0' || *s > '9')
+				return false;
+			errno = 0;
+			val = strtol(s, &end, 10);
+			if (errno != 0 || end == s || val < 0)
+				return false;
+			*mnt_id_out = val;
+			return true;
+		}
+		if (nl == NULL)
+			break;
+		line = nl + 1;
+	}
+	return false;
+}
+
+/*
+ * Verify via in-kernel procfs (without issuing fstat/fstatfs/write to the
+ * underlying filesystem) that fd is a pipe, socket, or resides on a known-local
+ * filesystem. On Linux, any write to a slow/hung FUSE file holds inode_lock and
+ * blocks graftcp's own exit_group() in fuse_flush(), even from another process,
+ * so FUSE and network filesystems must be skipped before touching the inode.
+ */
+static bool is_safe_output_mount(int fd)
+{
+	char path[64];
+	char target[128];
+	ssize_t n;
+	long mnt_id = -1;
+	FILE *f;
+	bool ok = false;
+
+	if (snprintf(path, sizeof(path), "/proc/self/fd/%d", fd) >= (int)sizeof(path))
+		return false;
+	n = readlink(path, target, sizeof(target) - 1);
+	if (n > 0) {
+		target[n] = '\0';
+		if (strncmp(target, "pipe:[", 6) == 0 ||
+		    strncmp(target, "socket:[", 8) == 0)
+			return true;
+	}
+
+	if (!read_fd_mnt_id(fd, &mnt_id))
+		return false;
+
+	f = fopen("/proc/self/mountinfo", "re");
+	if (f == NULL)
+		return false;
+	{
+		char *line = NULL;
+		size_t cap = 0;
+
+		while (getline(&line, &cap, f) >= 0) {
+			char *end = NULL;
+			long id;
+			char *sep;
+			char *fs;
+			char *fs_end;
+
+			errno = 0;
+			id = strtol(line, &end, 10);
+			if (errno != 0 || end == line || *end != ' ' || id != mnt_id)
+				continue;
+			sep = strstr(end, " - ");
+			if (sep == NULL)
+				break;
+			fs = sep + 3;
+			fs_end = fs;
+			while (*fs_end != '\0' && *fs_end != ' ' &&
+			       *fs_end != '\t' && *fs_end != '\n')
+				fs_end++;
+			*fs_end = '\0';
+			ok = bg_watcher_is_local_fstype(fs);
+			break;
+		}
+		free(line);
+	}
+	fclose(f);
+	return ok;
+}
+
 /*
  * Obtain an output descriptor that will not block on full pipes, sockets, or
- * terminals and will never mutate shared open-file-description flags on out_fd.
- * Regular files write directly to out_fd to preserve the shared file offset.
- * Pipes and terminals always open a private non-blocking description via
- * /proc/self/fd/N so another process clearing O_NONBLOCK cannot cause a block.
- * Non-writable descriptors (O_RDONLY, O_PATH) and arbitrary non-TTY character
- * devices are skipped to avoid injecting into input descriptors or triggering
- * device open side effects.
- * Returns -1 when safe non-blocking output is unavailable (caller drops msg).
+ * terminals and will never mutate shared open-file-description flags on fd.
+ * Regular files on local filesystems write directly to fd (a private dup of
+ * stderr) to preserve the shared file offset. Pipes and terminals always open
+ * a private non-blocking description via /proc/self/fd/N so another process
+ * clearing O_NONBLOCK cannot cause a block. Non-writable descriptors, non-local
+ * (FUSE/network) mounts, and arbitrary non-TTY character devices are skipped.
  */
 static int prepare_nonblocking_output(int out_fd, bool *use_send,
 				      bool *close_after)
@@ -477,6 +661,8 @@ static int prepare_nonblocking_output(int out_fd, bool *use_send,
 #endif
 	accmode = flags & O_ACCMODE;
 	if (accmode != O_WRONLY && accmode != O_RDWR)
+		return -1;
+	if (!is_safe_output_mount(out_fd))
 		return -1;
 	if (fstat(out_fd, &st) != 0)
 		return -1;
@@ -503,25 +689,6 @@ static int prepare_nonblocking_output(int out_fd, bool *use_send,
 	return nb_fd;
 }
 
-static void write_best_effort(int fd, bool use_send, const char *buf, size_t len)
-{
-	while (len > 0) {
-		ssize_t n = use_send ?
-			    send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL) :
-			    write(fd, buf, len);
-
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return;
-		}
-		if (n == 0)
-			return;
-		buf += n;
-		len -= (size_t)n;
-	}
-}
-
 static int add_ms_to_monotonic(struct timespec *ts, unsigned int ms)
 {
 	time_t add_sec = (time_t)(ms / 1000U);
@@ -538,23 +705,66 @@ static int add_ms_to_monotonic(struct timespec *ts, unsigned int ms)
 	return 0;
 }
 
-/* Caller must hold bg->mu. Returns true if cancelled or wait failed. */
-static bool wait_delay_locked(struct bg_watcher *bg, unsigned int delay_ms)
+/*
+ * Duplicate out_fd into a private O_CLOEXEC descriptor if it is writable.
+ * Uses only F_GETFL and F_DUPFD_CLOEXEC (pure kernel fd-table ops; never blocks
+ * on FUSE) so the helper thread cannot write into a reused fd number later
+ * while still sharing regular-file offsets with the original stderr.
+ */
+static int dup_writable_output_fd(int out_fd)
+{
+	int flags;
+	int accmode;
+
+	if (out_fd < 0)
+		return -1;
+	flags = fcntl(out_fd, F_GETFL);
+	if (flags < 0)
+		return -1;
+#ifdef O_PATH
+	if ((flags & O_PATH) != 0)
+		return -1;
+#endif
+	accmode = flags & O_ACCMODE;
+	if (accmode != O_WRONLY && accmode != O_RDWR)
+		return -1;
+	return fcntl(out_fd, F_DUPFD_CLOEXEC, 0);
+}
+
+static void bg_watcher_state_unref(struct bg_watcher_state *st)
+{
+	bool last;
+
+	pthread_mutex_lock(&st->mu);
+	st->refs--;
+	last = (st->refs == 0);
+	pthread_mutex_unlock(&st->mu);
+
+	if (last) {
+		pthread_cond_destroy(&st->cond);
+		pthread_mutex_destroy(&st->mu);
+		free(st->proc_root);
+		free(st);
+	}
+}
+
+/* Caller must hold st->mu. Returns true if cancelled or wait failed. */
+static bool wait_delay_locked(struct bg_watcher_state *st, unsigned int delay_ms)
 {
 	struct timespec deadline;
 
-	if (bg->cancelled)
+	if (st->cancelled)
 		return true;
 	if (delay_ms == 0)
 		return false;
 	if (add_ms_to_monotonic(&deadline, delay_ms) != 0)
 		return true;
 
-	while (!bg->cancelled) {
-		int rc = pthread_cond_timedwait(&bg->cond, &bg->mu, &deadline);
+	while (!st->cancelled) {
+		int rc = pthread_cond_timedwait(&st->cond, &st->mu, &deadline);
 
 		if (rc == ETIMEDOUT)
-			return bg->cancelled;
+			return st->cancelled;
 		if (rc != 0 && rc != EINTR)
 			return true;
 	}
@@ -563,42 +773,54 @@ static bool wait_delay_locked(struct bg_watcher *bg, unsigned int delay_ms)
 
 static void *bg_watcher_main(void *arg)
 {
-	struct tracer_ctx *ctx = arg;
-	struct bg_watcher *bg = &ctx->bg_watcher;
-	const struct bg_watcher_opts *opts = bg->opts;
-	const char *proc_root = (opts && opts->proc_root && opts->proc_root[0] != '\0') ?
-				opts->proc_root : "/proc";
-	unsigned int delay_ms = (opts && opts->delay_ms != 0) ?
-				opts->delay_ms : BG_WATCHER_DEFAULT_DELAY_MS;
-	unsigned int retry_ms = (opts && opts->retry_ms != 0) ?
-				opts->retry_ms : BG_WATCHER_RETRY_DELAY_MS;
-	unsigned int max_retries = (opts && opts->max_retries != 0) ?
-				   opts->max_retries : BG_WATCHER_MAX_RETRIES;
-	int out_fd = (opts && opts->output_fd >= 0) ?
-		     opts->output_fd : STDERR_FILENO;
+	struct bg_watcher_state *st = arg;
+	const char *proc_root = (st->proc_root && st->proc_root[0] != '\0') ?
+				st->proc_root : "/proc";
 	unsigned int attempt;
 
-	pthread_mutex_lock(&bg->mu);
-	if (wait_delay_locked(bg, delay_ms)) {
-		pthread_mutex_unlock(&bg->mu);
-		return NULL;
+	pthread_mutex_lock(&st->mu);
+	if (wait_delay_locked(st, st->delay_ms)) {
+		pthread_mutex_unlock(&st->mu);
+		goto done;
 	}
-	pthread_mutex_unlock(&bg->mu);
+	pthread_mutex_unlock(&st->mu);
 
-	for (attempt = 0; attempt <= max_retries; attempt++) {
+	for (attempt = 0; attempt <= st->max_retries; attempt++) {
 		pid_t *tids = NULL;
 		size_t tid_count = 0;
 		struct bg_proc_entry *procs = NULL;
 		size_t proc_count = 0;
+		int snap_rc;
 
-		if (snapshot_proc_tids(ctx, &tids, &tid_count) != 0)
-			return NULL;
+		pthread_mutex_lock(&st->mu);
+		if (st->cancelled) {
+			pthread_mutex_unlock(&st->mu);
+			goto done;
+		}
+		st->phase = BG_PHASE_SNAPSHOT;
+		pthread_mutex_unlock(&st->mu);
+
+		snap_rc = snapshot_proc_tids(st->ctx, &tids, &tid_count);
+
+		pthread_mutex_lock(&st->mu);
+		st->phase = BG_PHASE_IDLE;
+		pthread_cond_broadcast(&st->cond);
+		if (st->cancelled) {
+			pthread_mutex_unlock(&st->mu);
+			free(tids);
+			goto done;
+		}
+		pthread_mutex_unlock(&st->mu);
+
+		if (snap_rc != 0)
+			goto done;
+
 		if (tid_count > 0 &&
-		    bg_watcher_collect_processes(proc_root, bg->tracer_tid,
+		    bg_watcher_collect_processes(proc_root, st->tracer_tid,
 						 tids, tid_count,
 						 &procs, &proc_count) != 0) {
 			free(tids);
-			return NULL;
+			goto done;
 		}
 		free(tids);
 
@@ -606,44 +828,68 @@ static void *bg_watcher_main(void *arg)
 			char msg[2048];
 			size_t len = bg_watcher_format_warning(msg, sizeof(msg),
 							       procs, proc_count);
-			bool use_send = false;
-			bool close_after = false;
-			int write_fd;
 
 			free(procs);
 			if (len == 0)
-				return NULL;
+				goto done;
 
-			write_fd = prepare_nonblocking_output(out_fd, &use_send,
-							      &close_after);
-			if (write_fd < 0)
-				return NULL;
+			/* Detach from ctx before entering potentially blocking
+			 * stderr I/O (e.g. slow FUSE fstat/write). */
+			pthread_mutex_lock(&st->mu);
+			if (st->cancelled) {
+				pthread_mutex_unlock(&st->mu);
+				goto done;
+			}
+			st->ctx = NULL;
+			st->phase = BG_PHASE_EMIT;
+			pthread_cond_broadcast(&st->cond);
+			pthread_mutex_unlock(&st->mu);
 
-			pthread_mutex_lock(&bg->mu);
-			if (!bg->cancelled)
-				write_best_effort(write_fd, use_send, msg, len);
-			pthread_mutex_unlock(&bg->mu);
-
-			if (close_after)
-				close(write_fd);
-			return NULL;
+			if (st->emit_fn != NULL) {
+				st->emit_fn(st->dup_fd, msg, len, st->emit_arg);
+			} else {
+				bool use_send = false;
+				bool close_after = false;
+				int write_fd = prepare_nonblocking_output(st->dup_fd,
+									  &use_send,
+									  &close_after);
+				if (write_fd >= 0) {
+					write_best_effort(write_fd, use_send, msg, len);
+					if (close_after)
+						close(write_fd);
+				}
+			}
+			goto done;
 		}
 		free(procs);
 
 		/* Abort early if proc_root is unavailable. */
 		if (access(proc_root, R_OK | X_OK) != 0)
-			return NULL;
-		if (attempt == max_retries)
-			return NULL;
+			goto done;
+		if (attempt == st->max_retries)
+			goto done;
 
 		/* A fork/exit handoff may be in progress right at the 1s mark. */
-		pthread_mutex_lock(&bg->mu);
-		if (wait_delay_locked(bg, retry_ms)) {
-			pthread_mutex_unlock(&bg->mu);
-			return NULL;
+		pthread_mutex_lock(&st->mu);
+		if (wait_delay_locked(st, st->retry_ms)) {
+			pthread_mutex_unlock(&st->mu);
+			goto done;
 		}
-		pthread_mutex_unlock(&bg->mu);
+		pthread_mutex_unlock(&st->mu);
 	}
+
+done:
+	if (st->dup_fd >= 0) {
+		close(st->dup_fd);
+		st->dup_fd = -1;
+	}
+	pthread_mutex_lock(&st->mu);
+	st->ctx = NULL;
+	st->phase = BG_PHASE_DONE;
+	pthread_cond_broadcast(&st->cond);
+	pthread_mutex_unlock(&st->mu);
+
+	bg_watcher_state_unref(st);
 	return NULL;
 }
 
@@ -651,8 +897,12 @@ void bg_watcher_start_with_opts(struct tracer_ctx *ctx,
 				const struct bg_watcher_opts *opts)
 {
 	struct bg_watcher *bg;
+	struct bg_watcher_state *st = NULL;
 	pthread_condattr_t cattr;
 	sigset_t block_sigs, saved_sigs;
+	int out_fd;
+	int dup_fd = -1;
+	pid_t tracer_tid;
 	bool condattr_init = false;
 	bool procs_mu_init = false;
 	bool mu_init = false;
@@ -666,17 +916,52 @@ void bg_watcher_start_with_opts(struct tracer_ctx *ctx,
 		return;
 	bg->attempted = true;
 
-	bg->opts = opts;
-	bg->tracer_tid = (opts && opts->tracer_tid > 0) ?
-			 opts->tracer_tid : (pid_t)syscall(SYS_gettid);
-	if (bg->tracer_tid <= 0)
+	tracer_tid = (opts && opts->tracer_tid > 0) ?
+		     opts->tracer_tid : (pid_t)syscall(SYS_gettid);
+	if (tracer_tid <= 0)
 		return;
+
+	out_fd = (opts && opts->output_fd >= 0) ? opts->output_fd : STDERR_FILENO;
+	/* Check mount type via procfs before dup() so slow/hung FUSE does not
+	 * even receive an extra FUSE_FLUSH when closing a dup descriptor. */
+	if ((opts == NULL || opts->emit_fn == NULL) && !is_safe_output_mount(out_fd))
+		return;
+	dup_fd = dup_writable_output_fd(out_fd);
+	if (dup_fd < 0)
+		return;
+
+	st = calloc(1, sizeof(*st));
+	if (st == NULL)
+		goto fail;
+	st->refs = 2;
+	st->phase = BG_PHASE_IDLE;
+	st->ctx = ctx;
+	st->tracer_tid = tracer_tid;
+	st->delay_ms = (opts && opts->delay_ms != 0) ?
+		       opts->delay_ms : BG_WATCHER_DEFAULT_DELAY_MS;
+	st->retry_ms = (opts && opts->retry_ms != 0) ?
+		       opts->retry_ms : BG_WATCHER_RETRY_DELAY_MS;
+	st->max_retries = (opts && opts->max_retries != 0) ?
+			  opts->max_retries : BG_WATCHER_MAX_RETRIES;
+	st->stop_wait_ms = (opts && opts->stop_wait_ms != 0) ?
+			   opts->stop_wait_ms : BG_WATCHER_STOP_EMIT_WAIT_MS;
+	st->dup_fd = dup_fd;
+	dup_fd = -1;
+	if (opts) {
+		st->emit_fn = opts->emit_fn;
+		st->emit_arg = opts->emit_arg;
+		if (opts->proc_root && opts->proc_root[0] != '\0') {
+			st->proc_root = strdup(opts->proc_root);
+			if (st->proc_root == NULL)
+				goto fail;
+		}
+	}
 
 	if (pthread_mutex_init(&ctx->procs_mu, NULL) != 0)
 		goto fail;
 	procs_mu_init = true;
 
-	if (pthread_mutex_init(&bg->mu, NULL) != 0)
+	if (pthread_mutex_init(&st->mu, NULL) != 0)
 		goto fail;
 	mu_init = true;
 
@@ -687,14 +972,13 @@ void bg_watcher_start_with_opts(struct tracer_ctx *ctx,
 	if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) != 0)
 		goto fail;
 
-	if (pthread_cond_init(&bg->cond, &cattr) != 0)
+	if (pthread_cond_init(&st->cond, &cattr) != 0)
 		goto fail;
 	cond_init = true;
 
 	pthread_condattr_destroy(&cattr);
 	condattr_init = false;
 
-	bg->cancelled = false;
 	ctx->procs_lock_active = true;
 
 	/* Block asynchronous signals in the helper thread so it cannot steal
@@ -708,7 +992,7 @@ void bg_watcher_start_with_opts(struct tracer_ctx *ctx,
 			sigs_blocked = true;
 	}
 
-	if (pthread_create(&bg->thread, NULL, bg_watcher_main, ctx) != 0) {
+	if (pthread_create(&bg->thread, NULL, bg_watcher_main, st) != 0) {
 		if (sigs_blocked)
 			(void)pthread_sigmask(SIG_SETMASK, &saved_sigs, NULL);
 		goto fail;
@@ -716,20 +1000,28 @@ void bg_watcher_start_with_opts(struct tracer_ctx *ctx,
 	if (sigs_blocked)
 		(void)pthread_sigmask(SIG_SETMASK, &saved_sigs, NULL);
 
+	bg->state = st;
 	bg->started = true;
 	return;
 
 fail:
 	ctx->procs_lock_active = false;
-	bg->opts = NULL;
 	if (condattr_init)
 		pthread_condattr_destroy(&cattr);
 	if (cond_init)
-		pthread_cond_destroy(&bg->cond);
+		pthread_cond_destroy(&st->cond);
 	if (mu_init)
-		pthread_mutex_destroy(&bg->mu);
+		pthread_mutex_destroy(&st->mu);
 	if (procs_mu_init)
 		pthread_mutex_destroy(&ctx->procs_mu);
+	if (st != NULL) {
+		if (st->dup_fd >= 0)
+			close(st->dup_fd);
+		free(st->proc_root);
+		free(st);
+	}
+	if (dup_fd >= 0)
+		close(dup_fd);
 }
 
 void bg_watcher_start(struct tracer_ctx *ctx)
@@ -740,24 +1032,50 @@ void bg_watcher_start(struct tracer_ctx *ctx)
 void bg_watcher_stop(struct tracer_ctx *ctx)
 {
 	struct bg_watcher *bg;
+	struct bg_watcher_state *st;
+	bool finished;
 
 	if (ctx == NULL)
 		return;
 	bg = &ctx->bg_watcher;
-	if (!bg->started)
+	st = bg->state;
+	if (!bg->started || st == NULL)
 		return;
 
-	pthread_mutex_lock(&bg->mu);
-	bg->cancelled = true;
-	pthread_cond_signal(&bg->cond);
-	pthread_mutex_unlock(&bg->mu);
+	pthread_mutex_lock(&st->mu);
+	st->cancelled = true;
+	pthread_cond_broadcast(&st->cond);
 
-	(void)pthread_join(bg->thread, NULL);
+	/* Wait until the helper is guaranteed never to touch ctx again. */
+	while (st->phase == BG_PHASE_IDLE || st->phase == BG_PHASE_SNAPSHOT)
+		pthread_cond_wait(&st->cond, &st->mu);
+
+	/* Allow fast stderr writes to finish cleanly, but do not stall tracer
+	 * exit on slow filesystem I/O (e.g. slow FUSE fstat/write). */
+	if (st->phase == BG_PHASE_EMIT) {
+		struct timespec deadline;
+
+		if (add_ms_to_monotonic(&deadline, st->stop_wait_ms) == 0) {
+			while (st->phase == BG_PHASE_EMIT) {
+				int rc = pthread_cond_timedwait(&st->cond,
+								&st->mu,
+								&deadline);
+				if (rc == ETIMEDOUT || (rc != 0 && rc != EINTR))
+					break;
+			}
+		}
+	}
+	finished = (st->phase == BG_PHASE_DONE);
+	pthread_mutex_unlock(&st->mu);
+
+	if (finished)
+		(void)pthread_join(bg->thread, NULL);
+	else
+		(void)pthread_detach(bg->thread);
 
 	bg->started = false;
-	bg->opts = NULL;
+	bg->state = NULL;
 	ctx->procs_lock_active = false;
-	pthread_cond_destroy(&bg->cond);
-	pthread_mutex_destroy(&bg->mu);
 	pthread_mutex_destroy(&ctx->procs_mu);
+	bg_watcher_state_unref(st);
 }

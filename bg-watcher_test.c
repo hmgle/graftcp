@@ -920,6 +920,168 @@ static void test_watcher_idempotent_and_sigmask(void)
 	close(pipefd[1]);
 }
 
+struct slow_emit_ctx {
+	pthread_mutex_t mu;
+	pthread_cond_t cond;
+	bool entered;
+	bool release;
+	bool done;
+	int seen_fd;
+	ssize_t written;
+};
+
+static void slow_emit_hook(int fd, const char *buf, size_t len, void *arg)
+{
+	struct slow_emit_ctx *sc = arg;
+
+	pthread_mutex_lock(&sc->mu);
+	sc->seen_fd = fd;
+	sc->entered = true;
+	pthread_cond_broadcast(&sc->cond);
+	while (!sc->release)
+		pthread_cond_wait(&sc->cond, &sc->mu);
+	pthread_mutex_unlock(&sc->mu);
+
+	sc->written = write(fd, buf, len);
+
+	pthread_mutex_lock(&sc->mu);
+	sc->done = true;
+	pthread_cond_broadcast(&sc->cond);
+	pthread_mutex_unlock(&sc->mu);
+}
+
+static void test_slow_io_detaches_without_uaf_or_cross_write(void)
+{
+	char tmpl[] = "/tmp/bg-watcher-test-XXXXXX";
+	char *root = mkdtemp(tmpl);
+	char log_path[PATH_MAX];
+	char canary_path[PATH_MAX];
+	const char *prefix = "before-slow-write\n";
+	struct tracer_ctx *ctx;
+	struct slow_emit_ctx sc;
+	int orig_fd, canary_fd;
+	uint64_t t0, elapsed;
+	struct stat st;
+
+	CHECK(root != NULL, "mkdtemp failed");
+	if (root == NULL)
+		return;
+	CHECK(write_fake_status(root, 900, "slow-fuse-job", 'S', 900, 4444) == 0,
+	      "status 900");
+
+	snprintf(log_path, sizeof(log_path), "%s/slow.log", root);
+	snprintf(canary_path, sizeof(canary_path), "%s/canary.log", root);
+
+	orig_fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+	CHECK(orig_fd >= 0, "open slow.log");
+	if (orig_fd < 0) {
+		cleanup_tree(root);
+		return;
+	}
+	CHECK(write(orig_fd, prefix, strlen(prefix)) == (ssize_t)strlen(prefix),
+	      "write prefix");
+
+	memset(&sc, 0, sizeof(sc));
+	sc.seen_fd = -1;
+	pthread_mutex_init(&sc.mu, NULL);
+	pthread_cond_init(&sc.cond, NULL);
+
+	/* Heap-allocate ctx so ASan catches any UAF after bg_watcher_stop frees it. */
+	ctx = calloc(1, sizeof(*ctx));
+	CHECK(ctx != NULL, "calloc ctx");
+	CHECK(alloc_proc_info(ctx, 900) != NULL, "alloc 900");
+
+	struct bg_watcher_opts opts = {
+		.tracer_tid = 4444,
+		.delay_ms = 10,
+		.stop_wait_ms = 20,
+		.proc_root = root,
+		.output_fd = orig_fd,
+		.emit_fn = slow_emit_hook,
+		.emit_arg = &sc,
+	};
+
+	bg_watcher_start_with_opts(ctx, &opts);
+
+	/* Wait until the helper thread is blocked inside slow I/O. */
+	pthread_mutex_lock(&sc.mu);
+	while (!sc.entered)
+		pthread_cond_wait(&sc.cond, &sc.mu);
+	pthread_mutex_unlock(&sc.mu);
+
+	/* Stop must return promptly without waiting for the blocked emit hook. */
+	t0 = monotonic_ms_now();
+	bg_watcher_stop(ctx);
+	elapsed = monotonic_ms_now() - t0;
+	CHECK(elapsed < 150, "bg_watcher_stop stalled on slow I/O: %llu ms",
+	      (unsigned long long)elapsed);
+
+	/* Destroy and free ctx immediately while slow I/O is still blocked. */
+	free_all_proc_info(ctx);
+	memset(ctx, 0xa5, sizeof(*ctx));
+	free(ctx);
+
+	/* Close orig_fd and open a canary file that reuses orig_fd's fd number. */
+	close(orig_fd);
+	canary_fd = open(canary_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	CHECK(canary_fd >= 0, "open canary.log");
+
+	/* Now let the blocked I/O finish writing through its private dup_fd. */
+	pthread_mutex_lock(&sc.mu);
+	sc.release = true;
+	pthread_cond_broadcast(&sc.cond);
+	while (!sc.done)
+		pthread_cond_wait(&sc.cond, &sc.mu);
+	pthread_mutex_unlock(&sc.mu);
+
+	/* Give the detached thread a moment to close dup_fd and unref state before LSan exits. */
+	sleep_ms(30);
+
+	CHECK(sc.seen_fd >= 0 && sc.seen_fd != orig_fd,
+	      "helper did not use private dup_fd (seen=%d orig=%d)", sc.seen_fd, orig_fd);
+	CHECK(sc.written > 0, "slow emit write failed: %zd", sc.written);
+
+	if (canary_fd >= 0) {
+		CHECK(fstat(canary_fd, &st) == 0 && st.st_size == 0,
+		      "canary file received cross-written bytes (size=%lld)",
+		      (long long)st.st_size);
+		close(canary_fd);
+	}
+
+	{
+		int verify_fd = open(log_path, O_RDONLY | O_CLOEXEC);
+		char buf[2048];
+
+		CHECK(verify_fd >= 0, "reopen slow.log");
+		if (verify_fd >= 0) {
+			read_all_fd(verify_fd, buf, sizeof(buf));
+			close(verify_fd);
+			CHECK(strncmp(buf, prefix, strlen(prefix)) == 0,
+			      "slow.log prefix lost: %s", buf);
+			CHECK(strstr(buf + strlen(prefix), "PID 900 (slow-fuse-job)") != NULL,
+			      "slow.log missing warning: %s", buf);
+		}
+	}
+
+	pthread_cond_destroy(&sc.cond);
+	pthread_mutex_destroy(&sc.mu);
+	CHECK(bg_watcher_is_local_fstype("ext4"), "ext4 should be local");
+	CHECK(bg_watcher_is_local_fstype("tmpfs"), "tmpfs should be local");
+	CHECK(bg_watcher_is_local_fstype("overlay"), "overlay should be local");
+	CHECK(bg_watcher_is_local_fstype("devpts"), "devpts should be local");
+	CHECK(!bg_watcher_is_local_fstype("fuse"), "fuse should be skipped");
+	CHECK(!bg_watcher_is_local_fstype("fuse.slowfs"), "fuse subtype should be skipped");
+	CHECK(!bg_watcher_is_local_fstype("fuseblk"), "fuseblk should be skipped");
+	CHECK(!bg_watcher_is_local_fstype("nfs"), "nfs should be skipped");
+	CHECK(!bg_watcher_is_local_fstype("nfs4"), "nfs4 should be skipped");
+	CHECK(!bg_watcher_is_local_fstype("cifs"), "cifs should be skipped");
+	CHECK(!bg_watcher_is_local_fstype("9p"), "9p should be skipped");
+	CHECK(!bg_watcher_is_local_fstype(""), "empty fstype should be skipped");
+	CHECK(!bg_watcher_is_local_fstype(NULL), "NULL fstype should be skipped");
+
+	cleanup_tree(root);
+}
+
 int main(void)
 {
 	/* Outer timeout guard so make test fails fast on any blocking regression. */
@@ -931,6 +1093,7 @@ int main(void)
 	test_watcher_pid_replacement_and_handoff_retry();
 	test_watcher_missing_proc_degrades_silently();
 	test_nonblocking_pipe_socket_file_and_pty();
+	test_slow_io_detaches_without_uaf_or_cross_write();
 	test_watcher_concurrent_procs_mutations();
 	test_watcher_idempotent_and_sigmask();
 
