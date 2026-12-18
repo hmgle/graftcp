@@ -11,6 +11,7 @@
 - **可选的 DNS 与 UDP**：支持通过 `--enable-dns` 以 DNS-over-TCP 转发 UDP/53 查询，通过 `--enable-udp` 经 SOCKS5 UDP ASSOCIATE 转发通用 UDP 流量。
 - **IP/CIDR 分流过滤**：支持 `--blackip-file`（指定网段直连）与 `--whiteip-file`（仅代理指定网段）。
 - **单命令即用**：无需额外守护进程，可直接包装单条命令或启动带代理环境的交互式 shell。
+- **跟踪后台连接**，即使脚本已经退出。开启 `--enable-debug-log`，即可查看 `graftcp` 处理的 TCP 连接的目标地址。
 
 ## 安装
 
@@ -67,6 +68,31 @@ graftcp --blackip-file /usr/share/doc/graftcp/examples/blacklist-ip.txt curl htt
 ```
 
 > **`auto` 模式的直连回退**：在默认模式（`--select_proxy_mode auto`）下，如果所有已配置代理都拨号失败，TCP、DNS-over-TCP 和通用 UDP 会回退为**直连**。若不允许流量意外绕过代理，请使用 `--select_proxy_mode only_socks5` 或 `only_http_proxy`。
+
+### 脚本退出了，后台还在连哪里？
+
+安装脚本打印了 `script done`，它的工作就结束了吗？试试这个离线示例。这里用 `--select_proxy_mode direct` 和 `--not-ignore-local` 跟踪本机回环连接，无需上游代理。
+
+```bash
+graftcp --select_proxy_mode direct --not-ignore-local --enable-debug-log \
+  bash -c '(sleep 2; : >/dev/tcp/127.0.0.1/9) >/dev/null 2>&1 & echo "script done"'
+```
+
+Bash 打印 `script done` 后立即退出，`graftcp` 还在跟踪没有任何输出的后台任务。约两秒后，日志里会出现下面这行记录，随后终端提示符才会重新出现。
+
+```text
+[INFO] Request Token: ..., Source Addr: ..., Dest Addr: 127.0.0.1:9
+```
+
+即使本机 9 端口没有程序监听，连接被拒绝，你也能看到这次尝试。排查自己的脚本时，沿用平时的代理配置即可。
+
+```bash
+graftcp --enable-debug-log -- bash your-script.sh
+```
+
+`graftcp` 会等待所有被跟踪的后代进程退出。`&`、`nohup` 和 `setsid` 通常不会解除跟踪。由 systemd 独立启动的服务通常不在跟踪范围内。TCP 日志能显示目标地址，但不包含发起连接的进程 PID。
+
+**TODO** — 主命令退出后，显示仍在运行的被跟踪进程的名称和 PID。
 
 ### 常用选项
 

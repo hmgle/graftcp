@@ -11,6 +11,7 @@
 - **Optional DNS and UDP**: Forward UDP/53 via DNS-over-TCP (`--enable-dns`) and generic UDP via SOCKS5 UDP ASSOCIATE (`--enable-udp`).
 - **IP/CIDR routing filters**: Bypass listed ranges with `--blackip-file` or proxy only selected ranges with `--whiteip-file`.
 - **Single-command workflow**: No separate daemon to start or manage; wrap a single command or an interactive shell.
+- **Follow background connections** even after a script exits. Use `--enable-debug-log` to see the destinations of TCP connections that `graftcp` handles.
 
 ## Installation
 
@@ -67,6 +68,31 @@ graftcp --blackip-file /usr/share/doc/graftcp/examples/blacklist-ip.txt curl htt
 ```
 
 > **Direct fallback in `auto` mode**: By default (`--select_proxy_mode auto`), if every configured proxy fails to dial, TCP, DNS-over-TCP, and generic UDP connections fall back to **direct** connections. Use `--select_proxy_mode only_socks5` or `only_http_proxy` if traffic must never bypass the proxy.
+
+### Still Connecting After Your Script Exits?
+
+An installer prints `script done`. Is it really finished? Try this offline example. The flags `--select_proxy_mode direct` and `--not-ignore-local` let you trace a loopback connection without an upstream proxy.
+
+```bash
+graftcp --select_proxy_mode direct --not-ignore-local --enable-debug-log \
+  bash -c '(sleep 2; : >/dev/tcp/127.0.0.1/9) >/dev/null 2>&1 & echo "script done"'
+```
+
+Bash prints `script done` and exits immediately. `graftcp` keeps tracing the silent background job. About two seconds later, just before the prompt returns, look for this line in the log.
+
+```text
+[INFO] Request Token: ..., Source Addr: ..., Dest Addr: 127.0.0.1:9
+```
+
+Even if nothing listens on port 9 and the connection is refused, you can still see the attempt. To check your own script, use your usual proxy settings.
+
+```bash
+graftcp --enable-debug-log -- bash your-script.sh
+```
+
+`graftcp` waits for all traced descendants to exit. It usually keeps tracing processes launched with `&`, `nohup`, or `setsid`. Services started independently by systemd are typically outside the trace. The TCP log shows the destination but doesn't identify the calling PID.
+
+**TODO** — Show the names and PIDs of traced processes still running after the main command exits.
 
 ### Common Options
 
