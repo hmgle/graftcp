@@ -640,6 +640,112 @@ static void test_nonblocking_pipe_socket_file_and_pty(void)
 		}
 	}
 
+	/* 5. Read-only pipe end, O_PATH fd, and non-TTY char device must not receive writes. */
+	{
+		int pipefd[2];
+		struct tracer_ctx ctx = {0};
+		char out[256];
+
+		CHECK(pipe(pipefd) == 0, "ro pipe failed");
+		CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 ro pipe");
+		struct bg_watcher_opts opts = {
+			.tracer_tid = 6666,
+			.delay_ms = 15,
+			.proc_root = root,
+			.output_fd = pipefd[0], /* read-only end! */
+		};
+		bg_watcher_start_with_opts(&ctx, &opts);
+		sleep_ms(60);
+		bg_watcher_stop(&ctx);
+		close(pipefd[1]);
+		CHECK(read_all_fd(pipefd[0], out, sizeof(out)) == 0,
+		      "read-only pipe end received injected data: %s", out);
+		close(pipefd[0]);
+		free_all_proc_info(&ctx);
+	}
+	/* 6. Already-O_NONBLOCK pipe still delivers via private re-open. */
+	{
+		int pipefd[2];
+		int fl;
+		struct tracer_ctx ctx = {0};
+		char out[2048];
+
+		CHECK(pipe(pipefd) == 0, "nb pipe failed");
+		fl = fcntl(pipefd[1], F_GETFL);
+		CHECK(fl >= 0 && fcntl(pipefd[1], F_SETFL, fl | O_NONBLOCK) == 0, "set O_NONBLOCK");
+		CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 nb pipe");
+		struct bg_watcher_opts opts = {
+			.tracer_tid = 6666,
+			.delay_ms = 15,
+			.proc_root = root,
+			.output_fd = pipefd[1],
+		};
+		bg_watcher_start_with_opts(&ctx, &opts);
+		sleep_ms(60);
+		bg_watcher_stop(&ctx);
+		CHECK((fcntl(pipefd[1], F_GETFL) & O_NONBLOCK) != 0,
+		      "already-nonblocking pipe lost O_NONBLOCK");
+		close(pipefd[1]);
+		read_all_fd(pipefd[0], out, sizeof(out));
+		CHECK(strstr(out, "PID 800 (nb-job)") != NULL,
+		      "nonblocking pipe missing warning: %s", out);
+		close(pipefd[0]);
+		free_all_proc_info(&ctx);
+	}
+#ifdef O_PATH
+	{
+		char opath_file[PATH_MAX];
+		int fd, pfd;
+		struct stat st;
+		struct tracer_ctx ctx = {0};
+
+		snprintf(opath_file, sizeof(opath_file), "%s/opath.log", root);
+		fd = open(opath_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		CHECK(fd >= 0, "create opath file");
+		if (fd >= 0)
+			close(fd);
+		pfd = open(opath_file, O_PATH | O_CLOEXEC);
+		CHECK(pfd >= 0, "open O_PATH");
+		if (pfd >= 0) {
+			CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 opath");
+			struct bg_watcher_opts opts = {
+				.tracer_tid = 6666,
+				.delay_ms = 15,
+				.proc_root = root,
+				.output_fd = pfd,
+			};
+			bg_watcher_start_with_opts(&ctx, &opts);
+			sleep_ms(60);
+			bg_watcher_stop(&ctx);
+			close(pfd);
+			free_all_proc_info(&ctx);
+			CHECK(stat(opath_file, &st) == 0 && st.st_size == 0,
+			      "O_PATH file unexpectedly modified (size=%lld)",
+			      (long long)st.st_size);
+		}
+	}
+#endif
+	{
+		int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+
+		if (null_fd >= 0) {
+			struct tracer_ctx ctx = {0};
+			struct bg_watcher_opts opts = {
+				.tracer_tid = 6666,
+				.delay_ms = 15,
+				.proc_root = root,
+				.output_fd = null_fd,
+			};
+
+			CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 devnull");
+			bg_watcher_start_with_opts(&ctx, &opts);
+			sleep_ms(60);
+			bg_watcher_stop(&ctx);
+			close(null_fd);
+			free_all_proc_info(&ctx);
+		}
+	}
+
 	cleanup_tree(root);
 }
 
@@ -772,6 +878,9 @@ static void test_watcher_idempotent_and_sigmask(void)
 
 int main(void)
 {
+	/* Outer timeout guard so make test fails fast on any blocking regression. */
+	alarm(15);
+
 	test_collect_dedup_sorting_and_filtering();
 	test_format_limit_and_singular_plural();
 	test_watcher_cancel_before_delay();

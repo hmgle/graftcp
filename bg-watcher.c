@@ -365,8 +365,13 @@ size_t bg_watcher_format_warning(char *buf, size_t buf_size,
 
 /*
  * Obtain an output descriptor that will not block on full pipes, sockets, or
- * TTY/PTYs and will never mutate shared open-file-description flags on out_fd.
+ * terminals and will never mutate shared open-file-description flags on out_fd.
  * Regular files write directly to out_fd to preserve the shared file offset.
+ * Pipes and terminals always open a private non-blocking description via
+ * /proc/self/fd/N so another process clearing O_NONBLOCK cannot cause a block.
+ * Non-writable descriptors (O_RDONLY, O_PATH) and arbitrary non-TTY character
+ * devices are skipped to avoid injecting into input descriptors or triggering
+ * device open side effects.
  * Returns -1 when safe non-blocking output is unavailable (caller drops msg).
  */
 static int prepare_nonblocking_output(int out_fd, bool *use_send,
@@ -374,13 +379,26 @@ static int prepare_nonblocking_output(int out_fd, bool *use_send,
 {
 	struct stat st;
 	int flags;
+	int accmode;
 	char path[64];
 	int open_flags;
 	int nb_fd;
 
 	*use_send = false;
 	*close_after = false;
-	if (out_fd < 0 || fstat(out_fd, &st) != 0)
+	if (out_fd < 0)
+		return -1;
+	flags = fcntl(out_fd, F_GETFL);
+	if (flags < 0)
+		return -1;
+#ifdef O_PATH
+	if ((flags & O_PATH) != 0)
+		return -1;
+#endif
+	accmode = flags & O_ACCMODE;
+	if (accmode != O_WRONLY && accmode != O_RDWR)
+		return -1;
+	if (fstat(out_fd, &st) != 0)
 		return -1;
 	if (S_ISSOCK(st.st_mode)) {
 		*use_send = true;
@@ -388,18 +406,16 @@ static int prepare_nonblocking_output(int out_fd, bool *use_send,
 	}
 	if (S_ISREG(st.st_mode))
 		return out_fd;
-	if (!S_ISFIFO(st.st_mode) && !S_ISCHR(st.st_mode))
+	if (S_ISFIFO(st.st_mode)) {
+		open_flags = O_WRONLY | O_NONBLOCK | O_CLOEXEC;
+	} else if (S_ISCHR(st.st_mode) && isatty(out_fd)) {
+		open_flags = O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY;
+	} else {
 		return -1;
-
-	flags = fcntl(out_fd, F_GETFL);
-	if (flags >= 0 && (flags & O_NONBLOCK) != 0)
-		return out_fd;
+	}
 
 	if (snprintf(path, sizeof(path), "/proc/self/fd/%d", out_fd) >= (int)sizeof(path))
 		return -1;
-	open_flags = O_WRONLY | O_NONBLOCK | O_CLOEXEC;
-	if (S_ISCHR(st.st_mode))
-		open_flags |= O_NOCTTY;
 	nb_fd = open(path, open_flags);
 	if (nb_fd < 0)
 		return -1;

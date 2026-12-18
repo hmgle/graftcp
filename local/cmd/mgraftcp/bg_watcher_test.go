@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -373,6 +374,40 @@ func TestBackgroundTraceeWarning(t *testing.T) {
 		}
 		if afterFlags&syscall.O_NONBLOCK != 0 {
 			t.Fatalf("shared stderr pipe had O_NONBLOCK mutated (flags=0x%x)", afterFlags)
+		}
+	})
+
+	t.Run("readonly_stderr_pipe_receives_no_warning", func(t *testing.T) {
+		t.Parallel()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		defer w.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], startupHelperTest, "--", "--",
+			"/bin/sh", "-c", `sleep 1.35 >/dev/null 2>&1 & exit 23`)
+		cmd.Env = append(os.Environ(), startupHelperEnv)
+		cmd.Stderr = r // Pass read-only pipe end as stderr.
+		cmd.WaitDelay = time.Second
+
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err = cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 23 {
+			t.Fatalf("read-only stderr run returned %v, want exit code 23", err)
+		}
+		data, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatalf("read r: %v", err)
+		}
+		if len(data) != 0 {
+			t.Fatalf("read-only pipe end received injected output: %q", data)
 		}
 	})
 }
