@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -306,6 +307,72 @@ func TestBackgroundTraceeWarning(t *testing.T) {
 			if entry.pid != pids[i] || entry.name != "sleep" {
 				t.Fatalf("entry[%d] = %+v, want {pid:%d name:sleep}\nstderr:\n%s", i, entry, pids[i], stderr)
 			}
+		}
+	})
+
+	t.Run("full_stderr_pipe_does_not_hang_and_preserves_exit_code_and_flags", func(t *testing.T) {
+		t.Parallel()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		defer w.Close()
+
+		// Fill the pipe completely to F_GETPIPE_SZ while leaving the read end open
+		// and unread, then restore blocking mode on the shared write end.
+		wfd := int(w.Fd())
+		pipeSz, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(wfd), uintptr(syscall.F_GETPIPE_SZ), 0)
+		if errno != 0 || pipeSz == 0 {
+			t.Fatalf("F_GETPIPE_SZ: size=%d errno=%v", pipeSz, errno)
+		}
+		origFlags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(wfd), uintptr(syscall.F_GETFL), 0)
+		if errno != 0 {
+			t.Fatalf("F_GETFL: %v", errno)
+		}
+		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(wfd), uintptr(syscall.F_SETFL), origFlags|syscall.O_NONBLOCK); errno != 0 {
+			t.Fatalf("set O_NONBLOCK: %v", errno)
+		}
+		filler := bytes.Repeat([]byte("X"), 4096)
+		for {
+			_, err := syscall.Write(wfd, filler)
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("fill pipe: %v", err)
+			}
+		}
+		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(wfd), uintptr(syscall.F_SETFL), origFlags&^uintptr(syscall.O_NONBLOCK)); errno != 0 {
+			t.Fatalf("restore blocking flags: %v", errno)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], startupHelperTest, "--", "--",
+			"/bin/sh", "-c", `sleep 1.35 >/dev/null 2>&1 & exit 23`)
+		cmd.Env = append(os.Environ(), startupHelperEnv)
+		cmd.Stderr = w
+		cmd.WaitDelay = time.Second
+
+		start := time.Now()
+		err = cmd.Run()
+		elapsed := time.Since(start)
+
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 23 {
+			t.Fatalf("full-pipe run returned %v after %v, want exit code 23", err, elapsed)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("full-pipe run took %v, expected prompt exit after ~1.35s sleep", elapsed)
+		}
+
+		afterFlags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(wfd), uintptr(syscall.F_GETFL), 0)
+		if errno != 0 {
+			t.Fatalf("F_GETFL after run: %v", errno)
+		}
+		if afterFlags&syscall.O_NONBLOCK != 0 {
+			t.Fatalf("shared stderr pipe had O_NONBLOCK mutated (flags=0x%x)", afterFlags)
 		}
 	})
 }

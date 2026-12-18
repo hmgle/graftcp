@@ -21,6 +21,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -361,10 +363,56 @@ size_t bg_watcher_format_warning(char *buf, size_t buf_size,
 	return pos;
 }
 
-static void write_all_best_effort(int fd, const char *buf, size_t len)
+/*
+ * Obtain an output descriptor that will not block on full pipes, sockets, or
+ * TTY/PTYs and will never mutate shared open-file-description flags on out_fd.
+ * Regular files write directly to out_fd to preserve the shared file offset.
+ * Returns -1 when safe non-blocking output is unavailable (caller drops msg).
+ */
+static int prepare_nonblocking_output(int out_fd, bool *use_send,
+				      bool *close_after)
+{
+	struct stat st;
+	int flags;
+	char path[64];
+	int open_flags;
+	int nb_fd;
+
+	*use_send = false;
+	*close_after = false;
+	if (out_fd < 0 || fstat(out_fd, &st) != 0)
+		return -1;
+	if (S_ISSOCK(st.st_mode)) {
+		*use_send = true;
+		return out_fd;
+	}
+	if (S_ISREG(st.st_mode))
+		return out_fd;
+	if (!S_ISFIFO(st.st_mode) && !S_ISCHR(st.st_mode))
+		return -1;
+
+	flags = fcntl(out_fd, F_GETFL);
+	if (flags >= 0 && (flags & O_NONBLOCK) != 0)
+		return out_fd;
+
+	if (snprintf(path, sizeof(path), "/proc/self/fd/%d", out_fd) >= (int)sizeof(path))
+		return -1;
+	open_flags = O_WRONLY | O_NONBLOCK | O_CLOEXEC;
+	if (S_ISCHR(st.st_mode))
+		open_flags |= O_NOCTTY;
+	nb_fd = open(path, open_flags);
+	if (nb_fd < 0)
+		return -1;
+	*close_after = true;
+	return nb_fd;
+}
+
+static void write_best_effort(int fd, bool use_send, const char *buf, size_t len)
 {
 	while (len > 0) {
-		ssize_t n = write(fd, buf, len);
+		ssize_t n = use_send ?
+			    send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL) :
+			    write(fd, buf, len);
 
 		if (n < 0) {
 			if (errno == EINTR)
@@ -421,15 +469,17 @@ static void *bg_watcher_main(void *arg)
 {
 	struct tracer_ctx *ctx = arg;
 	struct bg_watcher *bg = &ctx->bg_watcher;
-	const char *proc_root = (bg->proc_root && bg->proc_root[0] != '\0') ?
-				bg->proc_root : "/proc";
-	unsigned int delay_ms = bg->delay_ms != 0 ?
-				bg->delay_ms : BG_WATCHER_DEFAULT_DELAY_MS;
-	unsigned int retry_ms = bg->retry_ms != 0 ?
-				bg->retry_ms : BG_WATCHER_RETRY_DELAY_MS;
-	unsigned int max_retries = bg->max_retries != 0 ?
-				   bg->max_retries : BG_WATCHER_MAX_RETRIES;
-	int out_fd = bg->custom_output_fd ? bg->output_fd : STDERR_FILENO;
+	const struct bg_watcher_opts *opts = bg->opts;
+	const char *proc_root = (opts && opts->proc_root && opts->proc_root[0] != '\0') ?
+				opts->proc_root : "/proc";
+	unsigned int delay_ms = (opts && opts->delay_ms != 0) ?
+				opts->delay_ms : BG_WATCHER_DEFAULT_DELAY_MS;
+	unsigned int retry_ms = (opts && opts->retry_ms != 0) ?
+				opts->retry_ms : BG_WATCHER_RETRY_DELAY_MS;
+	unsigned int max_retries = (opts && opts->max_retries != 0) ?
+				   opts->max_retries : BG_WATCHER_MAX_RETRIES;
+	int out_fd = (opts && opts->output_fd >= 0) ?
+		     opts->output_fd : STDERR_FILENO;
 	unsigned int attempt;
 
 	pthread_mutex_lock(&bg->mu);
@@ -460,16 +510,26 @@ static void *bg_watcher_main(void *arg)
 			char msg[2048];
 			size_t len = bg_watcher_format_warning(msg, sizeof(msg),
 							       procs, proc_count);
+			bool use_send = false;
+			bool close_after = false;
+			int write_fd;
+
 			free(procs);
 			if (len == 0)
 				return NULL;
 
+			write_fd = prepare_nonblocking_output(out_fd, &use_send,
+							      &close_after);
+			if (write_fd < 0)
+				return NULL;
+
 			pthread_mutex_lock(&bg->mu);
-			if (!bg->cancelled) {
-				write_all_best_effort(out_fd, msg, len);
-				bg->warned = true;
-			}
+			if (!bg->cancelled)
+				write_best_effort(write_fd, use_send, msg, len);
 			pthread_mutex_unlock(&bg->mu);
+
+			if (close_after)
+				close(write_fd);
 			return NULL;
 		}
 		free(procs);
@@ -491,13 +551,16 @@ static void *bg_watcher_main(void *arg)
 	return NULL;
 }
 
-void bg_watcher_start(struct tracer_ctx *ctx)
+void bg_watcher_start_with_opts(struct tracer_ctx *ctx,
+				const struct bg_watcher_opts *opts)
 {
 	struct bg_watcher *bg;
 	pthread_condattr_t cattr;
 	sigset_t block_sigs, saved_sigs;
 	bool condattr_init = false;
 	bool procs_mu_init = false;
+	bool mu_init = false;
+	bool cond_init = false;
 	bool sigs_blocked = false;
 
 	if (ctx == NULL)
@@ -507,8 +570,9 @@ void bg_watcher_start(struct tracer_ctx *ctx)
 		return;
 	bg->attempted = true;
 
-	if (bg->tracer_tid <= 0)
-		bg->tracer_tid = (pid_t)syscall(SYS_gettid);
+	bg->opts = opts;
+	bg->tracer_tid = (opts && opts->tracer_tid > 0) ?
+			 opts->tracer_tid : (pid_t)syscall(SYS_gettid);
 	if (bg->tracer_tid <= 0)
 		return;
 
@@ -518,7 +582,7 @@ void bg_watcher_start(struct tracer_ctx *ctx)
 
 	if (pthread_mutex_init(&bg->mu, NULL) != 0)
 		goto fail;
-	bg->mu_init = true;
+	mu_init = true;
 
 	if (pthread_condattr_init(&cattr) != 0)
 		goto fail;
@@ -529,13 +593,12 @@ void bg_watcher_start(struct tracer_ctx *ctx)
 
 	if (pthread_cond_init(&bg->cond, &cattr) != 0)
 		goto fail;
-	bg->cond_init = true;
+	cond_init = true;
 
 	pthread_condattr_destroy(&cattr);
 	condattr_init = false;
 
 	bg->cancelled = false;
-	bg->warned = false;
 	ctx->procs_lock_active = true;
 
 	/* Block asynchronous signals in the helper thread so it cannot steal
@@ -562,18 +625,20 @@ void bg_watcher_start(struct tracer_ctx *ctx)
 
 fail:
 	ctx->procs_lock_active = false;
+	bg->opts = NULL;
 	if (condattr_init)
 		pthread_condattr_destroy(&cattr);
-	if (bg->cond_init) {
+	if (cond_init)
 		pthread_cond_destroy(&bg->cond);
-		bg->cond_init = false;
-	}
-	if (bg->mu_init) {
+	if (mu_init)
 		pthread_mutex_destroy(&bg->mu);
-		bg->mu_init = false;
-	}
 	if (procs_mu_init)
 		pthread_mutex_destroy(&ctx->procs_mu);
+}
+
+void bg_watcher_start(struct tracer_ctx *ctx)
+{
+	bg_watcher_start_with_opts(ctx, NULL);
 }
 
 void bg_watcher_stop(struct tracer_ctx *ctx)
@@ -594,14 +659,9 @@ void bg_watcher_stop(struct tracer_ctx *ctx)
 	(void)pthread_join(bg->thread, NULL);
 
 	bg->started = false;
+	bg->opts = NULL;
 	ctx->procs_lock_active = false;
-	if (bg->cond_init) {
-		pthread_cond_destroy(&bg->cond);
-		bg->cond_init = false;
-	}
-	if (bg->mu_init) {
-		pthread_mutex_destroy(&bg->mu);
-		bg->mu_init = false;
-	}
+	pthread_cond_destroy(&bg->cond);
+	pthread_mutex_destroy(&bg->mu);
 	pthread_mutex_destroy(&ctx->procs_mu);
 }

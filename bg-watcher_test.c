@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -140,7 +141,7 @@ static uint64_t monotonic_ms_now(void)
 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-static size_t read_all_pipe(int fd, char *buf, size_t cap)
+static size_t read_all_fd(int fd, char *buf, size_t cap)
 {
 	size_t used = 0;
 
@@ -158,6 +159,20 @@ static size_t read_all_pipe(int fd, char *buf, size_t cap)
 	}
 	buf[used] = '\0';
 	return used;
+}
+
+static void drain_nonblocking(int fd)
+{
+	char buf[4096];
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags < 0)
+		return;
+	if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+		return;
+	while (read(fd, buf, sizeof(buf)) > 0)
+		;
+	(void)fcntl(fd, F_SETFL, flags);
 }
 
 static void cleanup_tree(const char *root)
@@ -287,20 +302,21 @@ static void test_watcher_cancel_before_delay(void)
 	CHECK(write_fake_status(root, 500, "short-job", 'S', 500, 8888) == 0, "status 500");
 	CHECK(alloc_proc_info(&ctx, 500) != NULL, "alloc 500");
 
-	ctx.bg_watcher.tracer_tid = 8888;
-	ctx.bg_watcher.delay_ms = 500;
-	ctx.bg_watcher.proc_root = root;
-	ctx.bg_watcher.custom_output_fd = true;
-	ctx.bg_watcher.output_fd = pipefd[1];
+	struct bg_watcher_opts opts = {
+		.tracer_tid = 8888,
+		.delay_ms = 500,
+		.proc_root = root,
+		.output_fd = pipefd[1],
+	};
 
 	t0 = monotonic_ms_now();
-	bg_watcher_start(&ctx);
+	bg_watcher_start_with_opts(&ctx, &opts);
 	sleep_ms(20);
 	bg_watcher_stop(&ctx);
 	elapsed = monotonic_ms_now() - t0;
 
 	close(pipefd[1]);
-	CHECK(read_all_pipe(pipefd[0], out, sizeof(out)) == 0,
+	CHECK(read_all_fd(pipefd[0], out, sizeof(out)) == 0,
 	      "cancelled watcher should stay silent, got: %s", out);
 	close(pipefd[0]);
 	CHECK(elapsed < 300, "cancel took too long: %llu ms", (unsigned long long)elapsed);
@@ -330,15 +346,16 @@ static void test_watcher_pid_replacement_and_handoff_retry(void)
 	old_p = alloc_proc_info(&ctx, 400);
 	CHECK(old_p != NULL, "alloc 400");
 
-	ctx.bg_watcher.tracer_tid = 9999;
-	ctx.bg_watcher.delay_ms = 60;
-	ctx.bg_watcher.retry_ms = 30;
-	ctx.bg_watcher.max_retries = 8;
-	ctx.bg_watcher.proc_root = root;
-	ctx.bg_watcher.custom_output_fd = true;
-	ctx.bg_watcher.output_fd = pipefd[1];
+	struct bg_watcher_opts opts = {
+		.tracer_tid = 9999,
+		.delay_ms = 60,
+		.retry_ms = 30,
+		.max_retries = 8,
+		.proc_root = root,
+		.output_fd = pipefd[1],
+	};
 
-	bg_watcher_start(&ctx);
+	bg_watcher_start_with_opts(&ctx, &opts);
 	/* Let the initial 60ms wait expire while only zombie 400 exists, then swap to 401. */
 	sleep_ms(85);
 	free_proc_info(&ctx, old_p);
@@ -347,13 +364,12 @@ static void test_watcher_pid_replacement_and_handoff_retry(void)
 	bg_watcher_stop(&ctx);
 
 	close(pipefd[1]);
-	n = read_all_pipe(pipefd[0], out, sizeof(out));
+	n = read_all_fd(pipefd[0], out, sizeof(out));
 	close(pipefd[0]);
 
 	CHECK(n > 0, "expected warning after handoff");
 	CHECK(strstr(out, "PID 401 (handoff-ok)") != NULL, "missing replaced PID 401: %s", out);
 	CHECK(strstr(out, "PID 400") == NULL, "stale PID 400 leaked: %s", out);
-	/* Verify warning is emitted only once. */
 	{
 		char *first = strstr(out, "graftcp: warning:");
 		CHECK(first != NULL && strstr(first + 1, "graftcp: warning:") == NULL,
@@ -373,23 +389,258 @@ static void test_watcher_missing_proc_degrades_silently(void)
 	CHECK(pipe(pipefd) == 0, "pipe failed");
 	CHECK(alloc_proc_info(&ctx, 1234) != NULL, "alloc 1234");
 
-	ctx.bg_watcher.tracer_tid = 4321;
-	ctx.bg_watcher.delay_ms = 20;
-	ctx.bg_watcher.retry_ms = 20;
-	ctx.bg_watcher.max_retries = 3;
-	ctx.bg_watcher.proc_root = "/tmp/bg-watcher-nonexistent-proc-root";
-	ctx.bg_watcher.custom_output_fd = true;
-	ctx.bg_watcher.output_fd = pipefd[1];
+	struct bg_watcher_opts opts = {
+		.tracer_tid = 4321,
+		.delay_ms = 20,
+		.retry_ms = 20,
+		.max_retries = 3,
+		.proc_root = "/tmp/bg-watcher-nonexistent-proc-root",
+		.output_fd = pipefd[1],
+	};
 
-	bg_watcher_start(&ctx);
+	bg_watcher_start_with_opts(&ctx, &opts);
 	sleep_ms(80);
 	bg_watcher_stop(&ctx);
 
 	close(pipefd[1]);
-	CHECK(read_all_pipe(pipefd[0], out, sizeof(out)) == 0,
+	CHECK(read_all_fd(pipefd[0], out, sizeof(out)) == 0,
 	      "missing proc_root should stay silent, got: %s", out);
 	close(pipefd[0]);
 	free_all_proc_info(&ctx);
+}
+
+static void test_nonblocking_pipe_socket_file_and_pty(void)
+{
+	char tmpl[] = "/tmp/bg-watcher-test-XXXXXX";
+	char *root = mkdtemp(tmpl);
+
+	CHECK(root != NULL, "mkdtemp failed");
+	if (root == NULL)
+		return;
+	CHECK(write_fake_status(root, 800, "nb-job", 'S', 800, 6666) == 0, "status 800");
+
+	/* 1. Full pipe drops without blocking and leaves shared fd blocking. */
+	{
+		int pipefd[2];
+		int pipe_sz;
+		char filler[4096];
+		struct tracer_ctx ctx = {0};
+		uint64_t t0, elapsed;
+		int fl;
+
+		CHECK(pipe(pipefd) == 0, "pipe failed");
+		pipe_sz = fcntl(pipefd[1], F_GETPIPE_SZ);
+		CHECK(pipe_sz > 0, "F_GETPIPE_SZ failed");
+		memset(filler, 'A', sizeof(filler));
+
+		fl = fcntl(pipefd[1], F_GETFL);
+		CHECK(fl >= 0 && fcntl(pipefd[1], F_SETFL, fl | O_NONBLOCK) == 0, "set nonblock");
+		while (write(pipefd[1], filler, sizeof(filler)) > 0)
+			;
+		CHECK(errno == EAGAIN || errno == EWOULDBLOCK, "fill pipe errno %d", errno);
+		CHECK(fcntl(pipefd[1], F_SETFL, fl) == 0, "restore blocking");
+		CHECK((fcntl(pipefd[1], F_GETFL) & O_NONBLOCK) == 0, "pipe write fd should be blocking");
+
+		CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800");
+		struct bg_watcher_opts opts = {
+			.tracer_tid = 6666,
+			.delay_ms = 15,
+			.proc_root = root,
+			.output_fd = pipefd[1],
+		};
+		bg_watcher_start_with_opts(&ctx, &opts);
+		sleep_ms(60);
+		t0 = monotonic_ms_now();
+		bg_watcher_stop(&ctx);
+		elapsed = monotonic_ms_now() - t0;
+		CHECK(elapsed < 200, "stop blocked on full pipe: %llu ms", (unsigned long long)elapsed);
+		CHECK((fcntl(pipefd[1], F_GETFL) & O_NONBLOCK) == 0,
+		      "watcher mutated O_NONBLOCK on shared pipe fd");
+		free_all_proc_info(&ctx);
+
+		/* After draining, normal pipe receives the warning and stays blocking. */
+		drain_nonblocking(pipefd[0]);
+		memset(&ctx, 0, sizeof(ctx));
+		CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 normal");
+		bg_watcher_start_with_opts(&ctx, &opts);
+		sleep_ms(60);
+		bg_watcher_stop(&ctx);
+		CHECK((fcntl(pipefd[1], F_GETFL) & O_NONBLOCK) == 0,
+		      "normal pipe write mutated O_NONBLOCK");
+		close(pipefd[1]);
+		{
+			char out[2048];
+			read_all_fd(pipefd[0], out, sizeof(out));
+			CHECK(strstr(out, "PID 800 (nb-job)") != NULL,
+			      "normal pipe missing warning: %s", out);
+		}
+		close(pipefd[0]);
+		free_all_proc_info(&ctx);
+	}
+
+	/* 2. Full AF_UNIX socketpair drops via MSG_DONTWAIT, normal socket delivers. */
+	{
+		int sv[2];
+		char filler[16384];
+		struct tracer_ctx ctx = {0};
+		uint64_t t0, elapsed;
+
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair failed");
+		memset(filler, 'S', sizeof(filler));
+		while (send(sv[1], filler, sizeof(filler), MSG_DONTWAIT | MSG_NOSIGNAL) > 0)
+			;
+		CHECK(errno == EAGAIN || errno == EWOULDBLOCK, "fill socket errno %d", errno);
+		CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) == 0, "socket should stay blocking");
+
+		CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 sock");
+		struct bg_watcher_opts opts = {
+			.tracer_tid = 6666,
+			.delay_ms = 15,
+			.proc_root = root,
+			.output_fd = sv[1],
+		};
+		bg_watcher_start_with_opts(&ctx, &opts);
+		sleep_ms(60);
+		t0 = monotonic_ms_now();
+		bg_watcher_stop(&ctx);
+		elapsed = monotonic_ms_now() - t0;
+		CHECK(elapsed < 200, "stop blocked on full socket: %llu ms", (unsigned long long)elapsed);
+		CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) == 0,
+		      "watcher mutated O_NONBLOCK on socket");
+		free_all_proc_info(&ctx);
+
+		drain_nonblocking(sv[0]);
+		memset(&ctx, 0, sizeof(ctx));
+		CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 sock normal");
+		bg_watcher_start_with_opts(&ctx, &opts);
+		sleep_ms(60);
+		bg_watcher_stop(&ctx);
+		shutdown(sv[1], SHUT_WR);
+		{
+			char out[2048];
+			read_all_fd(sv[0], out, sizeof(out));
+			CHECK(strstr(out, "PID 800 (nb-job)") != NULL,
+			      "normal socket missing warning: %s", out);
+		}
+		close(sv[0]);
+		close(sv[1]);
+		free_all_proc_info(&ctx);
+	}
+
+	/* 3. Regular file preserves shared offset and never overwrites offset 0. */
+	{
+		char log_path[PATH_MAX];
+		const char *prefix = "existing-log-line\n";
+		int fd;
+		struct tracer_ctx ctx = {0};
+		char out[2048];
+
+		snprintf(log_path, sizeof(log_path), "%s/stderr.log", root);
+		fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		CHECK(fd >= 0, "open regular log failed");
+		if (fd >= 0) {
+			CHECK(write(fd, prefix, strlen(prefix)) == (ssize_t)strlen(prefix),
+			      "write prefix failed");
+			CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 reg");
+			struct bg_watcher_opts opts = {
+				.tracer_tid = 6666,
+				.delay_ms = 15,
+				.proc_root = root,
+				.output_fd = fd,
+			};
+			bg_watcher_start_with_opts(&ctx, &opts);
+			sleep_ms(60);
+			bg_watcher_stop(&ctx);
+			CHECK(lseek(fd, 0, SEEK_SET) == 0, "lseek failed");
+			read_all_fd(fd, out, sizeof(out));
+			CHECK(strncmp(out, prefix, strlen(prefix)) == 0,
+			      "regular file prefix overwritten: %s", out);
+			CHECK(strstr(out + strlen(prefix), "PID 800 (nb-job)") != NULL,
+			      "regular file missing appended warning: %s", out);
+			close(fd);
+			free_all_proc_info(&ctx);
+		}
+	}
+
+	/* 4. PTY slave: normal write works, full PTY drops without blocking, flags intact. */
+	{
+		int master_fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+
+		if (master_fd >= 0) {
+			char slave_name[128];
+
+			if (grantpt(master_fd) == 0 && unlockpt(master_fd) == 0 &&
+			    ptsname_r(master_fd, slave_name, sizeof(slave_name)) == 0) {
+				int slave_fd = open(slave_name, O_WRONLY | O_NOCTTY | O_CLOEXEC);
+
+				if (slave_fd >= 0) {
+					struct tracer_ctx ctx = {0};
+					struct bg_watcher_opts opts = {
+						.tracer_tid = 6666,
+						.delay_ms = 15,
+						.proc_root = root,
+						.output_fd = slave_fd,
+					};
+
+					CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 pty");
+					bg_watcher_start_with_opts(&ctx, &opts);
+					sleep_ms(60);
+					bg_watcher_stop(&ctx);
+					CHECK((fcntl(slave_fd, F_GETFL) & O_NONBLOCK) == 0,
+					      "PTY write mutated O_NONBLOCK");
+					{
+						char pbuf[2048];
+						int mfl = fcntl(master_fd, F_GETFL);
+						size_t used = 0;
+
+						if (mfl >= 0)
+							(void)fcntl(master_fd, F_SETFL, mfl | O_NONBLOCK);
+						while (used + 1 < sizeof(pbuf)) {
+							ssize_t rn = read(master_fd, pbuf + used,
+									  sizeof(pbuf) - 1 - used);
+							if (rn <= 0)
+								break;
+							used += (size_t)rn;
+						}
+						pbuf[used] = '\0';
+						CHECK(strstr(pbuf, "PID 800 (nb-job)") != NULL,
+						      "PTY missing warning: %s", pbuf);
+					}
+					free_all_proc_info(&ctx);
+
+					/* Fill PTY buffer so blocking write would hang. */
+					int nb_fill = open(slave_name,
+							   O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+					if (nb_fill >= 0) {
+						char filler[4096];
+						uint64_t t0, elapsed;
+
+						memset(filler, 'P', sizeof(filler));
+						while (write(nb_fill, filler, sizeof(filler)) > 0)
+							;
+						close(nb_fill);
+
+						memset(&ctx, 0, sizeof(ctx));
+						CHECK(alloc_proc_info(&ctx, 800) != NULL, "alloc 800 pty full");
+						bg_watcher_start_with_opts(&ctx, &opts);
+						sleep_ms(60);
+						t0 = monotonic_ms_now();
+						bg_watcher_stop(&ctx);
+						elapsed = monotonic_ms_now() - t0;
+						CHECK(elapsed < 200, "stop blocked on full PTY: %llu ms",
+						      (unsigned long long)elapsed);
+						CHECK((fcntl(slave_fd, F_GETFL) & O_NONBLOCK) == 0,
+						      "full PTY mutated O_NONBLOCK");
+						free_all_proc_info(&ctx);
+					}
+					close(slave_fd);
+				}
+			}
+			close(master_fd);
+		}
+	}
+
+	cleanup_tree(root);
 }
 
 static void test_watcher_concurrent_procs_mutations(void)
@@ -408,15 +659,16 @@ static void test_watcher_concurrent_procs_mutations(void)
 	CHECK(write_fake_status(root, 6000, "live-survivor", 'S', 6000, 5555) == 0,
 	      "status 6000");
 
-	ctx.bg_watcher.tracer_tid = 5555;
-	ctx.bg_watcher.delay_ms = 5;
-	ctx.bg_watcher.retry_ms = 2;
-	ctx.bg_watcher.max_retries = 40;
-	ctx.bg_watcher.proc_root = root;
-	ctx.bg_watcher.custom_output_fd = true;
-	ctx.bg_watcher.output_fd = pipefd[1];
+	struct bg_watcher_opts opts = {
+		.tracer_tid = 5555,
+		.delay_ms = 5,
+		.retry_ms = 2,
+		.max_retries = 40,
+		.proc_root = root,
+		.output_fd = pipefd[1],
+	};
 
-	bg_watcher_start(&ctx);
+	bg_watcher_start_with_opts(&ctx, &opts);
 
 	/* Hammer add/find/del concurrently while the watcher repeatedly snapshots ctx->procs. */
 	for (int iter = 0; iter < 4000; iter++) {
@@ -448,7 +700,7 @@ static void test_watcher_concurrent_procs_mutations(void)
 	bg_watcher_stop(&ctx);
 
 	close(pipefd[1]);
-	read_all_pipe(pipefd[0], out, sizeof(out));
+	read_all_fd(pipefd[0], out, sizeof(out));
 	close(pipefd[0]);
 	CHECK(strstr(out, "PID 6000 (live-survivor)") != NULL,
 	      "expected live-survivor warning during concurrent mutations, got: %s", out);
@@ -463,19 +715,20 @@ static void test_watcher_concurrent_procs_mutations(void)
 
 		CHECK(pipe(rpipe) == 0, "race pipe");
 		CHECK(alloc_proc_info(&race_ctx, 6000) != NULL, "race alloc");
-		race_ctx.bg_watcher.tracer_tid = 5555;
-		race_ctx.bg_watcher.delay_ms = 2;
-		race_ctx.bg_watcher.retry_ms = 2;
-		race_ctx.bg_watcher.max_retries = 2;
-		race_ctx.bg_watcher.proc_root = root;
-		race_ctx.bg_watcher.custom_output_fd = true;
-		race_ctx.bg_watcher.output_fd = rpipe[1];
+		struct bg_watcher_opts race_opts = {
+			.tracer_tid = 5555,
+			.delay_ms = 2,
+			.retry_ms = 2,
+			.max_retries = 2,
+			.proc_root = root,
+			.output_fd = rpipe[1],
+		};
 
-		bg_watcher_start(&race_ctx);
+		bg_watcher_start_with_opts(&race_ctx, &race_opts);
 		sleep_ms((unsigned int)(round % 4));
 		bg_watcher_stop(&race_ctx);
 		close(rpipe[1]);
-		(void)read_all_pipe(rpipe[0], rbuf, sizeof(rbuf));
+		(void)read_all_fd(rpipe[0], rbuf, sizeof(rbuf));
 		close(rpipe[0]);
 		free_all_proc_info(&race_ctx);
 	}
@@ -494,15 +747,16 @@ static void test_watcher_idempotent_and_sigmask(void)
 	bg_watcher_stop(&ctx);
 
 	CHECK(pthread_sigmask(SIG_SETMASK, NULL, &before) == 0, "get sigmask before");
-	ctx.bg_watcher.tracer_tid = 12345;
-	ctx.bg_watcher.delay_ms = 500;
-	ctx.bg_watcher.proc_root = "/tmp/bg-watcher-nonexistent-proc-root";
-	ctx.bg_watcher.custom_output_fd = true;
-	ctx.bg_watcher.output_fd = pipefd[1];
+	struct bg_watcher_opts opts = {
+		.tracer_tid = 12345,
+		.delay_ms = 500,
+		.proc_root = "/tmp/bg-watcher-nonexistent-proc-root",
+		.output_fd = pipefd[1],
+	};
 
-	bg_watcher_start(&ctx);
+	bg_watcher_start_with_opts(&ctx, &opts);
 	/* Second start must be a no-op while already attempted. */
-	bg_watcher_start(&ctx);
+	bg_watcher_start_with_opts(&ctx, &opts);
 	CHECK(pthread_sigmask(SIG_SETMASK, NULL, &after) == 0, "get sigmask after");
 	CHECK(sigismember(&before, SIGINT) == sigismember(&after, SIGINT) &&
 	      sigismember(&before, SIGTERM) == sigismember(&after, SIGTERM) &&
@@ -523,6 +777,7 @@ int main(void)
 	test_watcher_cancel_before_delay();
 	test_watcher_pid_replacement_and_handoff_retry();
 	test_watcher_missing_proc_degrades_silently();
+	test_nonblocking_pipe_socket_file_and_pty();
 	test_watcher_concurrent_procs_mutations();
 	test_watcher_idempotent_and_sigmask();
 

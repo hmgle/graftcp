@@ -1200,7 +1200,7 @@ int client_trace(void)
 	int ret = do_trace(ctx);
 	int code = ret < 0 ? -1 : ctx->exit_code;
 
-	bg_watcher_stop(ctx);
+	/* tracer_ctx_destroy stops and joins bg_watcher before freeing ctx->procs. */
 	tracer_ctx_destroy(ctx);
 	return code;
 }
