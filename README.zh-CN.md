@@ -94,7 +94,7 @@ graftcp: proxying remains active; stopping graftcp also terminates remaining tra
 graftcp --enable-debug-log -- bash your-script.sh
 ```
 
-`graftcp` 会等待所有被跟踪的后代进程退出，并保留主命令的退出码。`&`、`nohup` 和 `setsid` 通常不会解除跟踪；由 systemd 独立启动的服务通常不在跟踪范围内。若主命令退出 1 秒后仍有后台后代存活，`graftcp` 会向 stderr 提示一次，按 PID 排序最多列出 10 个进程（多线程按进程合并，短命辅助任务保持静默）。仍在运行的进程列表与 TCP 目标地址日志是两条独立线索，进程列表不能归因某次具体的 TCP 连接由哪个 PID 发起。
+`graftcp` 会等待所有被跟踪的后代进程退出，并保留主命令的退出码。`&`、`nohup` 和 `setsid` 通常不会解除跟踪；由 systemd 独立启动的服务通常不在跟踪范围内。若主命令退出 1 秒后仍有后台后代存活，`graftcp` 会尽力向 stderr 提示一次，按 PID 排序最多列出 10 个进程（多线程按进程合并，短命辅助任务保持静默；若 stderr 已满、不可写、位于 FUSE/网络文件系统或阻塞过慢则放弃提示，不阻塞跟踪或拖延退出）。仍在运行的进程列表与 TCP 目标地址日志是两条独立线索，进程列表不能归因某次具体的 TCP 连接由哪个 PID 发起。
 
 ### 常用选项
 
