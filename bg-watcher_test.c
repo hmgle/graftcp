@@ -193,7 +193,7 @@ static void test_collect_dedup_sorting_and_filtering(void)
 	const pid_t tracer_tid = 7777;
 	const pid_t tids[] = {
 		200, 102, 101, 100, 150, 151, 160, 161,
-		250, 251, 260, 261, 270, 300, 310
+		250, 251, 260, 261, 270, 300, 310, 320, 330, 340
 	};
 	struct bg_proc_entry *procs = NULL;
 	size_t count = 0;
@@ -262,14 +262,8 @@ static void test_collect_dedup_sorting_and_filtering(void)
 		      "status 340");
 	}
 
-	const pid_t tids_all[] = {
-		200, 102, 101, 100, 150, 151, 160, 161,
-		250, 251, 260, 261, 270, 300, 310, 320, 330, 340
-	};
-	(void)tids;
-
-	CHECK(bg_watcher_collect_processes(root, tracer_tid, tids_all,
-					   sizeof(tids_all) / sizeof(tids_all[0]),
+	CHECK(bg_watcher_collect_processes(root, tracer_tid, tids,
+					   sizeof(tids) / sizeof(tids[0]),
 					   &procs, &count) == 0,
 	      "collect failed");
 	CHECK(count == 9, "got count %zu, want 9", count);
