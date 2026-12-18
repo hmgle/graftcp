@@ -94,7 +94,7 @@ Even if nothing listens on port 9 and the connection is refused, you can still s
 graftcp --enable-debug-log -- bash your-script.sh
 ```
 
-`graftcp` waits for all traced descendants to exit and preserves the main command's exit status. It usually keeps tracing processes launched with `&`, `nohup`, or `setsid`; services started independently by systemd are typically outside the trace. If background descendants are still running one second after the main command exits, `graftcp` warns once on stderr on a best-effort basis with up to 10 remaining processes sorted by PID (threads are merged by process; short-lived helpers stay quiet; full, non-writable, FUSE/network, or slow stderr targets never block tracing or delay exit). The remaining process list and the TCP log are two independent clues—the process list does not attribute a specific TCP connection to a particular PID.
+`graftcp` waits for all traced descendants to exit and preserves the main command's exit status. It usually keeps tracing processes launched with `&`, `nohup`, or `setsid`; services started independently by systemd are typically outside the trace. If background descendants are still running one second after the main command exits, `graftcp` warns once on stderr with up to 10 remaining processes sorted by PID (threads are merged by process; short-lived helpers stay quiet). This warning is best-effort and may be skipped when stderr is full, non-writable, or on a FUSE, network, or unrecognized mount. The remaining process list and the TCP log are two independent clues—the process list does not attribute a specific TCP connection to a particular PID.
 
 ### Common Options
 
