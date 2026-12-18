@@ -40,9 +40,11 @@
 #include <linux/version.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #include "uthash.h"
 #include "cidr-trie.h"
+#include "bg-watcher.h"
 
 #if !defined(DISABLE_SECCOMP_BPF) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
 #define ENABLE_SECCOMP_BPF
@@ -246,10 +248,14 @@ struct tracer_ctx {
 
 	int exit_code;
 	pid_t root_pid;
+	bool root_exited;
 	int startup_fd;
 
 	struct proc_info *procs;	/* uthash keyed by TID (proc_info.pid) */
 	struct proc_info *last_proc;	/* single-entry hot-TID lookup cache */
+	bool procs_lock_active;		/* tracer thread only; true while watcher lives */
+	pthread_mutex_t procs_mu;	/* guards ctx->procs mutations vs watcher snapshots */
+	struct bg_watcher bg_watcher;
 	struct tracee_queue creators;
 	struct tracee_queue waiting_children;
 	uint64_t creation_seq;
@@ -264,6 +270,7 @@ struct proc_info *alloc_proc_info(struct tracer_ctx *ctx, pid_t pid);
 struct proc_info *first_proc_info(struct tracer_ctx *ctx);
 void free_proc_info(struct tracer_ctx *ctx, struct proc_info *p);
 void free_all_proc_info(struct tracer_ctx *ctx);
+int snapshot_proc_tids(struct tracer_ctx *ctx, pid_t **out_tids, size_t *out_count);
 
 int track_socket_fd(struct proc_info *pinfp, int fd, int type);
 int copy_tracked_socket_fd(struct proc_info *dst, const struct proc_info *src,

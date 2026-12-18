@@ -76,7 +76,9 @@ LOCAL_DIR := local
 TARGET := $(LOCAL_DIR)/graftcp
 ALIAS_TARGET := $(LOCAL_DIR)/mgraftcp
 
-LIB_SRCS := graftcp.c syscall-policy.c endpoint.c rewrite.c util.c ptrace-ops.c cidr-trie.c
+PTHREAD_FLAGS := -pthread
+
+LIB_SRCS := graftcp.c syscall-policy.c endpoint.c rewrite.c util.c ptrace-ops.c cidr-trie.c bg-watcher.c
 LIB_OBJS := $(LIB_SRCS:.c=.o)
 LIB_DEPS := $(LIB_OBJS:.o=.d)
 
@@ -164,7 +166,7 @@ libgraftcp.a: $(LIB_OBJS) $(AR_CONFIG_STAMP) Makefile
 	$(AR) $(ARFLAGS) $@ $(LIB_OBJS)
 
 %.o: %.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(PTHREAD_FLAGS) $(CFLAGS) -c -o $@ $<
 
 $(TARGET): libgraftcp.a $(GO_BUILD_FILES) $(LOCAL_DIR)/go.mod $(LOCAL_DIR)/go.sum $(GO_CONFIG_STAMP) Makefile
 	$(RM) $@
@@ -198,14 +200,16 @@ SYSCALL_POLICY_TEST_BIN := syscall-policy_test
 SYSCALL_POLICY_TEST_OBJS := syscall-policy_test.o
 ENDPOINT_TEST_BIN := endpoint_test
 ENDPOINT_TEST_OBJS := endpoint_test.o endpoint.o cidr-trie.o
+BG_WATCHER_TEST_BIN := bg-watcher_test
+BG_WATCHER_TEST_OBJS := bg-watcher_test.o bg-watcher.o util.o
 
-$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) $(SOCKET_TABLE_TEST_OBJS) $(PTRACE_OPS_TEST_OBJS) $(SYSCALL_POLICY_TEST_OBJS) $(ENDPOINT_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
+$(LIB_OBJS) $(CIDR_TRIE_TEST_OBJS) $(SOCKET_TABLE_TEST_OBJS) $(PTRACE_OPS_TEST_OBJS) $(SYSCALL_POLICY_TEST_OBJS) $(ENDPOINT_TEST_OBJS) $(BG_WATCHER_TEST_OBJS) reaped-child_test.o: $(C_CONFIG_STAMP) Makefile
 
 $(CIDR_TRIE_TEST_BIN): $(CIDR_TRIE_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
 $(SOCKET_TABLE_TEST_BIN): $(SOCKET_TABLE_TEST_OBJS)
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(PTHREAD_FLAGS) $(CFLAGS) -o $@ $^
 
 $(PTRACE_OPS_TEST_BIN): $(PTRACE_OPS_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
@@ -216,15 +220,19 @@ $(SYSCALL_POLICY_TEST_BIN): $(SYSCALL_POLICY_TEST_OBJS)
 $(ENDPOINT_TEST_BIN): $(ENDPOINT_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
-reaped-child_test: reaped-child_test.o $(filter-out graftcp.o,$(LIB_OBJS))
-	$(CC) $(CFLAGS) -o $@ $^
+$(BG_WATCHER_TEST_BIN): $(BG_WATCHER_TEST_OBJS)
+	$(CC) $(PTHREAD_FLAGS) $(CFLAGS) -o $@ $^
 
-test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) $(PTRACE_OPS_TEST_BIN) $(SYSCALL_POLICY_TEST_BIN) $(ENDPOINT_TEST_BIN) reaped-child_test
+reaped-child_test: reaped-child_test.o $(filter-out graftcp.o,$(LIB_OBJS))
+	$(CC) $(PTHREAD_FLAGS) $(CFLAGS) -o $@ $^
+
+test-c: $(CIDR_TRIE_TEST_BIN) $(SOCKET_TABLE_TEST_BIN) $(PTRACE_OPS_TEST_BIN) $(SYSCALL_POLICY_TEST_BIN) $(ENDPOINT_TEST_BIN) $(BG_WATCHER_TEST_BIN) reaped-child_test
 	./$(CIDR_TRIE_TEST_BIN)
 	./$(SOCKET_TABLE_TEST_BIN)
 	./$(PTRACE_OPS_TEST_BIN)
 	./$(SYSCALL_POLICY_TEST_BIN)
 	./$(ENDPOINT_TEST_BIN)
+	./$(BG_WATCHER_TEST_BIN)
 	./reaped-child_test stop-first
 	./reaped-child_test death-first
 	./reaped-child_test unqueued
@@ -247,7 +255,8 @@ clean:
 		$(PTRACE_OPS_TEST_BIN) $(PTRACE_OPS_TEST_OBJS) ptrace-ops_test.d \
 		$(SYSCALL_POLICY_TEST_BIN) $(SYSCALL_POLICY_TEST_OBJS) syscall-policy_test.d \
 		$(ENDPOINT_TEST_BIN) $(ENDPOINT_TEST_OBJS) endpoint_test.d \
+		$(BG_WATCHER_TEST_BIN) $(BG_WATCHER_TEST_OBJS) bg-watcher_test.d \
 		reaped-child_test reaped-child_test.o reaped-child_test.d \
 		$(C_CONFIG_STAMP) $(AR_CONFIG_STAMP) $(GO_CONFIG_STAMP)
 
--include $(LIB_DEPS) cidr-trie_test.d socket-table_test.d ptrace-ops_test.d syscall-policy_test.d endpoint_test.d reaped-child_test.d
+-include $(LIB_DEPS) cidr-trie_test.d socket-table_test.d ptrace-ops_test.d syscall-policy_test.d endpoint_test.d bg-watcher_test.d reaped-child_test.d

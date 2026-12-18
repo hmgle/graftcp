@@ -915,10 +915,19 @@ static int do_trace(struct tracer_ctx *ctx)
 		}
 		pinfp = find_proc_info(ctx, child);
 		if (!WIFSTOPPED(status)) {
-			if (child == ctx->root_pid && WIFEXITED(status))
+			bool root_exited_now = false;
+
+			if (child == ctx->root_pid && WIFEXITED(status)) {
 				ctx->exit_code = WEXITSTATUS(status);
-			else if (child == ctx->root_pid && WIFSIGNALED(status))
+				ctx->root_pid = -1;
+				ctx->root_exited = true;
+				root_exited_now = true;
+			} else if (child == ctx->root_pid && WIFSIGNALED(status)) {
 				ctx->exit_code = 128 + WTERMSIG(status);
+				ctx->root_pid = -1;
+				ctx->root_exited = true;
+				root_exited_now = true;
+			}
 			if (!pinfp || pinfp->queue_state == QUEUE_WAITING_CHILD) {
 				uint64_t seq = pinfp ? pinfp->creation_seq : ctx->creation_seq;
 
@@ -926,14 +935,21 @@ static int do_trace(struct tracer_ctx *ctx)
 				    ctx->creators.head->creation_seq <= seq &&
 				    remember_reaped_child(ctx, child, seq) < 0)
 					return -1;
-				if (!pinfp)
+				if (!pinfp) {
+					if (root_exited_now && ctx->procs != NULL)
+						bg_watcher_start(ctx);
 					continue;
+				}
 			}
 			retire_tracee(ctx, pinfp);
+			if (root_exited_now && ctx->procs != NULL)
+				bg_watcher_start(ctx);
 			continue;
 		}
 		if (!pinfp) {
 			pinfp = alloc_proc_info(ctx, child);
+			if (pinfp && ctx->root_exited && !ctx->bg_watcher.attempted)
+				bg_watcher_start(ctx);
 			/* The child's initial stop can arrive before the parent's
 			 * creation event. Install its table before it runs. */
 			if (pinfp && WSTOPSIG(status) == SIGSTOP) {
@@ -1065,6 +1081,7 @@ static void tracer_ctx_destroy(struct tracer_ctx *ctx)
 
 	if (ctx == NULL)
 		return;
+	bg_watcher_stop(ctx);
 	if (ctx->startup_fd >= 0) {
 		close(ctx->startup_fd);
 		ctx->startup_fd = -1;
@@ -1183,6 +1200,7 @@ int client_trace(void)
 	int ret = do_trace(ctx);
 	int code = ret < 0 ? -1 : ctx->exit_code;
 
+	bg_watcher_stop(ctx);
 	tracer_ctx_destroy(ctx);
 	return code;
 }

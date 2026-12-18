@@ -1,7 +1,7 @@
 package main
 
 // #cgo CPPFLAGS: -I${SRCDIR}/../../..
-// #cgo LDFLAGS: -L${SRCDIR}/../../.. -lgraftcp
+// #cgo LDFLAGS: -L${SRCDIR}/../../.. -lgraftcp -pthread
 //
 // #include <stdlib.h>
 // #include "graftcp.h"

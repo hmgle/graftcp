@@ -8,6 +8,7 @@
 /ptrace-ops_test
 /syscall-policy_test
 /endpoint_test
+/bg-watcher_test
 /reaped-child_test
 /compile_commands.json
 /build/

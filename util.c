@@ -423,7 +423,11 @@ static void add_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 {
 	if (ctx == NULL || p == NULL)
 		return;
+	if (ctx->procs_lock_active)
+		pthread_mutex_lock(&ctx->procs_mu);
 	HASH_ADD(hh, ctx->procs, pid, sizeof(p->pid), p);
+	if (ctx->procs_lock_active)
+		pthread_mutex_unlock(&ctx->procs_mu);
 	ctx->last_proc = p;
 }
 
@@ -433,7 +437,11 @@ static void del_proc_info(struct tracer_ctx *ctx, struct proc_info *p)
 		return;
 	if (ctx->last_proc == p)
 		ctx->last_proc = NULL;
+	if (ctx->procs_lock_active)
+		pthread_mutex_lock(&ctx->procs_mu);
 	HASH_DEL(ctx->procs, p);
+	if (ctx->procs_lock_active)
+		pthread_mutex_unlock(&ctx->procs_mu);
 }
 
 struct proc_info *find_proc_info(struct tracer_ctx *ctx, pid_t pid)
@@ -499,4 +507,39 @@ void free_all_proc_info(struct tracer_ctx *ctx)
 	HASH_ITER(hh, ctx->procs, p, tmp) {
 		free_proc_info(ctx, p);
 	}
+}
+
+int snapshot_proc_tids(struct tracer_ctx *ctx, pid_t **out_tids, size_t *out_count)
+{
+	size_t count;
+	pid_t *tids = NULL;
+	struct proc_info *p;
+	size_t i = 0;
+
+	if (out_tids == NULL || out_count == NULL)
+		return -1;
+	*out_tids = NULL;
+	*out_count = 0;
+	if (ctx == NULL)
+		return 0;
+
+	if (ctx->procs_lock_active)
+		pthread_mutex_lock(&ctx->procs_mu);
+	count = HASH_COUNT(ctx->procs);
+	if (count > 0) {
+		tids = malloc(count * sizeof(*tids));
+		if (tids == NULL) {
+			if (ctx->procs_lock_active)
+				pthread_mutex_unlock(&ctx->procs_mu);
+			return -1;
+		}
+		for (p = ctx->procs; p != NULL; p = p->hh.next)
+			tids[i++] = p->pid;
+	}
+	if (ctx->procs_lock_active)
+		pthread_mutex_unlock(&ctx->procs_mu);
+
+	*out_tids = tids;
+	*out_count = i;
+	return 0;
 }
