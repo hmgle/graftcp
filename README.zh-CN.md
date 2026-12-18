@@ -78,9 +78,13 @@ graftcp --select_proxy_mode direct --not-ignore-local --enable-debug-log \
   bash -c '(sleep 2; : >/dev/tcp/127.0.0.1/9) >/dev/null 2>&1 & echo "script done"'
 ```
 
-Bash 打印 `script done` 后立即退出，`graftcp` 还在跟踪没有任何输出的后台任务。约两秒后，日志里会出现下面这行记录，随后终端提示符才会重新出现。
+Bash 打印 `script done` 后立即退出，`graftcp` 还在跟踪没有任何输出的后台任务。等待约 1 秒后，它会向 stderr 输出一次提示，列出仍在运行的被跟踪进程；约 2 秒后日志里会出现连接记录，随后终端提示符才会重新出现：
 
 ```text
+graftcp: warning: command exited; waiting for 2 traced processes
+graftcp:   PID ... (bash)
+graftcp:   PID ... (sleep)
+graftcp: proxying remains active; stopping graftcp also terminates remaining traced processes
 [INFO] Request Token: ..., Source Addr: ..., Dest Addr: 127.0.0.1:9
 ```
 
@@ -90,9 +94,7 @@ Bash 打印 `script done` 后立即退出，`graftcp` 还在跟踪没有任何�
 graftcp --enable-debug-log -- bash your-script.sh
 ```
 
-`graftcp` 会等待所有被跟踪的后代进程退出。`&`、`nohup` 和 `setsid` 通常不会解除跟踪。由 systemd 独立启动的服务通常不在跟踪范围内。TCP 日志能显示目标地址，但不包含发起连接的进程 PID。
-
-**TODO** — 主命令退出后，显示仍在运行的被跟踪进程的名称和 PID。
+`graftcp` 会等待所有被跟踪的后代进程退出，并保留主命令的退出码。`&`、`nohup` 和 `setsid` 通常不会解除跟踪；由 systemd 独立启动的服务通常不在跟踪范围内。若主命令退出 1 秒后仍有后台后代存活，`graftcp` 会向 stderr 提示一次，按 PID 排序最多列出 10 个进程（多线程按进程合并，短命辅助任务保持静默）。仍在运行的进程列表与 TCP 目标地址日志是两条独立线索，进程列表不能归因某次具体的 TCP 连接由哪个 PID 发起。
 
 ### 常用选项
 

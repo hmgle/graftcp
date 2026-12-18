@@ -78,9 +78,13 @@ graftcp --select_proxy_mode direct --not-ignore-local --enable-debug-log \
   bash -c '(sleep 2; : >/dev/tcp/127.0.0.1/9) >/dev/null 2>&1 & echo "script done"'
 ```
 
-Bash prints `script done` and exits immediately. `graftcp` keeps tracing the silent background job. About two seconds later, just before the prompt returns, look for this line in the log.
+Bash prints `script done` and exits immediately. `graftcp` keeps tracing the silent background job. After about one second it prints a one-time warning to stderr listing the remaining traced processes, and about two seconds in—just before the prompt returns—you see the TCP connection log:
 
 ```text
+graftcp: warning: command exited; waiting for 2 traced processes
+graftcp:   PID ... (bash)
+graftcp:   PID ... (sleep)
+graftcp: proxying remains active; stopping graftcp also terminates remaining traced processes
 [INFO] Request Token: ..., Source Addr: ..., Dest Addr: 127.0.0.1:9
 ```
 
@@ -90,9 +94,7 @@ Even if nothing listens on port 9 and the connection is refused, you can still s
 graftcp --enable-debug-log -- bash your-script.sh
 ```
 
-`graftcp` waits for all traced descendants to exit. It usually keeps tracing processes launched with `&`, `nohup`, or `setsid`. Services started independently by systemd are typically outside the trace. The TCP log shows the destination but doesn't identify the calling PID.
-
-**TODO** — Show the names and PIDs of traced processes still running after the main command exits.
+`graftcp` waits for all traced descendants to exit and preserves the main command's exit status. It usually keeps tracing processes launched with `&`, `nohup`, or `setsid`; services started independently by systemd are typically outside the trace. If background descendants are still running one second after the main command exits, `graftcp` warns once on stderr with up to 10 remaining processes sorted by PID (threads are merged by process; short-lived helpers stay quiet). The remaining process list and the TCP log are two independent clues—the process list does not attribute a specific TCP connection to a particular PID.
 
 ### Common Options
 
