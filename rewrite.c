@@ -279,6 +279,16 @@ void connect_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
 	int sock_type;
 	struct saved_sockaddr saved;
 
+	if (sock == NULL) {
+		struct dest_endpoint dest;
+
+		if (ctx->dns_port == 0 && ctx->udp_port == 0)
+			return;
+		if (!read_dest_endpoint(ctx, pinfp, info->args[1],
+					(int)info->args[2], &dest))
+			return;
+		sock = discover_untracked_udp_socket(pinfp, socket_fd);
+	}
 	if (sock == NULL)
 		return;
 	sock_type = sock->type & SOCK_TYPE_MASK;
@@ -308,6 +318,16 @@ void sendto_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
 	struct tracked_socket *sock = find_tracked_socket(pinfp, socket_fd);
 	struct saved_sockaddr saved;
 
+	if (info->args[4] == 0)
+		return;
+	if (sock == NULL) {
+		struct dest_endpoint dest;
+
+		if (!read_dest_endpoint(ctx, pinfp, info->args[4],
+					(int)info->args[5], &dest))
+			return;
+		sock = discover_untracked_udp_socket(pinfp, socket_fd);
+	}
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
 	if (rewrite_udp_sockaddr(ctx, pinfp, info->args[4], (int)info->args[5],
@@ -372,13 +392,23 @@ void sendmsg_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
 	struct msg_dest_ref ref;
 	struct saved_sockaddr saved;
 
-	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM ||
-	    msg_addr == 0)
+	if (msg_addr == 0)
+		return;
+	if (sock != NULL && (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
 	if (!read_msghdr_dest(ctx, pinfp, msg_addr, is_compat32_abi(info->abi), &ref))
 		return;
 	if (ref.addr == 0)
 		return;
+	if (sock == NULL) {
+		struct dest_endpoint dest;
+
+		if (!read_dest_endpoint(ctx, pinfp, ref.addr, ref.len, &dest))
+			return;
+		sock = discover_untracked_udp_socket(pinfp, socket_fd);
+		if (sock == NULL)
+			return;
+	}
 	if (rewrite_udp_sockaddr(ctx, pinfp, ref.addr, ref.len,
 				 udp_send_may_retain_dest(sock, info->args[2]),
 				 &saved))
@@ -731,6 +761,16 @@ void sendmmsg_pre_handle(struct tracer_ctx *ctx, struct proc_info *pinfp,
 	if (count == 0 || base_addr == 0)
 		return;
 	sock = find_tracked_socket(pinfp, fd);
+	if (sock == NULL) {
+		struct msg_dest_ref ref;
+		struct dest_endpoint dest;
+
+		if (!read_msghdr_dest(ctx, pinfp, base_addr, compat32, &ref) ||
+		    ref.addr == 0 ||
+		    !read_dest_endpoint(ctx, pinfp, ref.addr, ref.len, &dest))
+			return;
+		sock = discover_untracked_udp_socket(pinfp, fd);
+	}
 	if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
 		return;
 	may_retain = udp_send_may_retain_dest(sock, info->args[3]);

@@ -279,6 +279,10 @@ void close_tracked_range(struct proc_info *pinfp, unsigned int first,
 			 unsigned int last, bool cloexec);
 void close_exec_sockets(struct proc_info *pinfp);
 struct tracked_socket *find_tracked_socket(const struct proc_info *pinfp, int fd);
+struct tracked_socket *discover_untracked_udp_socket(struct proc_info *pinfp,
+						     int fd);
+struct tracked_socket *find_or_discover_tracked_socket(struct proc_info *pinfp,
+						       int fd);
 bool is_tracked_socket_fd(struct proc_info *pinfp, int fd);
 bool is_tracked_dgram_socket_fd(struct proc_info *pinfp, int fd);
 void untrack_socket_fd(struct proc_info *pinfp, int fd);
