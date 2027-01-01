@@ -13,9 +13,18 @@
  * GNU General Public License for more details.
  */
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <netinet/udp.h>
 
 #include "tracer.h"
+
+#ifndef SO_DOMAIN
+#define SO_DOMAIN 39
+#endif
+#ifndef SO_PROTOCOL
+#define SO_PROTOCOL 38
+#endif
 
 #define DIRECT_FD_INITIAL_CAP 32U
 #define DIRECT_FD_MAX_CAP     65536U
@@ -237,6 +246,134 @@ void mark_socket_may_cork(struct proc_info *pinfp, int fd)
 bool tracked_socket_may_cork(const struct tracked_socket *sock)
 {
 	return sock != NULL && sock->udp != NULL && sock->udp->may_cork;
+}
+
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+static pid_t read_proc_tgid(pid_t tid)
+{
+	char path[64];
+	char line[256];
+	FILE *f;
+	pid_t tgid = -1;
+
+	snprintf(path, sizeof(path), "/proc/%d/status", (int)tid);
+	f = fopen(path, "r");
+	if (f == NULL)
+		return -1;
+	while (fgets(line, sizeof(line), f) != NULL) {
+		if (strncmp(line, "Tgid:", 5) == 0) {
+			char *end = NULL;
+			long value = strtol(line + 5, &end, 10);
+
+			if (end != line + 5 && value > 0)
+				tgid = (pid_t)value;
+			break;
+		}
+	}
+	fclose(f);
+	return tgid;
+}
+
+static int open_tracee_pidfd(pid_t tid)
+{
+	int pfd;
+	pid_t tgid;
+
+	pfd = (int)syscall(SYS_pidfd_open, tid, 0);
+	if (pfd >= 0)
+		return pfd;
+	if (errno != ENOENT && errno != EINVAL)
+		return -1;
+	/* pidfd_open(2) requires a thread-group leader, not a TID. */
+	tgid = read_proc_tgid(tid);
+	if (tgid <= 0 || tgid == tid)
+		return -1;
+	return (int)syscall(SYS_pidfd_open, tgid, 0);
+}
+
+/*
+ * SCM_RIGHTS-received (or otherwise inherited) descriptors are absent from
+ * the tracked-socket table. Query the tracee's real socket metadata on first
+ * use and register IPv4/IPv6 UDP sockets so normal send/connect/cork handling
+ * applies. Returns NULL when the fd is not an IPv4/IPv6 UDP socket or when
+ * its metadata cannot be queried.
+ */
+struct tracked_socket *discover_untracked_udp_socket(struct proc_info *pinfp,
+						     int fd)
+{
+	int pfd;
+	int remote_fd;
+	int domain = 0;
+	int type = 0;
+	int protocol = 0;
+	bool may_cork = false;
+	socklen_t len;
+
+	if (pinfp == NULL || fd < 0)
+		return NULL;
+	pfd = open_tracee_pidfd(pinfp->pid);
+	if (pfd < 0)
+		return NULL;
+	remote_fd = (int)syscall(SYS_pidfd_getfd, pfd, fd, 0);
+	close(pfd);
+	if (remote_fd < 0)
+		return NULL;
+
+	len = sizeof(domain);
+	if (getsockopt(remote_fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) < 0)
+		goto out;
+	len = sizeof(type);
+	if (getsockopt(remote_fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
+		goto out;
+	len = sizeof(protocol);
+	if (getsockopt(remote_fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) < 0)
+		goto out;
+	if (domain != AF_INET && domain != AF_INET6)
+		goto out;
+	if ((type & SOCK_TYPE_MASK) != SOCK_DGRAM || protocol != IPPROTO_UDP)
+		goto out;
+#ifdef UDP_CORK
+	{
+		int cork = 0;
+
+		len = sizeof(cork);
+		if (getsockopt(remote_fd, IPPROTO_UDP, UDP_CORK, &cork, &len) == 0 &&
+		    cork != 0)
+			may_cork = true;
+	}
+#endif
+	close(remote_fd);
+	/* Conservatively mark learned descriptors CLOEXEC in the tracked table.
+	 * A non-CLOEXEC fd then simply becomes untracked at exec and is
+	 * discovered again on next use; a CLOEXEC fd never leaves a stale entry. */
+	if (track_socket_fd(pinfp, fd, (type & SOCK_TYPE_MASK) | SOCK_CLOEXEC) < 0)
+		return NULL;
+	if (may_cork)
+		mark_socket_may_cork(pinfp, fd);
+	return find_tracked_socket(pinfp, fd);
+
+out:
+	close(remote_fd);
+	return NULL;
+}
+#else
+struct tracked_socket *discover_untracked_udp_socket(struct proc_info *pinfp,
+						     int fd)
+{
+	(void)pinfp;
+	(void)fd;
+	return NULL;
+}
+#endif
+
+struct tracked_socket *find_or_discover_tracked_socket(struct proc_info *pinfp,
+						       int fd)
+{
+	struct tracked_socket *sock = find_tracked_socket(pinfp, fd);
+
+	if (sock == NULL)
+		sock = discover_untracked_udp_socket(pinfp, fd);
+	return sock;
 }
 
 unsigned int tracked_socket_count(const struct proc_info *pinfp)

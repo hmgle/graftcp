@@ -130,8 +130,13 @@ static void setsockopt_pre_handle(struct tracer_ctx *ctx,
 	    (long)info->args[4] < (long)sizeof(enabled))
 		return;
 	fd = (int)info->args[0];
-	if (!is_tracked_dgram_socket_fd(pinfp, fd))
-		return;
+	{
+		struct tracked_socket *sock =
+			find_or_discover_tracked_socket(pinfp, fd);
+
+		if (sock == NULL || (sock->type & SOCK_TYPE_MASK) != SOCK_DGRAM)
+			return;
+	}
 	addr = info->args[3];
 	/* Mark before resuming. Another task sharing the socket can send
 	 * before we observe the result. Keep it marked across toggles. */

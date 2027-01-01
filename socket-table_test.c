@@ -3,6 +3,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <netinet/udp.h>
 
 #include "tracer.h"
 
@@ -167,6 +168,94 @@ static void test_pending_dup_snapshot_survives_close(void)
 	free_all_proc_info(&ctx);
 }
 
+static bool pidfd_query_available(int fd)
+{
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+	int pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+	int remote_fd;
+
+	if (pfd < 0)
+		return false;
+	remote_fd = (int)syscall(SYS_pidfd_getfd, pfd, fd, 0);
+	close(pfd);
+	if (remote_fd < 0)
+		return false;
+	close(remote_fd);
+	return true;
+#else
+	(void)fd;
+	return false;
+#endif
+}
+
+static void test_discover_untracked_udp_socket(void)
+{
+	struct tracer_ctx ctx = {0};
+	struct proc_info *p = alloc_proc_info(&ctx, getpid());
+	int udp, tcp, corked, pipefd[2];
+	struct tracked_socket *sock;
+	int one = 1;
+
+	CHECK(p != NULL, "alloc_proc_info failed");
+	udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	tcp = socket(AF_INET, SOCK_STREAM, 0);
+	corked = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	CHECK(udp >= 0 && tcp >= 0 && corked >= 0, "socket creation failed");
+	if (!pidfd_query_available(udp)) {
+		fprintf(stderr, "skipping socket discovery test: pidfd_getfd unavailable\n");
+		close(udp);
+		close(tcp);
+		close(corked);
+		free_proc_info(&ctx, p);
+		return;
+	}
+
+	CHECK(find_or_discover_tracked_socket(p, tcp) == NULL,
+	      "TCP socket was misclassified as UDP");
+	CHECK(!is_tracked_socket_fd(p, tcp), "TCP socket was tracked");
+
+	CHECK(setsockopt(corked, IPPROTO_UDP, UDP_CORK, &one, sizeof(one)) == 0,
+	      "setsockopt UDP_CORK failed");
+
+	sock = find_or_discover_tracked_socket(p, udp);
+	CHECK(sock != NULL && (sock->type & SOCK_TYPE_MASK) == SOCK_DGRAM,
+	      "UDP socket was not discovered");
+	CHECK(is_tracked_dgram_socket_fd(p, udp), "discovered UDP socket not tracked");
+	CHECK(find_or_discover_tracked_socket(p, udp) == sock,
+	      "rediscovery replaced existing tracked entry");
+
+	sock = find_or_discover_tracked_socket(p, corked);
+	CHECK(sock != NULL && tracked_socket_may_cork(sock),
+	      "pre-existing UDP_CORK state was not recorded");
+
+	close_exec_sockets(p);
+	CHECK(!is_tracked_socket_fd(p, udp), "learned fd survived close-on-exec");
+	CHECK(find_or_discover_tracked_socket(p, udp) != NULL,
+	      "UDP socket could not be rediscovered after exec");
+
+	CHECK(pipe(pipefd) == 0, "pipe failed");
+	CHECK(find_or_discover_tracked_socket(p, pipefd[0]) == NULL,
+	      "non-socket fd was treated as a socket");
+	close(pipefd[0]);
+	close(pipefd[1]);
+
+	{
+		int unix_dgram = socket(AF_UNIX, SOCK_DGRAM, 0);
+
+		if (unix_dgram >= 0) {
+			CHECK(find_or_discover_tracked_socket(p, unix_dgram) == NULL,
+			      "AF_UNIX datagram socket was treated as UDP");
+			CHECK(!is_tracked_socket_fd(p, unix_dgram),
+			      "AF_UNIX socket was tracked");
+			close(unix_dgram);
+		}
+	}
+	close(udp);
+	close(tcp);
+	close(corked);
+	free_proc_info(&ctx, p);
+}
+
 static void test_proc_info_last_cache(void)
 {
 	struct tracer_ctx ctx = {0};
@@ -193,6 +282,7 @@ int main(void)
 	test_high_fds_and_ranges();
 	test_share_clone_and_cork();
 	test_pending_dup_snapshot_survives_close();
+	test_discover_untracked_udp_socket();
 	test_proc_info_last_cache();
 
 	if (failures != 0) {
